@@ -489,7 +489,7 @@ class OllamaAdapter:
         temperature: float = 0.2,
         max_tokens: int = 350,
         num_ctx: int = 8192,
-        timeout: float = 120.0,
+        timeout: float = 180.0,
         think: bool | None = None,
     ) -> None:
         from urllib.parse import urlparse
@@ -511,7 +511,8 @@ class OllamaAdapter:
     def _post_sync(self, body: bytes) -> dict[str, Any]:
         import http.client
 
-        for _ in range(2):
+        last_exc: Exception | None = None
+        for attempt in range(4):
             try:
                 if self._conn is None:
                     cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
@@ -527,14 +528,17 @@ class OllamaAdapter:
                 if resp.status >= 400:
                     raise RuntimeError(f"Ollama HTTP {resp.status}: {raw[:300]}")
                 return json.loads(raw)
-            except (http.client.HTTPException, ConnectionError, OSError):
+            except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+                last_exc = exc
                 if self._conn is not None:
                     try:
                         self._conn.close()
                     except Exception:
                         pass
                 self._conn = None
-        raise RuntimeError("Failed to connect to Ollama /api/chat after reconnect retry.")
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"Failed to connect to Ollama /api/chat after 4 attempts: {last_exc!r}")
 
     async def complete(
         self,
