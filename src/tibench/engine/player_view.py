@@ -181,11 +181,13 @@ def build_player_view(
                 for c in me.strategy_cards
             ],
             "technologies": list(me.technologies),
+            "scored_objectives": list(me.scored_objectives),
             "action_cards": [
                 {
                     "id": cid,
                     "name": ACTION_CARDS[cid].name,
                     "timing": ACTION_CARDS[cid].timing.value,
+                    "desc": ACTION_CARDS[cid].description,
                 }
                 for cid in me.action_cards
                 if cid in ACTION_CARDS

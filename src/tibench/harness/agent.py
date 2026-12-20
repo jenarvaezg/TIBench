@@ -89,12 +89,24 @@ class LLMAgent:
                 aux_results=aux_results if aux_results else None,
                 aux_budget_remaining=budget,
             )
-            resp = await self.adapter.complete(
-                blocks,
-                state=engine.state,
-                decision=decision,
-                attempt=consecutive_errors + 1,
-            )
+            try:
+                resp = await self.adapter.complete(
+                    blocks,
+                    state=engine.state,
+                    decision=decision,
+                    attempt=consecutive_errors + 1,
+                )
+            except Exception as exc:
+                consecutive_errors += 1
+                self.metrics.illegal_attempts += 1
+                self.metrics.error_histogram["API_ERROR"] = self.metrics.error_histogram.get("API_ERROR", 0) + 1
+                retry_errors.append(
+                    ValidationErrorDetail(
+                        error="API_ERROR",
+                        detail=f"Adapter error ({type(exc).__name__}): {str(exc)[:180]}",
+                    )
+                )
+                break
 
             cost_usd = compute_cost_usd(resp.model_id, resp.usage, provider=resp.provider)
             self.metrics.total_llm_calls += 1
@@ -127,9 +139,9 @@ class LLMAgent:
                     self.metrics.aux_calls_used += 1
                     self.metrics.inspect_calls += 1
                     aux_results.append({"tool": "inspect_system", "result": info})
+                    self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
                     consecutive_errors = 0
                     retry_errors = []
-                    self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
                     continue
 
             elif parse_err is None and call_kind in ("aux_action", "terminal"):

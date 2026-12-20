@@ -266,11 +266,12 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
 
     if kind == "negotiation_window":
         done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
-        raw_partners = (
-            [f for f in state.players if f != pid]
-            if pid == FactionId.HACAN
-            else get_neighbors(state, pid)
-        )
+        if pid == FactionId.HACAN:
+            raw_partners = [f for f in state.players if f != pid]
+        else:
+            raw_partners = list(get_neighbors(state, pid))
+            if FactionId.HACAN in state.players and FactionId.HACAN not in raw_partners:
+                raw_partners.append(FactionId.HACAN)
         partners_info = [
             {
                 "faction": f.value,
@@ -329,11 +330,12 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
 
         # Eligible transaction partners (neighbors or all if Hacan, excluding pairs already transacted this turn)
         done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
-        raw_partners = (
-            [f for f in state.players if f != pid]
-            if pid == FactionId.HACAN
-            else get_neighbors(state, pid)
-        )
+        if pid == FactionId.HACAN:
+            raw_partners = [f for f in state.players if f != pid]
+        else:
+            raw_partners = list(get_neighbors(state, pid))
+            if FactionId.HACAN in state.players and FactionId.HACAN not in raw_partners:
+                raw_partners.append(FactionId.HACAN)
         tx_partners = [
             f.value for f in raw_partners if tuple(sorted((pid.value, f.value))) not in done_pairs
         ]
@@ -342,6 +344,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             "kind": kind,
             "can_pass": not unex,
             "unexhausted_strategy_cards": unex,
+            "eligible_techs": elig_techs,
             "tactic_tokens": pl.tactic_tokens,
             "activatable_systems": compute_activatable_systems(state, pid),
             "component_actions": comp_actions,

@@ -274,9 +274,12 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
                 planet.clean()
         else:
             fleet = sys.get_fleet(faction)
+            dmg_rm = p.get("damaged_destroyed") or {}
             for u_str, cnt in p["units"].items():
                 utype = UnitType(u_str)
                 fleet.units[utype] = max(0, fleet.units.get(utype, 0) - cnt)
+                if u_str in dmg_rm and utype in fleet.damaged:
+                    fleet.damaged[utype] = max(0, fleet.damaged[utype] - int(dmg_rm[u_str]))
             sys.clean_fleets()
 
     elif etype == "UNIT_DAMAGED":

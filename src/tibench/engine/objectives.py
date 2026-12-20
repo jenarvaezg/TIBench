@@ -63,11 +63,10 @@ def can_score_objective(
             return False
 
     planets = controlled_planets(state, faction)
-    home_id = FACTIONS[faction].home_system_id
     non_home_planets = [
         p
-        for sid, sys in state.systems.items()
-        if sid != home_id
+        for sys in state.systems.values()
+        if sys.kind != "home"
         for p in sys.planets
         if p.owner == faction
     ]
@@ -154,7 +153,7 @@ def can_score_objective(
                 state.systems[asid].anomaly is not None
                 for asid in get_adjacent_systems(state, sid, include_wormholes=False)
             )
-            if sys.anomaly is not None or adj_has_anom:
+            if adj_has_anom:
                 count += 1
         return count >= 3
     if objective_id == "form_a_spy_network":

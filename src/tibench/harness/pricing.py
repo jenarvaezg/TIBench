@@ -75,12 +75,18 @@ def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing:
     """Match exact or prefix model pricing entry ($0 for local Ollama and heuristic/random bots)."""
     if provider in ("ollama", "local_bot") or model_id in ("heuristic", "random"):
         return MODEL_PRICING["ollama"]
-    if model_id in MODEL_PRICING:
-        return MODEL_PRICING[model_id]
+    # Strip OpenRouter / vendor prefix (e.g. "anthropic/claude-haiku-4-5" -> "claude-haiku-4-5")
+    candidates = [model_id]
+    if "/" in model_id:
+        candidates.append(model_id.split("/", 1)[1])
+    for cand in candidates:
+        if cand in MODEL_PRICING:
+            return MODEL_PRICING[cand]
     # Prefix match (e.g. "claude-haiku-4-5-20251001" -> "claude-haiku-4-5")
-    for key in sorted(MODEL_PRICING.keys(), key=len, reverse=True):
-        if model_id.startswith(key):
-            return MODEL_PRICING[key]
+    for cand in candidates:
+        for key in sorted(MODEL_PRICING.keys(), key=len, reverse=True):
+            if cand.startswith(key):
+                return MODEL_PRICING[key]
     return DEFAULT_FALLBACK_PRICING
 
 

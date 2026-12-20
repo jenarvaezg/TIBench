@@ -8,7 +8,7 @@ from collections import deque
 from tibench.engine.models import AuthoritativeState, PlanetState, SpaceFleet, SystemState
 from tibench.rules.factions import FACTION_ORDER_4P, FACTION_ORDER_6P, FACTIONS
 from tibench.rules.tiles import BLUE_TILES, MECATOL_TILE, RED_TILES, TileDef
-from tibench.rules.types import AnomalyType, FactionId, UnitType
+from tibench.rules.types import AnomalyType, FactionId, UnitType, WormholeType
 
 # Axial neighbor direction vectors (pointy-top hex grid)
 HEX_DIRECTIONS: tuple[tuple[int, int], ...] = (
@@ -99,6 +99,18 @@ def generate_galaxy(
     selected_blue = blue_pool[:n_blue]
     selected_red = red_pool[:n_red]
     chosen_tiles = selected_blue + selected_red
+    for req_wh in (WormholeType.ALPHA, WormholeType.BETA):
+        if not any(t.wormhole == req_wh for t in chosen_tiles):
+            # Pull a missing wormhole tile from the unselected red or blue pool
+            for pool_sel, pool_all in ((selected_red, red_pool), (selected_blue, blue_pool)):
+                cand = next((t for t in pool_all[len(pool_sel):] if t.wormhole == req_wh), None)
+                if cand is not None:
+                    # Swap out a non-wormhole tile from the same color pool
+                    swap_idx = next((i for i, t in enumerate(pool_sel) if t.wormhole is None), None)
+                    if swap_idx is not None:
+                        pool_sel[swap_idx] = cand
+                        chosen_tiles = selected_blue + selected_red
+                        break
 
     # Ensure no home system is completely boxed in by Supernovas:
     # place blue tiles preferentially adjacent to home systems, then fill remaining slots.
@@ -285,14 +297,19 @@ def can_ship_reach(
         effective_move = 1
 
     # BFS state: (current_sys_id, remaining_move, gravity_rifts_crossed)
+    # Explore all reachable paths and prefer minimum Gravity Rifts crossed (never detour through a lethal rift!)
     start_bonus = 1 if origin.anomaly == AnomalyType.GRAVITY_RIFT else 0
     start_rifts = 1 if origin.anomaly == AnomalyType.GRAVITY_RIFT else 0
     queue: deque[tuple[str, int, int]] = deque([(from_system, effective_move + start_bonus, start_rifts)])
-    best_remaining: dict[str, int] = {from_system: effective_move + start_bonus}
+    # Map (sys_id, rifts) -> best remaining_move to prune dominated states while keeping safer alternatives
+    best_remaining: dict[tuple[str, int], int] = {(from_system, start_rifts): effective_move + start_bonus}
+    best_target_rifts: int | None = None
 
     while queue:
         curr, rem, rifts = queue.popleft()
         if rem <= 0:
+            continue
+        if best_target_rifts is not None and rifts >= best_target_rifts:
             continue
         for nxt in get_adjacent_systems(state, curr, include_wormholes=True):
             nsys = state.systems[nxt]
@@ -302,7 +319,11 @@ def can_ship_reach(
                 continue
 
             if nxt == to_system:
-                return True, rifts
+                if best_target_rifts is None or rifts < best_target_rifts:
+                    best_target_rifts = rifts
+                if best_target_rifts == 0:
+                    return True, 0
+                continue
 
             # Cannot fly THROUGH enemy ships in v1
             has_enemy_ships = any(
@@ -322,10 +343,16 @@ def can_ship_reach(
                 nxt_rem += 1
                 nxt_rifts += 1
 
-            if nxt_rem > best_remaining.get(nxt, -1):
-                best_remaining[nxt] = nxt_rem
+            # Prune if already reached `nxt` with <= rifts and >= remaining move
+            if best_target_rifts is not None and nxt_rifts >= best_target_rifts:
+                continue
+            key = (nxt, nxt_rifts)
+            if nxt_rem > best_remaining.get(key, -1):
+                best_remaining[key] = nxt_rem
                 queue.append((nxt, nxt_rem, nxt_rifts))
 
+    if best_target_rifts is not None:
+        return True, best_target_rifts
     return False, 0
 
 

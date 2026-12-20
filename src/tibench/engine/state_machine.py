@@ -21,7 +21,10 @@ import math
 import random
 from typing import Any
 
+from pydantic import ValidationError
+
 from tibench.engine.combat import (
+    DESTROY_PRIORITY,
     auto_assign_hits,
     get_valid_retreat_systems,
     is_hit_assignment_trivial,
@@ -446,6 +449,8 @@ class GameEngine:
                                 )
                     if cb.round_rolled and cb.retreat_checked_round < cb.round_num:
                         for side in (cb.defender, cb.attacker):
+                            if side in cb.retreat_checked_factions:
+                                continue
                             valid_ret = get_valid_retreat_systems(st, side, cb.system_id)
                             if valid_ret:
                                 return PendingDecision(
@@ -723,7 +728,12 @@ class GameEngine:
         for f in self.state.turn_order:
             if self.state.players[f].commodities <= 0:
                 continue
-            partners = [o for o in self.state.players if o != f] if f == FactionId.HACAN else get_neighbors(self.state, f)
+            if f == FactionId.HACAN:
+                partners = [o for o in self.state.players if o != f]
+            else:
+                partners = list(get_neighbors(self.state, f))
+                if FactionId.HACAN in self.state.players and FactionId.HACAN not in partners:
+                    partners.append(FactionId.HACAN)
             if any(tuple(sorted((f.value, o.value))) not in done_pairs for o in partners):
                 eligible.append(f)
         if eligible:
@@ -1028,6 +1038,29 @@ class GameEngine:
 
         # 4. Start of Combat Round (Morale Boost, Skilled Retreat, Munitions Reserves, Wrath of Kenara)
         if wtype == TimingWindow.START_OF_COMBAT_ROUND.value:
+            if opt == "skilled_retreat":
+                assert self.state.tactical is not None and self.state.tactical.combat is not None
+                valid_ret = get_valid_retreat_systems(
+                    self.state, player_id, self.state.tactical.combat.system_id, allow_empty_adjacent=True
+                )
+                dest = action.params.get("retreat_to")
+                if dest not in valid_ret:
+                    dest = valid_ret[0] if valid_ret else None
+                if dest is None:
+                    return self._fail("INVALID_RETREAT", "No valid adjacent retreat system for Skilled Retreat.")
+                win.queue.pop(0)
+                self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+                self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "skilled_retreat", "params": {"retreat_to": dest}})
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._open_sabotage_window(
+                    caster=player_id,
+                    card_id="skilled_retreat",
+                    params={"retreat_to": dest},
+                    resume_tag="skilled_retreat",
+                    resume_payload={"retreat_to": dest},
+                )
+                return self._ok()
+
             win.queue.pop(0)
             self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
             if opt == "munitions_reserves":
@@ -1054,25 +1087,6 @@ class GameEngine:
                     params={},
                     resume_tag="morale_boost",
                     resume_payload={},
-                )
-                return self._ok()
-
-            if opt == "skilled_retreat":
-                assert self.state.tactical is not None and self.state.tactical.combat is not None
-                valid_ret = get_valid_retreat_systems(self.state, player_id, self.state.tactical.combat.system_id)
-                dest = action.params.get("retreat_to")
-                if dest not in valid_ret:
-                    dest = valid_ret[0] if valid_ret else None
-                if dest is None:
-                    return self._fail("INVALID_RETREAT", "No valid adjacent retreat system for Skilled Retreat.")
-                self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "skilled_retreat", "params": {"retreat_to": dest}})
-                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
-                self._open_sabotage_window(
-                    caster=player_id,
-                    card_id="skilled_retreat",
-                    params={"retreat_to": dest},
-                    resume_tag="skilled_retreat",
-                    resume_payload={"retreat_to": dest},
                 )
                 return self._ok()
 
@@ -1353,8 +1367,10 @@ class GameEngine:
                 caster,
                 {"faction": caster.value, "from_system": cb.system_id, "to_system": dest, "place_token": True},
             )
+            self._enforce_fleet_supply(dest, caster)
+            self._enforce_capacity(dest, caster)
             winner = cb.defender if caster == cb.attacker else cb.attacker
-            self._finish_space_combat(tac, cb, winner)
+            self._finish_space_combat(tac, cb, winner, retreated_faction=caster)
             self._advance_tactical()
             return
 
@@ -1364,7 +1380,12 @@ class GameEngine:
             utype = UnitType(resume_payload["unit_type"])
             fl = self.state.systems[sid].space_units.get(target_f)
             if fl and fl.count(utype) > 0:
-                self._emit("UNITS_DESTROYED", target_f, {"faction": target_f.value, "system_id": sid, "units": {utype.value: 1}})
+                dmg_rm = {utype.value: 1} if fl.damaged.get(utype, 0) > 0 else {}
+                self._emit(
+                    "UNITS_DESTROYED",
+                    target_f,
+                    {"faction": target_f.value, "system_id": sid, "units": {utype.value: 1}, "damaged_destroyed": dmg_rm},
+                )
                 self._enforce_capacity(sid, target_f)
             if not self.state.reactive_stack:
                 self._advance_tactical()
@@ -1526,8 +1547,9 @@ class GameEngine:
             )
             self._auto_advance_action_turn()
             if self.state.phase == Phase.ACTION and self.state.round >= 2:
+                hacan_in_game = FactionId.HACAN in self.state.players
                 diplo_order = [
-                    f for f in turn_order if f == FactionId.HACAN or bool(get_neighbors(self.state, f))
+                    f for f in turn_order if hacan_in_game or f == FactionId.HACAN or bool(get_neighbors(self.state, f))
                 ]
                 if diplo_order:
                     self._open_negotiation_window("round_diplomacy", diplo_order)
@@ -1815,6 +1837,9 @@ class GameEngine:
                 "rift_losses": rift_losses_payload,
             },
         )
+        departed_systems = sorted({m["from_system"] for m in serialized_moves if m.get("from_system") != target_system})
+        for from_sid in departed_systems:
+            self._enforce_capacity(from_sid, player_id)
         self._enforce_capacity(target_system, player_id)
 
     def _handle_move_ships(self, player_id: FactionId, action: MoveShipsAction) -> StepResult:
@@ -1932,6 +1957,38 @@ class GameEngine:
         if destroyed:
             self._emit("UNITS_DESTROYED", faction, {"faction": faction.value, "system_id": system_id, "units": destroyed})
 
+    def _enforce_fleet_supply(self, system_id: str, faction: FactionId) -> None:
+        """Prune cheapest excess non-fighter ships if fleet in `system_id` exceeds fleet supply."""
+        sys = self.state.systems[system_id]
+        fleet = sys.space_units.get(faction)
+        if fleet is None:
+            return
+        limit = self._fleet_supply_limit(faction)
+        excess = fleet.total_non_fighter_ships() - limit
+        if excess <= 0:
+            return
+        destroyed: dict[str, int] = {}
+        dmg_rm: dict[str, int] = {}
+        for utype in DESTROY_PRIORITY:
+            if excess <= 0:
+                break
+            if utype not in NON_FIGHTER_SHIPS:
+                continue
+            avail = fleet.count(utype)
+            take = min(avail, excess)
+            if take > 0:
+                destroyed[utype.value] = take
+                dmg_here = fleet.damaged.get(utype, 0)
+                if dmg_here > 0:
+                    dmg_rm[utype.value] = min(dmg_here, take)
+                excess -= take
+        if destroyed:
+            payload: dict[str, Any] = {"faction": faction.value, "system_id": system_id, "units": destroyed}
+            if dmg_rm:
+                payload["damaged_destroyed"] = dmg_rm
+            self._emit("UNITS_DESTROYED", faction, payload)
+            self._enforce_capacity(system_id, faction)
+
     def _apply_hit_assignments_events(
         self,
         faction: FactionId,
@@ -1953,7 +2010,19 @@ class GameEngine:
             else:
                 destroyed[a.unit_type.value] = destroyed.get(a.unit_type.value, 0) + a.count
         if destroyed:
-            self._emit("UNITS_DESTROYED", faction, {"faction": faction.value, "system_id": system_id, "units": destroyed})
+            # Preferentially count destroyed ships against already-damaged ships of the same type
+            fleet_now = self.state.systems[system_id].space_units.get(faction)
+            dmg_rm: dict[str, int] = {}
+            if fleet_now is not None:
+                for u_str, cnt in destroyed.items():
+                    ut = UnitType(u_str)
+                    dmg_here = fleet_now.damaged.get(ut, 0)
+                    if dmg_here > 0:
+                        dmg_rm[u_str] = min(dmg_here, cnt)
+            payload: dict[str, Any] = {"faction": faction.value, "system_id": system_id, "units": destroyed}
+            if dmg_rm:
+                payload["damaged_destroyed"] = dmg_rm
+            self._emit("UNITS_DESTROYED", faction, payload)
 
         self._enforce_capacity(system_id, faction)
 
@@ -2091,6 +2160,7 @@ class GameEngine:
                                 return
                         elif fleet:
                             tac.space_cannon_pending[active] = (total_sc_hits, any_non_fighter_only)
+                            tac.space_cannon_shooter = last_shooter
                             self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                             return
 
@@ -2287,16 +2357,22 @@ class GameEngine:
                                 self._emit("UNITS_REPAIRED", side, {"faction": side.value, "system_id": cb.system_id, "unit_type": utype.value, "count": 1})
                                 break
 
-                # 3e. Retreat check
+                # 3e. Retreat check (ask defender first, then attacker — do not skip attacker if defender declines)
                 if cb.retreat_checked_round < cb.round_num:
-                    def_ret = get_valid_retreat_systems(self.state, cb.defender, cb.system_id)
-                    att_ret = get_valid_retreat_systems(self.state, cb.attacker, cb.system_id)
-                    if def_ret or att_ret:
+                    pending_ret = [
+                        side
+                        for side in (cb.defender, cb.attacker)
+                        if side not in cb.retreat_checked_factions
+                        and get_valid_retreat_systems(self.state, side, cb.system_id)
+                    ]
+                    if pending_ret:
                         self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                         return
+                    cb.retreat_checked_round = cb.round_num
 
                 cb.round_num += 1
                 cb.round_rolled = False
+                cb.retreat_checked_factions = []
                 self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                 continue
 
@@ -2407,7 +2483,11 @@ class GameEngine:
                 return
 
     def _finish_space_combat(
-        self, tac: TacticalContext, cb: CombatContext, winner: FactionId | None
+        self,
+        tac: TacticalContext,
+        cb: CombatContext,
+        winner: FactionId | None,
+        retreated_faction: FactionId | None = None,
     ) -> None:
         self._emit(
             "COMBAT_ENDED",
@@ -2415,12 +2495,17 @@ class GameEngine:
             {"system_id": cb.system_id, "combat_type": "space", "winner": winner.value if winner else None},
         )
         sys = self.state.systems[cb.system_id]
-        if cb.defender_had_flagship and (
-            cb.defender not in sys.space_units or sys.space_units[cb.defender].count(UnitType.FLAGSHIP) == 0
+        # Do NOT award destroy_their_greatest_ship if the flagship survived via retreat!
+        if (
+            cb.defender_had_flagship
+            and retreated_faction != cb.defender
+            and (cb.defender not in sys.space_units or sys.space_units[cb.defender].count(UnitType.FLAGSHIP) == 0)
         ):
             self._try_score_action_secret(cb.attacker, "destroy_their_greatest_ship")
-        if cb.attacker_had_flagship and (
-            cb.attacker not in sys.space_units or sys.space_units[cb.attacker].count(UnitType.FLAGSHIP) == 0
+        if (
+            cb.attacker_had_flagship
+            and retreated_faction != cb.attacker
+            and (cb.attacker not in sys.space_units or sys.space_units[cb.attacker].count(UnitType.FLAGSHIP) == 0)
         ):
             self._try_score_action_secret(cb.defender, "destroy_their_greatest_ship")
 
@@ -2449,12 +2534,18 @@ class GameEngine:
 
         if player_id in tac_copy.space_cannon_pending:
             hits, nf_only = tac_copy.space_cannon_pending[player_id]
+            shooter = tac_copy.space_cannon_shooter
             if fleet is not None:
                 ok, msg = validate_hit_assignments(fleet, player_id, techs, hits, action.assign_hits, nf_only)
                 if not ok:
                     return self._fail("INVALID_HIT_ASSIGNMENT", msg)
-                self._apply_hit_assignments_events(player_id, tac.target_system, action.assign_hits)
+                self._apply_hit_assignments_events(
+                    player_id, tac.target_system, action.assign_hits, direct_hit_opponent=shooter
+                )
+                if shooter is not None and not self.state.systems[tac.target_system].has_ships(player_id):
+                    self._try_score_action_secret(shooter, "turn_their_fleets_to_dust")
             del tac_copy.space_cannon_pending[player_id]
+            tac_copy.space_cannon_shooter = None
             self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
             self._advance_tactical()
             return self._ok()
@@ -2462,16 +2553,23 @@ class GameEngine:
         cb = tac_copy.combat
         assert cb is not None and player_id in cb.pending_hits
         hits = cb.pending_hits[player_id]
+        # Validate shields_holding AND hit assignments BEFORE emitting any event (no emit-before-fail!)
         if action.use_shields_holding:
             if "shields_holding" not in self.state.players[player_id].action_cards:
                 return self._fail("CARD_NOT_IN_HAND", "You do not have 'shields_holding'.")
-            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "shields_holding", "params": {}})
-            hits = max(0, hits - 2)
+            effective_hits = max(0, hits - 2)
+        else:
+            effective_hits = hits
 
-        if fleet is not None and hits > 0:
-            ok, msg = validate_hit_assignments(fleet, player_id, techs, hits, action.assign_hits, False)
+        if fleet is not None and effective_hits > 0:
+            ok, msg = validate_hit_assignments(fleet, player_id, techs, effective_hits, action.assign_hits, False)
             if not ok:
                 return self._fail("INVALID_HIT_ASSIGNMENT", msg)
+
+        if action.use_shields_holding:
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "shields_holding", "params": {}})
+
+        if fleet is not None and effective_hits > 0:
             opp = cb.defender if player_id == cb.attacker else cb.attacker
             sust = self._apply_hit_assignments_events(player_id, cb.system_id, action.assign_hits, direct_hit_opponent=opp)
             cb.sustained_this_round[player_id] = sust
@@ -2497,12 +2595,23 @@ class GameEngine:
                 player_id,
                 {"faction": player_id.value, "from_system": cb.system_id, "to_system": action.retreat_to, "place_token": True},
             )
+            self._enforce_fleet_supply(action.retreat_to, player_id)
+            self._enforce_capacity(action.retreat_to, player_id)
             winner = cb.defender if player_id == cb.attacker else cb.attacker
-            self._finish_space_combat(tac_copy, cb, winner)
+            self._finish_space_combat(tac_copy, cb, winner, retreated_faction=player_id)
             self._advance_tactical()
             return self._ok()
 
-        cb.retreat_checked_round = cb.round_num
+        if player_id not in cb.retreat_checked_factions:
+            cb.retreat_checked_factions.append(player_id)
+        remaining_ret = [
+            side
+            for side in (cb.defender, cb.attacker)
+            if side not in cb.retreat_checked_factions
+            and get_valid_retreat_systems(self.state, side, cb.system_id)
+        ]
+        if not remaining_ret:
+            cb.retreat_checked_round = cb.round_num
         self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
         self._advance_tactical()
         return self._ok()
@@ -2518,7 +2627,11 @@ class GameEngine:
         req_inf = sum(land.infantry for land in action.landings)
         if req_inf > avail_inf:
             return self._fail("INSUFFICIENT_UNITS", f"Only {avail_inf} infantry in space, tried to land {req_inf}.")
+        seen_planets: set[str] = set()
         for land in action.landings:
+            if land.planet_id in seen_planets:
+                return self._fail("DUPLICATE_PLANET", f"Duplicate landing entry for planet '{land.planet_id}'.")
+            seen_planets.add(land.planet_id)
             if sys.get_planet(land.planet_id) is None:
                 return self._fail(
                     "INVALID_PLANET",
@@ -2691,30 +2804,49 @@ class GameEngine:
         builds: list[UnitBuild],
         spend_planets: list[str],
         spend_tg: int,
+        *,
+        dry_run: bool = False,
     ) -> tuple[bool, tuple[str, str] | None]:
         if not builds:
             return True, None
         sys = self.state.systems[system_id]
         techs = set(self.state.players[faction].technologies)
+        is_blockaded = any(
+            other != faction and fl.total_ships() > 0 for other, fl in sys.space_units.items()
+        )
 
         total_units_all: dict[UnitType, int] = {}
+        built_per_planet: dict[str, int] = {}
         new_nf_ships = 0
+        new_any_ships = 0
         for b in builds:
             planet = sys.get_planet(b.planet_id)
             if planet is None or planet.owner != faction or planet.unit_count(UnitType.SPACE_DOCK) <= 0:
                 return False, ("NO_SPACE_DOCK", f"Planet '{b.planet_id}' has no friendly Space Dock in '{system_id}'.")
             prod_cap = planet.resources + 2
             built_here = sum(c for c in b.units.values() if c > 0)
-            if built_here > prod_cap:
-                return False, ("PRODUCTION_LIMIT_EXCEEDED", f"Space Dock on '{b.planet_id}' max production is {prod_cap}, tried {built_here}.")
+            built_per_planet[b.planet_id] = built_per_planet.get(b.planet_id, 0) + built_here
+            if built_per_planet[b.planet_id] > prod_cap:
+                return False, (
+                    "PRODUCTION_LIMIT_EXCEEDED",
+                    f"Space Dock on '{b.planet_id}' max production is {prod_cap}, tried {built_per_planet[b.planet_id]}.",
+                )
             for utype, cnt in b.units.items():
                 if cnt <= 0:
                     continue
                 if utype in (UnitType.PDS, UnitType.SPACE_DOCK):
                     return False, ("INVALID_UNIT", f"Cannot produce structure '{utype.value}' at Space Dock (use Construction).")
                 total_units_all[utype] = total_units_all.get(utype, 0) + cnt
+                if utype in SHIP_TYPES:
+                    new_any_ships += cnt
                 if utype in NON_FIGHTER_SHIPS:
                     new_nf_ships += cnt
+
+        if is_blockaded and new_any_ships > 0:
+            return False, (
+                "SPACE_DOCK_BLOCKADED",
+                f"Space Dock in '{system_id}' is blockaded by enemy ships; only Infantry can be produced.",
+            )
 
         for utype, cnt in total_units_all.items():
             spec = get_unit_spec(utype, faction, techs)
@@ -2745,6 +2877,13 @@ class GameEngine:
                 ok, msg = validate_spend(self.state, faction, spend_planets, spend_tg, cost, "resources")
                 if not ok:
                     return False, ("INSUFFICIENT_RESOURCES", msg)
+        else:
+            # Free production (e.g., Sarween Tools): ignore any supplied spend to prevent negative TG / invalid exhaust
+            spend_planets = []
+            spend_tg = 0
+
+        if dry_run:
+            return True, None
 
         first = True
         for b in builds:
@@ -2921,7 +3060,7 @@ class GameEngine:
                 self._emit("VP_CHANGED", player_id, {"faction": player_id.value, "delta": 1, "reason": "imperial_mecatol"})
                 if self._check_victory():
                     return self._ok()
-            elif len(pl.secret_objectives) < 3 and self.state.secret_objective_deck:
+            elif self._total_secrets_count(player_id) < 3 and self.state.secret_objective_deck:
                 self._emit("SECRET_OBJECTIVE_DRAWN", player_id, {"faction": player_id.value, "objective_id": self.state.secret_objective_deck[0]})
 
         order = self._clockwise_from(self._factions_by_seat(), player_id)[1:]
@@ -2953,7 +3092,11 @@ class GameEngine:
         if card == StrategyCardId.POLITICS:
             return len(self.state.action_card_deck) + len(self.state.action_card_discard) > 0
         if card == StrategyCardId.CONSTRUCTION:
-            return len(controlled_planets(self.state, faction)) > 0
+            return any(
+                self._can_place_structure(faction, p.planet_id, UnitType.PDS)
+                or self._can_place_structure(faction, p.planet_id, UnitType.SPACE_DOCK)
+                for p in controlled_planets(self.state, faction)
+            )
         if card == StrategyCardId.WARFARE:
             home_id = FACTIONS[faction].home_system_id
             home_sys = self.state.systems[home_id]
@@ -2965,7 +3108,7 @@ class GameEngine:
             cost = 0 if faction == FactionId.JOL_NAR else 4
             return (ready_resources(self.state, faction) + pl.trade_goods) >= cost
         if card == StrategyCardId.IMPERIAL:
-            return len(pl.secret_objectives) < 3 and len(self.state.secret_objective_deck) > 0
+            return self._total_secrets_count(faction) < 3 and len(self.state.secret_objective_deck) > 0
         return False
 
     def _handle_resolve_secondary(self, player_id: FactionId, action: ResolveSecondaryAction) -> StepResult:
@@ -3042,13 +3185,28 @@ class GameEngine:
                 req_pid = params.get("planet_id")
                 target_p = next((p for p in mine if p.planet_id == req_pid), mine[0])
                 utype = UnitType.SPACE_DOCK if params.get("structure") == UnitType.SPACE_DOCK.value else UnitType.PDS
+                if not self._can_place_structure(player_id, target_p.planet_id, utype):
+                    return self._fail(
+                        "INVALID_STRUCTURE_PLACEMENT",
+                        f"Cannot place {utype.value} on '{target_p.planet_id}' (limit reached).",
+                    )
                 self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
                 self._place_structure_if_legal(player_id, target_p.planet_id, utype, place_token=True)
 
             elif card == StrategyCardId.WARFARE:
                 home_id = FACTIONS[player_id].home_system_id
                 builds_raw = params.get("builds", [])
-                builds = [UnitBuild.model_validate(b) for b in builds_raw] if builds_raw else []
+                try:
+                    builds = [UnitBuild.model_validate(b) for b in builds_raw] if builds_raw else []
+                except ValidationError as exc:
+                    return self._fail("INVALID_BUILD_PARAMS", f"Invalid Warfare secondary builds: {exc}")
+                if builds:
+                    ok_dry, err_dry = self._validate_and_execute_production(
+                        player_id, home_id, builds, action.spend_planets, action.spend_trade_goods, dry_run=True
+                    )
+                    if not ok_dry:
+                        assert err_dry is not None
+                        return self._fail(err_dry[0], err_dry[1])
                 self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
                 if builds:
                     self._validate_and_execute_production(
@@ -3057,7 +3215,7 @@ class GameEngine:
 
             elif card == StrategyCardId.IMPERIAL:
                 self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
-                if len(pl.secret_objectives) < 3 and self.state.secret_objective_deck:
+                if self._total_secrets_count(player_id) < 3 and self.state.secret_objective_deck:
                     self._emit("SECRET_OBJECTIVE_DRAWN", player_id, {"faction": player_id.value, "objective_id": self.state.secret_objective_deck[0]})
 
         if not self.state.secondary_queue:
@@ -3196,22 +3354,37 @@ class GameEngine:
     def _handle_score_objective(self, player_id: FactionId, action: ScoreObjectiveAction) -> StepResult:
         pl = self.state.players[player_id]
 
+        # Validate BOTH public and secret objectives BEFORE emitting any events (prevents emit-before-fail corruption!)
         if action.public_objective_id is not None:
             oid = action.public_objective_id
+            obj_def = OBJECTIVES.get(oid)
+            if obj_def is None or obj_def.stage not in (ObjectiveStage.STAGE_I, ObjectiveStage.STAGE_II):
+                return self._fail("INVALID_OBJECTIVE", f"'{oid}' is not a revealed Public Objective (Stage I/II).")
             if not can_score_objective(self.state, player_id, oid):
                 return self._fail("OBJECTIVE_REQUIREMENTS_NOT_MET", f"Cannot score public objective '{oid}'.")
+
+        if action.secret_objective_id is not None:
+            sid = action.secret_objective_id
+            sec_def = OBJECTIVES.get(sid)
+            if sid not in pl.secret_objectives or sec_def is None or sec_def.stage != ObjectiveStage.SECRET_STATUS:
+                return self._fail("INVALID_OBJECTIVE", f"'{sid}' is not a Status Phase secret objective in your hand.")
+            if not can_score_objective(self.state, player_id, sid):
+                return self._fail("OBJECTIVE_REQUIREMENTS_NOT_MET", f"Cannot score secret objective '{sid}'.")
+
+        if action.public_objective_id is not None:
             self._auto_pay_and_score_objective(
-                player_id, oid, action.spend_planets, action.spend_trade_goods, action.spend_tactic_tokens, action.spend_strategy_tokens
+                player_id,
+                action.public_objective_id,
+                action.spend_planets,
+                action.spend_trade_goods,
+                action.spend_tactic_tokens,
+                action.spend_strategy_tokens,
             )
             if self._check_victory():
                 return self._ok()
 
         if action.secret_objective_id is not None:
             sid = action.secret_objective_id
-            if sid not in pl.secret_objectives or OBJECTIVES[sid].stage != ObjectiveStage.SECRET_STATUS:
-                return self._fail("INVALID_OBJECTIVE", f"'{sid}' is not a Status Phase secret objective in your hand.")
-            if not can_score_objective(self.state, player_id, sid):
-                return self._fail("OBJECTIVE_REQUIREMENTS_NOT_MET", f"Cannot score secret objective '{sid}'.")
             self._emit(
                 "OBJECTIVE_SCORED",
                 player_id,
@@ -3268,6 +3441,9 @@ class GameEngine:
             player_id,
             {"faction": player_id.value, "tactic": action.tactic, "fleet": action.fleet, "strategy": action.strategy, "pop_redistribute_queue": True},
         )
+        for sid in sorted(self.state.systems.keys()):
+            if self.state.systems[sid].has_ships(player_id):
+                self._enforce_fleet_supply(sid, player_id)
         if not self.state.status_redistribute_queue:
             self._finish_status_phase()
         return self._ok()
@@ -3505,6 +3681,9 @@ class GameEngine:
                 for fid, pl in self.state.players.items():
                     if pl.fleet_tokens > 4:
                         self._emit("TOKENS_UPDATED", fid, {"faction": fid.value, "tactic": pl.tactic_tokens, "fleet": 4, "strategy": pl.strategy_tokens})
+                        for sid in sorted(self.state.systems.keys()):
+                            if self.state.systems[sid].has_ships(fid):
+                                self._enforce_fleet_supply(sid, fid)
             else:
                 for fid, pl in self.state.players.items():
                     self._emit("TOKENS_UPDATED", fid, {"faction": fid.value, "tactic": pl.tactic_tokens, "fleet": pl.fleet_tokens + 1, "strategy": pl.strategy_tokens})
@@ -3660,22 +3839,40 @@ class GameEngine:
             if ready:
                 self._emit("PLANETS_EXHAUSTED", faction, {"faction": faction.value, "planet_ids": [ready[0]]})
 
+    def _total_secrets_count(self, faction: FactionId) -> int:
+        pl = self.state.players[faction]
+        scored_secrets = sum(
+            1
+            for oid in pl.scored_objectives
+            if oid in OBJECTIVES
+            and OBJECTIVES[oid].stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
+        )
+        return len(pl.secret_objectives) + scored_secrets
+
+    def _can_place_structure(self, faction: FactionId, planet_id: str, unit_type: UnitType) -> bool:
+        found = self.state.find_planet(planet_id)
+        if found is None:
+            return False
+        _, planet = found
+        if planet.owner != faction:
+            return False
+        spec = get_unit_spec(unit_type, faction, set(self.state.players[faction].technologies))
+        if spec.plastic_limit is not None and count_player_plastic(self.state, faction, unit_type) >= spec.plastic_limit:
+            return False
+        if unit_type == UnitType.SPACE_DOCK and planet.unit_count(UnitType.SPACE_DOCK) >= 1:
+            return False
+        if unit_type == UnitType.PDS and planet.unit_count(UnitType.PDS) >= 2:
+            return False
+        return True
+
     def _place_structure_if_legal(
         self, faction: FactionId, planet_id: str, unit_type: UnitType, place_token: bool
     ) -> None:
+        if not self._can_place_structure(faction, planet_id, unit_type):
+            return
         found = self.state.find_planet(planet_id)
-        if found is None:
-            return
-        sys, planet = found
-        if planet.owner != faction:
-            return
-        spec = get_unit_spec(unit_type, faction, set(self.state.players[faction].technologies))
-        if spec.plastic_limit is not None and count_player_plastic(self.state, faction, unit_type) >= spec.plastic_limit:
-            return
-        if unit_type == UnitType.SPACE_DOCK and planet.unit_count(UnitType.SPACE_DOCK) >= 1:
-            return
-        if unit_type == UnitType.PDS and planet.unit_count(UnitType.PDS) >= 2:
-            return
+        assert found is not None
+        sys, _ = found
         self._emit(
             "STRUCTURE_PLACED",
             faction,
@@ -3684,7 +3881,7 @@ class GameEngine:
 
     def _apply_xxcha_peace_accords(self, faction: FactionId) -> None:
         my_sys_ids = {sid for sid, s in self.state.systems.items() if any(p.owner == faction for p in s.planets)}
-        adj_ids: set[str] = set()
+        adj_ids: set[str] = set(my_sys_ids)
         for sid in my_sys_ids:
             adj_ids.update(get_adjacent_systems(self.state, sid, include_wormholes=True))
         for sid in sorted(adj_ids):

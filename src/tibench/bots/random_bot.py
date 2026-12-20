@@ -182,6 +182,21 @@ class RandomBot:
             accept = self._rng.random() < 0.45
             if card == StrategyCardId.WARFARE and accept:
                 return ResolveSecondaryAction(card_id=card, accept=False)
+            if card == StrategyCardId.CONSTRUCTION and accept:
+                mine = controlled_planets(state, pid)
+                pds_cnt = count_player_plastic(state, pid, UnitType.PDS)
+                dock_cnt = count_player_plastic(state, pid, UnitType.SPACE_DOCK)
+                legal_pds = [p.planet_id for p in mine if p.unit_count(UnitType.PDS) < 2 and pds_cnt < 6]
+                legal_dock = [p.planet_id for p in mine if p.unit_count(UnitType.SPACE_DOCK) == 0 and dock_cnt < 3]
+                if legal_pds:
+                    return ResolveSecondaryAction(
+                        card_id=card, accept=True, params={"planet_id": self._rng.choice(legal_pds), "structure": "pds"}
+                    )
+                if legal_dock:
+                    return ResolveSecondaryAction(
+                        card_id=card, accept=True, params={"planet_id": self._rng.choice(legal_dock), "structure": "space_dock"}
+                    )
+                return ResolveSecondaryAction(card_id=card, accept=False)
             return ResolveSecondaryAction(card_id=card, accept=accept)
 
         if kind == "score_objective":
@@ -341,8 +356,15 @@ class RandomBot:
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
         nf_room = max(0, fleet_lim - existing_nf)
 
-        # Pick 1 affordable unit type
-        options = [UnitType.INFANTRY, UnitType.FIGHTER, UnitType.DESTROYER, UnitType.CRUISER, UnitType.CARRIER, UnitType.DREADNOUGHT]
+        # Pick 1 affordable unit type (only Infantry if Space Dock is blockaded by enemy ships)
+        is_blockaded = any(
+            other != pid and fl.total_ships() > 0 for other, fl in sys.space_units.items()
+        )
+        options = (
+            [UnitType.INFANTRY]
+            if is_blockaded
+            else [UnitType.INFANTRY, UnitType.FIGHTER, UnitType.DESTROYER, UnitType.CRUISER, UnitType.CARRIER, UnitType.DREADNOUGHT]
+        )
         self._rng.shuffle(options)
         for u in options:
             spec = get_unit_spec(u, pid, techs)

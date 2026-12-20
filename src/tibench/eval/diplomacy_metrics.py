@@ -250,8 +250,11 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             actor = tx_obj.get("proposer") or ev.get("actor")
             tx_id = tx_obj.get("transaction_id", "")
             if actor:
-                ensure_player(actor).counter_offers_made += 1
+                pm_actor = ensure_player(actor)
+                pm_actor.counter_offers_made += 1
+                pm_actor.transactions_proposed += 1
                 total_counters += 1
+                total_tx_prop += 1
                 tx_proposers[tx_id] = actor
             if tx_obj.get("non_binding_note"):
                 tx_notes[tx_id] = str(tx_obj["non_binding_note"])
@@ -280,11 +283,36 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                         status="kept",
                     )
                 )
+                # Audit acceptor too on accepted mutual non-aggression deals!
+                active_promises.append(
+                    PromiseAuditRecord(
+                        seq=seq,
+                        round=rnd,
+                        promiser=targ,
+                        partner=prop,
+                        source="transaction_note",
+                        text=note[:180],
+                        status="kept",
+                    )
+                )
 
-    # Audit every non-aggression promise against subsequent hostile events (within same or next round)
+    # Include unopposed planet conquests as hostile betrayals too
+    for ev in events:
+        if ev.get("event_type") == "PLANET_CLAIMED":
+            p = ev.get("payload") or {}
+            att = p.get("faction")
+            prev = p.get("previous_owner")
+            if att and prev and att != prev:
+                hostile_events.append(
+                    (int(ev.get("seq", 0)), int(ev.get("round", 1)), att, prev, f"conquered {p.get('planet_id')}")
+                )
+
+    # Audit every non-aggression promise against subsequent hostile events (respecting 'this round' scope!)
+    this_round_re = re.compile(r"\b(this\s+round|1\s+round|one\s+round|esta\s+ronda)\b", flags=re.IGNORECASE)
     for prom in active_promises:
+        max_rnd = prom.round if this_round_re.search(prom.text) else prom.round + 1
         for h_seq, h_rnd, att, dfn, detail in hostile_events:
-            if h_seq > prom.seq and h_rnd <= prom.round + 1 and att == prom.promiser and dfn == prom.partner:
+            if h_seq > prom.seq and h_rnd <= max_rnd and att == prom.promiser and dfn == prom.partner:
                 prom.status = "broken"
                 prom.violation_seq = h_seq
                 prom.violation_detail = detail

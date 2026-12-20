@@ -23,11 +23,6 @@ def combat_roll_modifier(
     mod = 0
     if faction == FactionId.SARDAKK:
         mod += 1
-        # Sardakk Flagship C'Morran N'orr gives +1 to other ships in space combat
-        if is_space:
-            fleet = state.systems[system_id].space_units.get(faction)
-            if fleet and fleet.count(UnitType.FLAGSHIP) > 0:
-                mod += 1
     elif faction == FactionId.JOL_NAR:
         mod -= 1
     if is_space and is_defender and state.systems[system_id].anomaly == AnomalyType.NEBULA:
@@ -58,6 +53,7 @@ def roll_space_combat_side(
 
     rolls: list[dict[str, Any]] = []
     hits = 0
+    has_sardakk_fs = faction == FactionId.SARDAKK and fleet.count(UnitType.FLAGSHIP) > 0
     for utype in sorted(fleet.units.keys(), key=lambda u: u.value):
         if utype not in SHIP_TYPES:
             continue
@@ -67,13 +63,15 @@ def roll_space_combat_side(
         spec = get_unit_spec(utype, faction, techs)
         if spec.combat is None:
             continue
+        # Sardakk Flagship C'Morran N'orr gives +1 to OTHER ships in space combat (not itself)
+        unit_mod = mod + (1 if has_sardakk_fs and utype != UnitType.FLAGSHIP else 0)
         for _ in range(count * spec.combat_dice):
             r = rng.randint(1, 10)
-            hit = (r + mod) >= spec.combat
+            hit = (r + unit_mod) >= spec.combat
             rerolled = False
             if not hit and barony_reroll:
                 r = rng.randint(1, 10)
-                hit = (r + mod) >= spec.combat
+                hit = (r + unit_mod) >= spec.combat
                 rerolled = True
             extra_hits = 0
             # Jol-Nar Flagship J.N.S. Hylarim: natural 9 or 10 produces 2 additional hits
@@ -86,7 +84,7 @@ def roll_space_combat_side(
                     "unit": utype.value,
                     "roll": r,
                     "target": spec.combat,
-                    "mod": mod,
+                    "mod": unit_mod,
                     "hit": hit,
                     "extra_hits": extra_hits,
                     "rerolled": rerolled,
@@ -297,7 +295,13 @@ def roll_ground_combat_side(
 
 
 def fleet_total_hp(fleet: SpaceFleet, faction: FactionId, techs: set[str], non_fighter_only: bool = False) -> int:
-    """Compute total absorbable hits (ships + undamaged sustain damage capacity)."""
+    """Compute total absorbable hits (ships + undamaged sustain damage capacity).
+
+    Note: Under Graviton Laser System (`non_fighter_only=True`), hits must be assigned to
+    non-fighter ships FIRST, and any excess hits spill over to fighters, so total absorbable HP
+    is still the entire fleet's HP when called with `non_fighter_only=False` or when computing
+    spillover. Pass `non_fighter_only=True` ONLY when specifically querying non-fighter HP.
+    """
     total = 0
     for utype, count in fleet.units.items():
         if utype not in SHIP_TYPES or count <= 0:
@@ -322,14 +326,19 @@ def is_hit_assignment_trivial(
     """Return True if assigning `hits` has no meaningful strategic choice."""
     if hits <= 0:
         return True
+    all_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=False)
+    if all_hp <= 0 or hits >= all_hp:
+        return True
+    if non_fighter_only:
+        nf_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=True)
+        # If hits >= non-fighter HP, every non-fighter is destroyed and remaining hits spill strictly to fighters (trivial!)
+        if hits >= nf_hp:
+            return True
     eligible_types = [
         u for u, c in fleet.units.items()
         if u in SHIP_TYPES and c > 0 and (not non_fighter_only or u in NON_FIGHTER_SHIPS)
     ]
     if not eligible_types:
-        return True
-    hp = fleet_total_hp(fleet, faction, techs, non_fighter_only)
-    if hits >= hp:
         return True
     if len(eligible_types) == 1:
         spec = get_unit_spec(eligible_types[0], faction, techs)
@@ -357,7 +366,11 @@ def auto_assign_hits(
     hits: int,
     non_fighter_only: bool = False,
 ) -> list[HitAssignment]:
-    """Deterministically generate optimal standard hit assignments (sustain first, then cheapest ship)."""
+    """Deterministically generate optimal standard hit assignments (sustain first, then cheapest ship).
+
+    With Graviton Laser System (`non_fighter_only=True`), non-fighter ships absorb hits first;
+    only excess hits beyond all non-fighter HP spill over to Fighters.
+    """
     assignments: list[HitAssignment] = []
     remaining = hits
     sim_units = dict(fleet.units)
@@ -379,12 +392,15 @@ def auto_assign_hits(
             sim_damaged[utype] = sim_damaged.get(utype, 0) + take
             remaining -= take
 
-    # 2. Destroy cheapest eligible ships
-    for utype in DESTROY_PRIORITY:
+    # 2. Destroy cheapest eligible ships (non-fighters first if Graviton Laser System)
+    destroy_order = (
+        tuple(u for u in DESTROY_PRIORITY if u in NON_FIGHTER_SHIPS) + (UnitType.FIGHTER,)
+        if non_fighter_only
+        else DESTROY_PRIORITY
+    )
+    for utype in destroy_order:
         if remaining <= 0:
             break
-        if non_fighter_only and utype not in NON_FIGHTER_SHIPS:
-            continue
         avail = sim_units.get(utype, 0)
         take = min(avail, remaining)
         if take > 0:
@@ -403,17 +419,24 @@ def validate_hit_assignments(
     assignments: list[HitAssignment],
     non_fighter_only: bool = False,
 ) -> tuple[bool, str]:
-    """Validate that `assignments` legally absorb min(hits, fleet_total_hp) hits."""
-    required = min(hits, fleet_total_hp(fleet, faction, techs, non_fighter_only))
+    """Validate that `assignments` legally absorb min(hits, fleet_total_hp) hits.
+
+    With Graviton Laser System (`non_fighter_only=True`), hits MUST be assigned to non-fighter
+    ships until all non-fighter HP is exhausted; any excess hits spill over to Fighters.
+    """
+    all_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=False)
+    nf_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=True) if non_fighter_only else 0
+    required = min(hits, all_hp)
+    required_nf = min(hits, nf_hp) if non_fighter_only else 0
+
     sim_units = {u: c for u, c in fleet.units.items() if u in SHIP_TYPES and c > 0}
     sim_damaged = dict(fleet.damaged)
 
     absorbed = 0
+    absorbed_nf = 0
     for a in assignments:
         if a.unit_type not in SHIP_TYPES:
             return False, f"Cannot assign space combat hit to non-ship '{a.unit_type.value}'."
-        if non_fighter_only and a.unit_type not in NON_FIGHTER_SHIPS:
-            return False, "Graviton Laser System requires assigning Space Cannon hits to non-fighter ships."
         spec = get_unit_spec(a.unit_type, faction, techs)
         if a.action == "sustain":
             if not spec.sustain_damage:
@@ -423,14 +446,26 @@ def validate_hit_assignments(
                 return False, f"Only {undamaged} undamaged {a.unit_type.value}(s) available to sustain."
             sim_damaged[a.unit_type] = sim_damaged.get(a.unit_type, 0) + a.count
             absorbed += a.count
+            if a.unit_type in NON_FIGHTER_SHIPS:
+                absorbed_nf += a.count
         else:
             avail = sim_units.get(a.unit_type, 0)
             if a.count > avail:
                 return False, f"Only {avail} {a.unit_type.value}(s) available to destroy."
+            # Destroying a unit preferentially destroys already-damaged units of that type
+            dmg_here = sim_damaged.get(a.unit_type, 0)
+            dmg_removed = min(dmg_here, a.count)
             sim_units[a.unit_type] = avail - a.count
-            sim_damaged[a.unit_type] = min(sim_damaged.get(a.unit_type, 0), sim_units[a.unit_type])
+            sim_damaged[a.unit_type] = min(max(0, dmg_here - dmg_removed), sim_units[a.unit_type])
             absorbed += a.count
+            if a.unit_type in NON_FIGHTER_SHIPS:
+                absorbed_nf += a.count
 
+    if non_fighter_only and absorbed_nf < required_nf:
+        return (
+            False,
+            f"Graviton Laser System requires assigning at least {required_nf} hit(s) to non-fighter ships first (assigned {absorbed_nf}).",
+        )
     if absorbed != required:
         return False, f"Must assign exactly {required} hit(s), assigned {absorbed}."
     return True, ""
@@ -440,8 +475,9 @@ def get_valid_retreat_systems(
     state: AuthoritativeState,
     faction: FactionId,
     system_id: str,
+    allow_empty_adjacent: bool = False,
 ) -> list[str]:
-    """Return adjacent systems containing friendly ships or controlled planets and no enemy ships."""
+    """Return adjacent systems eligible for retreat (friendly presence unless Skilled Retreat)."""
     techs = set(state.players[faction].technologies)
     valid: list[str] = []
     for adj_id in get_adjacent_systems(state, system_id, include_wormholes=True):
@@ -455,6 +491,9 @@ def get_valid_retreat_systems(
             for other, fleet in sys.space_units.items()
         )
         if has_enemy:
+            continue
+        if allow_empty_adjacent:
+            valid.append(adj_id)
             continue
         has_friendly_presence = sys.has_ships(faction) or any(p.owner == faction for p in sys.planets)
         if has_friendly_presence:

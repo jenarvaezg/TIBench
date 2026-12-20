@@ -93,8 +93,16 @@ class HeuristicBot:
 
         if kind == "respond_transaction":
             tx = decision.context["transaction"]
-            offer_val = tx["offer"]["trade_goods"] + tx["offer"]["commodities"] + 3 * len(tx["offer"]["promissory_notes"])
-            req_val = tx["request"]["trade_goods"] + tx["request"]["commodities"] + 3 * len(tx["request"]["promissory_notes"])
+
+            def _bundle_value(bundle: dict) -> int:
+                val = int(bundle.get("trade_goods", 0)) + int(bundle.get("commodities", 0))
+                for note in bundle.get("promissory_notes", []):
+                    # Support for the Throne is worth +1 VP — NEVER trade it away for 3 TG!
+                    val += 99 if str(note).endswith(":support_for_the_throne") else 3
+                return val
+
+            offer_val = _bundle_value(tx["offer"])
+            req_val = _bundle_value(tx["request"])
             if offer_val >= req_val:
                 return RespondTransactionAction(transaction_id=tx["transaction_id"], accept=True)
             # Counter-offer a fair mutual commodity wash if allowed (counter_count < 1)!
@@ -169,7 +177,8 @@ class HeuristicBot:
             )
             if use_shields:
                 rem_hits = max(0, decision.context["hits"] - 2)
-                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, False) if rem_hits > 0 else []
+                nf_only = decision.context.get("non_fighter_only", False)
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only) if rem_hits > 0 else []
             return CombatDecisionAction(assign_hits=assign, use_shields_holding=use_shields)
 
         if kind == "combat_retreat":
@@ -772,7 +781,13 @@ class HeuristicBot:
             target = pid.value if pid.value in outcomes else outcomes[0]
         elif adef.outcome_type == AgendaOutcomeType.ELECT_PLANET:
             my_pids = {p.planet_id for p in controlled_planets(state, pid)}
-            target = next((o for o in outcomes if o in my_pids), outcomes[0])
+            # Destructive agendas hurt the elected planet's owner -> elect a rival's planet, NEVER our own!
+            destructive = aid in ("colonial_redistribution", "core_mining", "demilitarized_zone")
+            if destructive:
+                rival_opts = [o for o in outcomes if o not in my_pids]
+                target = rival_opts[0] if rival_opts else outcomes[0]
+            else:
+                target = next((o for o in outcomes if o in my_pids), outcomes[0])
         else:
             # FOR_AGAINST heuristic
             if aid in ("seed_of_an_empire",):

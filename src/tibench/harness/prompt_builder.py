@@ -44,12 +44,14 @@ UNIT_SHORT: dict[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class PromptBlocks:
-    """Three volatility-ordered prompt blocks optimized for provider & local KV prefix caching."""
+    """Volatility-ordered prompt blocks optimized for provider & local KV prefix caching."""
 
     static_system: str       # Block 1: Shared rules + Variant B protocol (identical across ALL players)
-    semi_static_context: str # Block 2: Shared public round summaries + compact board + append-only public log
+    semi_static_context: str # Block 2 (combined): Shared public round summaries + compact board + public round events
     dynamic_prompt: str      # Block 3: Faction dossier, private hand, closed options / legal domain, chat & budget
     tools: list[ToolSpec]    # Static 15-tool catalog pinned alongside Block 1
+    round_static_context: str = ""  # Block 2a: Immutable for the entire round (Anthropic Breakpoint 3!)
+    round_events_log: str = ""      # Block 2b: Append-only public events of current round (does NOT bust Breakpoint 3)
 
     def static_prefix_hash(self) -> str:
         return hashlib.sha256(self.static_system.encode("utf-8")).hexdigest()[:16]
@@ -141,7 +143,15 @@ def _format_compact_board(state: AuthoritativeState) -> str:
                     if c > 0
                 )
                 own = p.owner.value if p.owner else "-"
-                p_strs.append(f"{p.planet_id}({p.resources}R/{p.influence}I,{own}{',' + u_str if u_str else ''})")
+                meta_tags = []
+                if p.trait is not None:
+                    meta_tags.append(p.trait.value[0].upper())
+                if p.tech_specialty is not None:
+                    meta_tags.append("T:" + p.tech_specialty.value[0].upper())
+                if u_str:
+                    meta_tags.append(u_str)
+                extra = ("," + ",".join(meta_tags)) if meta_tags else ""
+                p_strs.append(f"{p.planet_id}({p.resources}R/{p.influence}I,{own}{extra})")
             parts.append("P:" + ";".join(p_strs))
 
         ship_strs = []
@@ -531,16 +541,19 @@ class ThreeBlockPromptBuilder:
         aux_budget_remaining: int = 4,
     ) -> PromptBlocks:
         """Assemble the 3 volatility-ordered prompt blocks (Blocks 1 & 2 identical across all seats)."""
-        semi_parts: list[str] = []
+        static_parts: list[str] = []
         if self._completed_round_summaries:
-            semi_parts.append("=== PREVIOUS ROUNDS ===")
-            semi_parts.extend(self._completed_round_summaries)
-        semi_parts.append(f"=== ROUND {self._current_round} START (PUBLIC) ===")
-        semi_parts.append(self._round_start_snapshot)
-        semi_parts.append(f"=== ROUND {self._current_round} EVENTS ===")
+            static_parts.append("=== PREVIOUS ROUNDS ===")
+            static_parts.extend(self._completed_round_summaries)
+        static_parts.append(f"=== ROUND {self._current_round} START (PUBLIC) ===")
+        static_parts.append(self._round_start_snapshot)
+        round_static = "\n".join(static_parts)
+
+        events_parts: list[str] = [f"=== ROUND {self._current_round} EVENTS ==="]
         if self._current_round_events:
-            semi_parts.extend(self._current_round_events)
-        semi_static = "\n".join(semi_parts)
+            events_parts.extend(self._current_round_events)
+        round_events = "\n".join(events_parts)
+        semi_static = round_static + "\n" + round_events
 
         # Block 3: Dynamic (bounded context <= ~1,100 tokens!)
         view = build_player_view(state, self.faction, decision)
@@ -567,11 +580,37 @@ class ThreeBlockPromptBuilder:
             allowed_tools = allowed_all
 
         compact_domain: dict[str, Any]
-        if closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS:
+        if decision.kind == "play_reactive":
+            # Preserve full reactive window context so LLM knows WHAT it is Sabotaging / Direct Hitting / Vetoing!
+            compact_domain = {
+                "kind": decision.kind,
+                "window_type": decision.context.get("window_type"),
+                "window_context": decision.context.get("window_context", {}),
+            }
+        elif decision.kind == "combat_retreat":
+            cb_sid = decision.context.get("system_id")
+            fleets_here = {}
+            if cb_sid and cb_sid in state.systems:
+                for f_id, fl in state.systems[cb_sid].space_units.items():
+                    if not fl.is_empty():
+                        fleets_here[f_id.value] = {u.value: c for u, c in fl.units.items() if c > 0}
+            compact_domain = {
+                "kind": decision.kind,
+                "system_id": cb_sid,
+                "round_num": decision.context.get("round_num"),
+                "fleets_in_combat": fleets_here,
+                "valid_retreat_systems": decision.context.get("valid_retreat_systems", []),
+            }
+        elif closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS:
             compact_domain = {"kind": decision.kind}
         elif decision.kind == "action_turn":
-            # Strip duplicate planet details (already in Block 2 MAP) and cap detailed entries at top 16 nearest for 6P ctx fit!
+            # Strip duplicate planet details (already in Block 2 MAP) and cap at 16,
+            # ALWAYS keeping player's Space Dock systems so 6P never chops off Home Space Dock!
             compact_domain = dict(legal_dom)
+            all_act = list(legal_dom.get("activatable_systems", []))
+            dock_entries = [s for s in all_act if s.get("has_friendly_dock")]
+            non_dock_entries = [s for s in all_act if not s.get("has_friendly_dock")]
+            selected_act = non_dock_entries[: max(0, 16 - len(dock_entries))] + dock_entries
             compact_domain["activatable_systems"] = [
                 {
                     "id": s["system_id"],
@@ -582,7 +621,7 @@ class ThreeBlockPromptBuilder:
                     "dock": s["has_friendly_dock"],
                     "can_invade": s["can_carry_infantry"],
                 }
-                for s in legal_dom.get("activatable_systems", [])[:16]
+                for s in selected_act
             ]
         else:
             compact_domain = legal_dom
@@ -590,6 +629,8 @@ class ThreeBlockPromptBuilder:
         dyn_payload: dict[str, Any] = {
             "round": state.round,
             "phase": state.phase.value,
+            "speaker": state.speaker.value,
+            "custodians_claimed": state.custodians_claimed,
             "you": view["you"],
             "public_objectives": [
                 {
@@ -597,6 +638,8 @@ class ThreeBlockPromptBuilder:
                     "vp": o["vp"],
                     "desc": o["description"],
                     "scorable_now": o["scorable_now_by_you"],
+                    "you_scored": self.faction.value in o.get("scored_by", []),
+                    "scored_by": o.get("scored_by", []),
                 }
                 for o in view["public_objectives"]
             ],
@@ -632,4 +675,6 @@ class ThreeBlockPromptBuilder:
             semi_static_context=semi_static,
             dynamic_prompt="\n".join(dyn_lines),
             tools=self._tools,
+            round_static_context=round_static,
+            round_events_log=round_events,
         )

@@ -63,6 +63,13 @@ class PlackettLuceModel:
         """
         if len(ranked_participants) < 2:
             return
+        # Pure mirror / self-play match (only 1 unique model) carries zero external skill signal;
+        # skip so sigma doesn't artificially shrink and inflate ordinal!
+        unique_models = {mid for mid, _ in ranked_participants}
+        if len(unique_models) < 2:
+            for mid in unique_models:
+                self.get_rating(mid).matches += len(ranked_participants)
+            return
 
         # Snapshot priors and add dynamics factor tau
         k = len(ranked_participants)

@@ -82,6 +82,7 @@ class PlayerStrategicProfile:
             "rank": self.rank,
             "won": self.won,
             "vp_by_round": dict(self.vp_by_round),
+            "vp_per_round": round(self.vp_final / max(1, rounds_played), 2),
             "objective_tempo": round(self.objective_tempo, 2) if self.objective_tempo is not None else None,
             "activations_total": self.activations_total,
             "activations_productive": self.activations_productive,
@@ -178,7 +179,8 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
     profiles: dict[str, PlayerStrategicProfile] = {}
     vp_live: dict[str, int] = {}
     mecatol_owner: str | None = None
-    # Track whether each player's most recent activation had a non-empty move or production
+    mecatol_counted_rounds: set[int] = set()
+    # Track whether each player's most recent activation had a non-empty move, landing, or production
     open_activation_productive: dict[str, bool] = {}
 
     def ensure(fid: str) -> PlayerStrategicProfile:
@@ -218,7 +220,8 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         # Snapshot VP at end of round / status
                         for fid, vp_val in vp_live.items():
                             ensure(fid).vp_by_round[rnd] = vp_val
-                    if p.get("phase") == "status" and mecatol_owner is not None:
+                    if p.get("phase") == "status" and mecatol_owner is not None and rnd not in mecatol_counted_rounds:
+                        mecatol_counted_rounds.add(rnd)
                         ensure(mecatol_owner).mecatol_control_rounds += 1
 
                 elif et == "SYSTEM_ACTIVATED":
@@ -236,6 +239,11 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         ensure(fid).fleet_moves += 1
                         if fid in open_activation_productive:
                             open_activation_productive[fid] = True
+
+                elif et == "UNITS_LANDED":
+                    fid = p.get("faction")
+                    if fid and fid in open_activation_productive:
+                        open_activation_productive[fid] = True
 
                 elif et == "UNITS_PRODUCED":
                     fid = p.get("faction")

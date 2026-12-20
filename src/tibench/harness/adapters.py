@@ -74,6 +74,34 @@ def _to_openai_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     ]
 
 
+def _extract_balanced_json_object(text: str, start_idx: int) -> str | None:
+    """Extract a single balanced JSON object starting at `start_idx` (ignoring braces inside strings)."""
+    if start_idx < 0 or start_idx >= len(text) or text[start_idx] != "{":
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start_idx, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start_idx : i + 1]
+    return None
+
+
 def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, Any]]:
     """Fallback parser if a local model emits JSON or `tool_name({...})` inside text content."""
     import re
@@ -81,45 +109,53 @@ def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, An
     text = raw_text.strip()
     if not text:
         return None, {}
-    # Pattern 1: Python/JS style `tool_name({...})`
-    fn_match = re.search(r"\b([a-z][a-z0-9_]+)\s*\(\s*(\{.*\})\s*\)", text, flags=re.DOTALL)
-    if fn_match:
-        cand_name, cand_json = fn_match.group(1), fn_match.group(2)
-        try:
-            args_obj = json.loads(cand_json)
-            if isinstance(args_obj, dict):
-                return cand_name, args_obj
-        except json.JSONDecodeError:
-            pass
+    # Pattern 1: Python/JS style `tool_name({...})` using balanced brace extraction (non-greedy!)
+    for fn_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(\s*\{", text):
+        cand_name = fn_match.group(1)
+        brace_pos = text.find("{", fn_match.start())
+        cand_json = _extract_balanced_json_object(text, brace_pos)
+        if cand_json:
+            try:
+                args_obj = json.loads(cand_json)
+                if isinstance(args_obj, dict):
+                    return cand_name, args_obj
+            except json.JSONDecodeError:
+                pass
     # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` (optionally inside code fences)
+    candidates: list[str] = []
     if "```" in text:
-        parts = text.split("```")
-        for part in parts:
+        for part in text.split("```"):
             candidate = part.strip()
             if candidate.startswith("json"):
                 candidate = candidate[4:].strip()
-            if candidate.startswith("{") and candidate.endswith("}"):
-                text = candidate
-                break
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
-        return None, {}
-    try:
-        obj = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return None, {}
-    if not isinstance(obj, dict):
-        return None, {}
-    name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
-    args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
-    if isinstance(args, str):
+            if candidate.startswith("{"):
+                balanced = _extract_balanced_json_object(candidate, 0)
+                if balanced:
+                    candidates.append(balanced)
+    idx = text.find("{")
+    while idx != -1:
+        balanced = _extract_balanced_json_object(text, idx)
+        if balanced:
+            candidates.append(balanced)
+            idx = text.find("{", idx + len(balanced))
+        else:
+            break
+    for cand in candidates:
         try:
-            args = json.loads(args)
+            obj = json.loads(cand)
         except json.JSONDecodeError:
-            args = {}
-    if isinstance(name, str) and isinstance(args, dict):
-        return name, args
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+        if name:
+            args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    return "__MALFORMED_JSON__", {"raw_tool": str(name), "error": "Malformed JSON arguments string"}
+            return str(name), (args if isinstance(args, dict) else {})
     return None, {}
 
 
@@ -167,10 +203,10 @@ class OpenAIAdapter:
             reraise=True,
         )
         async def _call() -> Any:
+            low_model = self.model_id.lower().split("/")[-1]
+            is_reasoning_model = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
             kwargs: dict[str, Any] = {
                 "model": self.model_id,
-                "temperature": self.temperature,
-                "max_tokens": self.max_tokens,
                 "messages": [
                     {"role": "system", "content": blocks.static_system},
                     {"role": "user", "content": blocks.semi_static_context},
@@ -179,6 +215,11 @@ class OpenAIAdapter:
                 "tools": _to_openai_tools(blocks.tools),
                 "tool_choice": "required" if self._strict_tool_choice else "auto",
             }
+            if is_reasoning_model:
+                kwargs["max_completion_tokens"] = max(self.max_tokens, 1600)
+            else:
+                kwargs["temperature"] = self.temperature
+                kwargs["max_tokens"] = self.max_tokens
             if self._strict_tool_choice:
                 kwargs["parallel_tool_calls"] = False
             if self._num_ctx is not None:
@@ -194,11 +235,18 @@ class OpenAIAdapter:
         tool_args: dict[str, Any] = {}
         if msg.tool_calls:
             tc = msg.tool_calls[0]
-            tool_name = tc.function.name
+            orig_name = tc.function.name
             try:
-                tool_args = json.loads(tc.function.arguments or "{}")
-            except json.JSONDecodeError:
-                tool_args = {}
+                parsed_args = json.loads(tc.function.arguments or "{}")
+                if isinstance(parsed_args, dict):
+                    tool_name = orig_name
+                    tool_args = parsed_args
+                else:
+                    tool_name = "__MALFORMED_JSON__"
+                    tool_args = {"raw_tool": orig_name, "error": "Tool arguments must be a JSON object"}
+            except json.JSONDecodeError as exc:
+                tool_name = "__MALFORMED_JSON__"
+                tool_args = {"raw_tool": orig_name, "error": str(exc)}
         elif msg.content:
             tool_name, tool_args = _extract_fallback_tool_call(msg.content)
 
@@ -283,6 +331,29 @@ class AnthropicAdapter:
             reraise=True,
         )
         async def _call() -> Any:
+            # Split Block 2a (immutable all round -> Breakpoint 3) from Block 2b (mutating events, uncached)
+            # so mid-round public events NEVER force 1.25x cache_creation rewrites!
+            user_blocks: list[dict[str, Any]] = []
+            if blocks.round_static_context:
+                user_blocks.append(
+                    {
+                        "type": "text",
+                        "text": blocks.round_static_context,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                )
+                if blocks.round_events_log:
+                    user_blocks.append({"type": "text", "text": blocks.round_events_log})
+            else:
+                user_blocks.append(
+                    {
+                        "type": "text",
+                        "text": blocks.semi_static_context,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                )
+            user_blocks.append({"type": "text", "text": blocks.dynamic_prompt})
+
             return await self._client.messages.create(
                 model=self.model_id,
                 max_tokens=self.max_tokens,
@@ -295,23 +366,8 @@ class AnthropicAdapter:
                     }
                 ],
                 tools=_to_anthropic_tools(blocks.tools),
-                tool_choice={"type": "any"},
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": blocks.semi_static_context,
-                                "cache_control": {"type": "ephemeral"},
-                            },
-                            {
-                                "type": "text",
-                                "text": blocks.dynamic_prompt,
-                            },
-                        ],
-                    }
-                ],
+                tool_choice={"type": "any", "disable_parallel_tool_use": True},
+                messages=[{"role": "user", "content": user_blocks}],
             )
 
         t0 = time.perf_counter()
@@ -422,18 +478,32 @@ class GeminiAdapter:
             )
             for t in blocks.tools
         ]
-        config = types.GenerateContentConfig(
-            system_instruction=blocks.static_system,
-            temperature=self.temperature,
-            max_output_tokens=self.max_tokens,
-            tools=[types.Tool(function_declarations=decls)],
-            tool_config=types.ToolConfig(
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": blocks.static_system,
+            "temperature": self.temperature,
+            "max_output_tokens": max(self.max_tokens, 1024) if "2.5" in self.model_id else self.max_tokens,
+            "tools": [types.Tool(function_declarations=decls)],
+            "tool_config": types.ToolConfig(
                 function_calling_config=types.FunctionCallingConfig(mode="ANY")
             ),
-        )
+        }
+        # Cap Gemini 2.5 thinking budget so thoughts never starve function_call output
+        if "2.5" in self.model_id and hasattr(types, "ThinkingConfig"):
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=256)
+        config = types.GenerateContentConfig(**config_kwargs)
+
+        def _is_retryable_gemini_err(exc: BaseException) -> bool:
+            if isinstance(exc, (TimeoutError, ConnectionError)):
+                return True
+            if isinstance(exc, errors.APIError):
+                code = getattr(exc, "code", None)
+                return code in (None, 408, 429, 500, 502, 503, 504)
+            return False
+
+        from tenacity import retry_if_exception
 
         @retry(
-            retry=retry_if_exception_type((errors.APIError, TimeoutError, ConnectionError)),
+            retry=retry_if_exception(_is_retryable_gemini_err),
             wait=wait_exponential(multiplier=1, min=1, max=20),
             stop=stop_after_attempt(4),
             reraise=True,
@@ -451,20 +521,27 @@ class GeminiAdapter:
 
         tool_name: str | None = None
         tool_args: dict[str, Any] = {}
+        raw_text = ""
         if getattr(resp, "function_calls", None):
             fc = resp.function_calls[0]
             tool_name = fc.name
             tool_args = dict(fc.args) if fc.args else {}
+        else:
+            raw_text = str(getattr(resp, "text", "") or "")
+            if raw_text:
+                tool_name, tool_args = _extract_fallback_tool_call(raw_text)
 
         um = getattr(resp, "usage_metadata", None)
         prompt_toks = getattr(um, "prompt_token_count", 0) or 0
         cached_toks = getattr(um, "cached_content_token_count", 0) or 0
-        out_toks = getattr(um, "candidates_token_count", 0) or 0
+        cand_toks = getattr(um, "candidates_token_count", 0) or 0
+        thought_toks = getattr(um, "thoughts_token_count", 0) or 0
+        out_toks = cand_toks + thought_toks
 
         return LLMResponse(
             tool_name=tool_name,
             tool_args=tool_args,
-            raw_text="",
+            raw_text=raw_text,
             usage=TokenUsage(
                 input_tokens=max(0, prompt_toks - cached_toks),
                 cache_read_tokens=cached_toks,
@@ -584,15 +661,26 @@ class OllamaAdapter:
         tcalls = msg.get("tool_calls") or []
         if tcalls:
             fn = tcalls[0].get("function") or {}
-            tool_name = fn.get("name")
+            orig_name = fn.get("name")
             raw_args = fn.get("arguments")
             if isinstance(raw_args, dict):
+                tool_name = orig_name
                 tool_args = raw_args
             elif isinstance(raw_args, str):
                 try:
-                    tool_args = json.loads(raw_args)
-                except json.JSONDecodeError:
-                    tool_args = {}
+                    parsed_args = json.loads(raw_args)
+                    if isinstance(parsed_args, dict):
+                        tool_name = orig_name
+                        tool_args = parsed_args
+                    else:
+                        tool_name = "__MALFORMED_JSON__"
+                        tool_args = {"raw_tool": orig_name, "error": "Arguments must be JSON object"}
+                except json.JSONDecodeError as exc:
+                    tool_name = "__MALFORMED_JSON__"
+                    tool_args = {"raw_tool": orig_name, "error": str(exc)}
+            else:
+                tool_name = orig_name
+                tool_args = {}
         elif msg.get("content"):
             tool_name, tool_args = _extract_fallback_tool_call(str(msg["content"]))
 

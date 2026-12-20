@@ -336,6 +336,14 @@ def parse_tool_call(
             detail="You did not invoke any tool. Call exactly one allowed tool.",
             hint=f"Allowed tool(s) for '{decision_kind}': {list(allowed)}",
         )
+    if tool_name == "__MALFORMED_JSON__":
+        raw_t = (tool_args or {}).get("raw_tool", "unknown")
+        err_msg = (tool_args or {}).get("error", "JSON decode error")
+        return None, None, ValidationErrorDetail(
+            error="MALFORMED_TOOL_JSON",
+            detail=f"Truncated or invalid JSON arguments for tool '{raw_t}': {err_msg}",
+            hint=f"Emit complete, valid JSON for one of: {list(allowed)}",
+        )
     if tool_name not in TOOL_MODEL_REGISTRY:
         return None, None, ValidationErrorDetail(
             error="UNKNOWN_TOOL",
@@ -405,6 +413,12 @@ def parse_tool_call(
                 error="INVALID_OPTION_ID",
                 detail=f"Unknown option_id '{parsed.option_id}'.",
                 hint=f"Valid option_ids: {list(opt_map.keys())}",
+            )
+        if isinstance(chosen.action, ProposeTransactionAction) and aux_budget_remaining <= 0:
+            return None, None, ValidationErrorDetail(
+                error="TURN_BUDGET_EXHAUSTED",
+                detail="Auxiliary turn budget is 0; cannot propose another transaction.",
+                hint="Choose the finish/stay-silent option instead.",
             )
         return "terminal", chosen.action, None
 

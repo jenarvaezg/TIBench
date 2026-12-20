@@ -193,6 +193,7 @@ class CombatContext(BaseModel):
     start_of_round_checked: int = 0
     round_rolled: bool = False
     retreat_checked_round: int = 0
+    retreat_checked_factions: list[FactionId] = Field(default_factory=list)
     pending_hits: dict[FactionId, int] = Field(default_factory=dict)
     pending_non_fighter_hits: dict[FactionId, int] = Field(default_factory=dict)
     attacker_morale_boost: bool = False
@@ -239,6 +240,7 @@ class TacticalContext(BaseModel):
     awaiting_landings: bool = False
     awaiting_production: bool = False
     space_cannon_pending: dict[FactionId, tuple[int, bool]] = Field(default_factory=dict)
+    space_cannon_shooter: FactionId | None = None
     combat: CombatContext | None = None
 
 

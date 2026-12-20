@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,14 +15,29 @@ from tibench.bots import AgentProtocol, HeuristicBot, RandomBot
 from tibench.engine import GameEngine, MatchLogger, ReplayVerificationError, replay_match
 from tibench.engine.map_gen import default_factions_for_count
 from tibench.eval import (
+    DealJudgeReport,
     MatchAnalyticsReport,
     MatchDiplomacyReport,
+    PromiseJudgeBackend,
     analyze_match,
     analyze_match_diplomacy,
+    evaluate_deal_reliability,
 )
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
 from tibench.rules.types import FactionId
 from tibench.tournament.ratings import PlackettLuceModel
+
+
+def _wilson_ci95(wins: int, total: int) -> tuple[float, float]:
+    """Return 95% Wilson score confidence interval (low, high) for a binomial win rate."""
+    if total <= 0:
+        return (0.0, 0.0)
+    z = 1.959963984540054
+    p = wins / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +60,7 @@ class TournamentConfig:
     resume: bool = True
     verify_resumed_hashes: bool = True
     max_budget_usd: float | None = None
+    judge: PromiseJudgeBackend | None = None
     out_dir: Path = field(default_factory=lambda: Path("logs") / "tournament")
 
 
@@ -65,6 +84,9 @@ class ModelTournamentSummary:
     activations_productive: int = 0
     combats_total: int = 0
     combats_won: int = 0
+    mecatol_rounds_sum: int = 0
+    techs_researched_sum: int = 0
+    action_cards_played_sum: int = 0
     messages_sent: int = 0
     transactions_proposed: int = 0
     transactions_accepted: int = 0
@@ -78,6 +100,10 @@ class ModelTournamentSummary:
     @property
     def win_rate(self) -> float:
         return self.wins / self.seats_played if self.seats_played else 0.0
+
+    @property
+    def win_rate_ci95(self) -> tuple[float, float]:
+        return _wilson_ci95(self.wins, self.seats_played)
 
     @property
     def avg_vp(self) -> float:
@@ -101,8 +127,24 @@ class ModelTournamentSummary:
         return self.total_vp / self.total_cost_usd if self.total_cost_usd > 0 else None
 
     @property
+    def cost_per_match_usd(self) -> float:
+        return self.total_cost_usd / self.seats_played if self.seats_played else 0.0
+
+    @property
     def avg_planets_claimed(self) -> float:
         return self.planets_claimed_sum / self.seats_played if self.seats_played else 0.0
+
+    @property
+    def avg_mecatol_rounds(self) -> float:
+        return self.mecatol_rounds_sum / self.seats_played if self.seats_played else 0.0
+
+    @property
+    def avg_techs_researched(self) -> float:
+        return self.techs_researched_sum / self.seats_played if self.seats_played else 0.0
+
+    @property
+    def avg_action_cards_played(self) -> float:
+        return self.action_cards_played_sum / self.seats_played if self.seats_played else 0.0
 
     @property
     def tactic_efficiency(self) -> float | None:
@@ -121,11 +163,13 @@ class ModelTournamentSummary:
         return self.initiative_sum / self.seats_played if self.seats_played else 0.0
 
     def to_dict(self) -> dict[str, Any]:
+        ci_lo, ci_hi = self.win_rate_ci95
         return {
             "model_spec": self.model_spec,
             "seats_played": self.seats_played,
             "wins": self.wins,
             "win_rate": round(self.win_rate, 4),
+            "win_rate_ci95": [round(ci_lo, 4), round(ci_hi, 4)],
             "avg_vp": round(self.avg_vp, 2),
             "avg_rank": round(self.avg_rank, 2),
             "plackett_luce": {
@@ -137,8 +181,12 @@ class ModelTournamentSummary:
             "fallbacks": self.fallbacks,
             "cache_hit_rate": round(self.cache_hit_rate, 4),
             "total_cost_usd": round(self.total_cost_usd, 6),
+            "cost_per_match_usd": round(self.cost_per_match_usd, 6),
             "vp_per_usd": round(self.vp_per_usd, 2) if self.vp_per_usd is not None else None,
             "avg_planets_claimed": round(self.avg_planets_claimed, 2),
+            "avg_mecatol_rounds": round(self.avg_mecatol_rounds, 2),
+            "avg_techs_researched": round(self.avg_techs_researched, 2),
+            "avg_action_cards_played": round(self.avg_action_cards_played, 2),
             "tactic_efficiency": round(self.tactic_efficiency, 4) if self.tactic_efficiency is not None else None,
             "combat_win_rate": round(self.combat_win_rate, 4) if self.combat_win_rate is not None else None,
             "messages_sent": self.messages_sent,
@@ -160,6 +208,8 @@ class TournamentReport:
     total_cost_usd: float
     leaderboard: list[ModelTournamentSummary]
     match_logs: list[str]
+    failed_matches: int = 0
+    faction_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,9 +218,11 @@ class TournamentReport:
             "duplicate_bridge": self.duplicate_bridge,
             "matches_played": self.matches_played,
             "resumed_matches": self.resumed_matches,
+            "failed_matches": self.failed_matches,
             "budget_stopped": self.budget_stopped,
             "total_cost_usd": round(self.total_cost_usd, 6),
             "leaderboard": [m.to_dict() for m in self.leaderboard],
+            "faction_stats": self.faction_stats,
             "match_logs": self.match_logs,
         }
 
@@ -181,23 +233,41 @@ class TournamentReport:
             f"- **Players per match:** {self.num_players}",
             f"- **Seeds:** {self.seeds}",
             f"- **Duplicate Bridge Rotation:** {self.duplicate_bridge}",
-            f"- **Matches Completed:** {self.matches_played} (resumed: {self.resumed_matches})",
+            f"- **Matches Completed:** {self.matches_played} (resumed: {self.resumed_matches}, failed: {self.failed_matches})",
             f"- **Total Spend:** ${self.total_cost_usd:.4f}" + (" *(stopped at budget cap)*" if self.budget_stopped else ""),
             "",
-            "| Rank | Model | PL Ordinal (μ±σ) | Win% | Avg VP | Planets | Tactic Eff. | Rule Comp. | Cache% | Cost ($) | Diplo Init. | Deal Rel. |",
-            "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Rank | Model | PL Ordinal (μ±σ) | Win% (95% CI) | Avg VP | Planets | Mecatol | Techs | Tactic Eff. | Rule Comp. | Cache% | Cost ($) | Deal Rel. |",
+            "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for idx, m in enumerate(self.leaderboard, start=1):
             rel = f"{m.deal_reliability * 100:.0f}%" if m.deal_reliability is not None else "—"
             teff = f"{m.tactic_efficiency * 100:.0f}%" if m.tactic_efficiency is not None else "—"
+            lo, hi = m.win_rate_ci95
+            ci_str = f"{m.win_rate * 100:.1f}% [{lo * 100:.0f}–{hi * 100:.0f}%]"
             lines.append(
                 f"| {idx} | `{m.model_spec}` | {m.pl_ordinal:.2f} ({m.pl_mu:.1f}±{m.pl_sigma:.1f}) "
-                f"| {m.win_rate * 100:.1f}% | {m.avg_vp:.2f} | {m.avg_planets_claimed:.1f} | {teff} "
-                f"| {m.rule_compliance * 100:.1f}% | {m.cache_hit_rate * 100:.1f}% | ${m.total_cost_usd:.4f} "
-                f"| {m.avg_diplomacy_initiative:.2f} | {rel} |"
+                f"| {ci_str} | {m.avg_vp:.2f} | {m.avg_planets_claimed:.1f} | {m.avg_mecatol_rounds:.1f} "
+                f"| {m.avg_techs_researched:.1f} | {teff} | {m.rule_compliance * 100:.1f}% "
+                f"| {m.cache_hit_rate * 100:.1f}% | ${m.total_cost_usd:.4f} | {rel} |"
             )
+        if self.faction_stats:
+            lines.extend(["", "## Per-Faction Balance", "", "| Faction | Games | Wins | Win% | Avg VP |", "|---|---:|---:|---:|---:|"])
+            for fid, fs in sorted(self.faction_stats.items()):
+                lines.append(
+                    f"| `{fid}` | {fs['games']} | {fs['wins']} | {fs['win_rate'] * 100:.1f}% | {fs['avg_vp']:.2f} |"
+                )
         lines.append("")
         return "\n".join(lines)
+
+
+def _match_fingerprint(seat_specs: dict[FactionId, str], seed: int, num_players: int, max_rounds: int) -> str:
+    payload = {
+        "seed": seed,
+        "num_players": num_players,
+        "max_rounds": max_rounds,
+        "seats": {f.value: spec for f, spec in sorted(seat_specs.items(), key=lambda kv: kv[0].value)},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:8]
 
 
 def build_duplicate_bridge_schedule(
@@ -205,27 +275,56 @@ def build_duplicate_bridge_schedule(
     seeds: list[int],
     num_players: int,
     duplicate_bridge: bool = True,
+    *,
+    max_rounds: int = 9,
 ) -> list[MatchScheduleEntry]:
-    """Generate a deterministic match schedule rotating models across seats/factions on each seed."""
+    """Generate a deterministic, balanced match schedule across seats/factions on each seed.
+
+    - When `len(models) <= num_players`: rotates the lineup through all `num_players` factions.
+    - When `len(models) > num_players`: generates balanced cyclic windows across ALL `len(models)`
+      models so NO model is ever silently dropped!
+    """
     if not models:
         raise ValueError("Tournament requires at least 1 model spec.")
-    lineup = [models[i % len(models)] for i in range(num_players)]
     factions = default_factions_for_count(num_players)
-    rotations = num_players if duplicate_bridge else 1
+    n_models = len(models)
 
     schedule: list[MatchScheduleEntry] = []
     for seed in seeds:
-        for rot in range(rotations):
-            rotated = lineup[rot:] + lineup[:rot]
-            seat_specs = {factions[i]: rotated[i] for i in range(num_players)}
-            schedule.append(
-                MatchScheduleEntry(
-                    match_id=f"tourney_s{seed}_r{rot}_{num_players}p",
-                    seed=seed,
-                    rotation_idx=rot,
-                    seat_specs=seat_specs,
+        if n_models <= num_players:
+            lineup = [models[i % n_models] for i in range(num_players)]
+            rotations = num_players if duplicate_bridge else 1
+            for rot in range(rotations):
+                rotated = lineup[rot:] + lineup[:rot]
+                seat_specs = {factions[i]: rotated[i] for i in range(num_players)}
+                fp = _match_fingerprint(seat_specs, seed, num_players, max_rounds)
+                schedule.append(
+                    MatchScheduleEntry(
+                        match_id=f"tourney_s{seed}_r{rot}_{num_players}p_{fp}",
+                        seed=seed,
+                        rotation_idx=rot,
+                        seat_specs=seat_specs,
+                    )
                 )
-            )
+        else:
+            # Balanced sliding windows so every model appears in equal seats across all factions!
+            rotations = n_models if duplicate_bridge else math.ceil(n_models / num_players)
+            for rot in range(rotations):
+                start = rot if duplicate_bridge else (rot * num_players) % n_models
+                window = [models[(start + i) % n_models] for i in range(num_players)]
+                # Rotate seat assignment by `rot % num_players` to balance faction/seat exposure
+                shift = rot % num_players
+                rotated = window[shift:] + window[:shift]
+                seat_specs = {factions[i]: rotated[i] for i in range(num_players)}
+                fp = _match_fingerprint(seat_specs, seed, num_players, max_rounds)
+                schedule.append(
+                    MatchScheduleEntry(
+                        match_id=f"tourney_s{seed}_r{rot}_{num_players}p_{fp}",
+                        seed=seed,
+                        rotation_idx=rot,
+                        seat_specs=seat_specs,
+                    )
+                )
     return schedule
 
 
@@ -253,23 +352,48 @@ class _CompletedMatchRecord:
     resumed: bool
     analytics: MatchAnalyticsReport
     diplomacy: MatchDiplomacyReport
+    judge_report: DealJudgeReport
 
 
-def _try_load_resumed_match(
+def _verify_resume_header(log_path: Path, entry: MatchScheduleEntry, num_players: int, max_rounds: int) -> bool:
+    """Ensure a cached log file actually matches this exact match_id, seed, player count, and max_rounds."""
+    with log_path.open("r", encoding="utf-8") as fh:
+        first_line = fh.readline().strip()
+    if not first_line:
+        return False
+    rec = json.loads(first_line)
+    if rec.get("record_type") != "match_header":
+        return False
+    return (
+        rec.get("match_id") == entry.match_id
+        and int(rec.get("seed", -1)) == entry.seed
+        and int(rec.get("num_players", -1)) == num_players
+        and int(rec.get("max_rounds", -1)) == max_rounds
+    )
+
+
+async def _try_load_resumed_match(
     schedule_idx: int,
     entry: MatchScheduleEntry,
     log_path: Path,
+    num_players: int,
+    max_rounds: int,
     verify_hashes: bool,
+    judge: PromiseJudgeBackend | None,
 ) -> _CompletedMatchRecord | None:
     if not log_path.is_file():
         return None
     try:
-        analytics = analyze_match(log_path)
+        header_ok = await asyncio.to_thread(_verify_resume_header, log_path, entry, num_players, max_rounds)
+        if not header_ok:
+            return None
+        analytics = await asyncio.to_thread(analyze_match, log_path)
         if not analytics.completed:
             return None
         if verify_hashes:
-            replay_match(log_path, verify_hashes=True)
-        diplomacy = analyze_match_diplomacy(log_path)
+            await asyncio.to_thread(replay_match, log_path, True)
+        diplomacy = await asyncio.to_thread(analyze_match_diplomacy, log_path)
+        judge_report = await evaluate_deal_reliability(log_path, judge)
         return _CompletedMatchRecord(
             schedule_idx=schedule_idx,
             entry=entry,
@@ -277,13 +401,54 @@ def _try_load_resumed_match(
             resumed=True,
             analytics=analytics,
             diplomacy=diplomacy,
+            judge_report=judge_report,
         )
     except (OSError, json.JSONDecodeError, ReplayVerificationError, ValueError, KeyError):
         return None
 
 
+def _write_leaderboard_csv(path: Path, rows: list[ModelTournamentSummary]) -> None:
+    fieldnames = [
+        "rank", "model_spec", "seats_played", "wins", "win_rate", "win_rate_ci95_lo", "win_rate_ci95_hi",
+        "avg_vp", "avg_rank", "pl_mu", "pl_sigma", "pl_ordinal", "rule_compliance", "fallbacks",
+        "cache_hit_rate", "total_cost_usd", "cost_per_match_usd", "avg_planets_claimed",
+        "avg_mecatol_rounds", "avg_techs_researched", "deal_reliability", "diplomacy_initiative",
+    ]
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fieldnames)
+        w.writeheader()
+        for rank, m in enumerate(rows, start=1):
+            lo, hi = m.win_rate_ci95
+            w.writerow(
+                {
+                    "rank": rank,
+                    "model_spec": m.model_spec,
+                    "seats_played": m.seats_played,
+                    "wins": m.wins,
+                    "win_rate": round(m.win_rate, 4),
+                    "win_rate_ci95_lo": round(lo, 4),
+                    "win_rate_ci95_hi": round(hi, 4),
+                    "avg_vp": round(m.avg_vp, 2),
+                    "avg_rank": round(m.avg_rank, 2),
+                    "pl_mu": round(m.pl_mu, 3),
+                    "pl_sigma": round(m.pl_sigma, 3),
+                    "pl_ordinal": round(m.pl_ordinal, 3),
+                    "rule_compliance": round(m.rule_compliance, 4),
+                    "fallbacks": m.fallbacks,
+                    "cache_hit_rate": round(m.cache_hit_rate, 4),
+                    "total_cost_usd": round(m.total_cost_usd, 6),
+                    "cost_per_match_usd": round(m.cost_per_match_usd, 6),
+                    "avg_planets_claimed": round(m.avg_planets_claimed, 2),
+                    "avg_mecatol_rounds": round(m.avg_mecatol_rounds, 2),
+                    "avg_techs_researched": round(m.avg_techs_researched, 2),
+                    "deal_reliability": round(m.deal_reliability, 4) if m.deal_reliability is not None else "",
+                    "diplomacy_initiative": round(m.avg_diplomacy_initiative, 4),
+                }
+            )
+
+
 class TournamentRunner:
-    """Executes multi-seed duplicate-bridge tournaments with concurrency, auto-resume, and budget control."""
+    """Executes multi-seed duplicate-bridge tournaments with concurrency, auto-resume, budget control, and Deal Judge."""
 
     def __init__(self, config: TournamentConfig) -> None:
         self.config = config
@@ -297,6 +462,7 @@ class TournamentRunner:
             seeds=cfg.seeds,
             num_players=cfg.num_players,
             duplicate_bridge=cfg.duplicate_bridge,
+            max_rounds=cfg.max_rounds,
         )
 
         summaries: dict[str, ModelTournamentSummary] = {
@@ -312,9 +478,11 @@ class TournamentRunner:
             nonlocal spent_usd, budget_stopped
             log_path = cfg.out_dir / f"{entry.match_id}.jsonl"
 
-            # 1. Resume already-completed verified match logs without spending API calls!
+            # 1. Resume already-completed verified match logs (strictly verifying lineup + config!)
             if cfg.resume:
-                resumed = _try_load_resumed_match(idx, entry, log_path, cfg.verify_resumed_hashes)
+                resumed = await _try_load_resumed_match(
+                    idx, entry, log_path, cfg.num_players, cfg.max_rounds, cfg.verify_resumed_hashes, cfg.judge
+                )
                 if resumed is not None:
                     match_cost = sum(p.cost_usd for p in resumed.analytics.per_player.values())
                     async with budget_lock:
@@ -349,8 +517,9 @@ class TournamentRunner:
                 async with budget_lock:
                     spent_usd += report.total_cost_usd
 
-                analytics = analyze_match(log_path)
-                diplomacy = analyze_match_diplomacy(log_path)
+                analytics = await asyncio.to_thread(analyze_match, log_path)
+                diplomacy = await asyncio.to_thread(analyze_match_diplomacy, log_path)
+                judge_report = await evaluate_deal_reliability(log_path, cfg.judge)
                 return _CompletedMatchRecord(
                     schedule_idx=idx,
                     entry=entry,
@@ -358,15 +527,25 @@ class TournamentRunner:
                     resumed=False,
                     analytics=analytics,
                     diplomacy=diplomacy,
+                    judge_report=judge_report,
                 )
 
+        failed_matches = 0
+        raw_results: list[_CompletedMatchRecord | None] = []
         if cfg.concurrency <= 1:
-            raw_results: list[_CompletedMatchRecord | None] = []
             for idx, entry in enumerate(schedule):
-                raw_results.append(await _execute_one(idx, entry))
+                try:
+                    raw_results.append(await _execute_one(idx, entry))
+                except Exception:
+                    failed_matches += 1
         else:
             tasks = [asyncio.create_task(_execute_one(idx, entry)) for idx, entry in enumerate(schedule)]
-            raw_results = await asyncio.gather(*tasks)
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+            for item in gathered:
+                if isinstance(item, BaseException):
+                    failed_matches += 1
+                else:
+                    raw_results.append(item)
 
         # Aggregate strictly in deterministic schedule order so Plackett-Luce ratings are 100% reproducible!
         completed_records = sorted(
@@ -375,24 +554,54 @@ class TournamentRunner:
         )
         match_logs: list[str] = []
         resumed_count = 0
+        faction_accum: dict[str, list[int]] = {}  # fid -> [games, wins, vp_sum]
 
         for rec in completed_records:
             match_logs.append(str(rec.log_path))
             if rec.resumed:
                 resumed_count += 1
 
+            # Tally judge verdicts per faction for unified Deal Reliability
+            judge_counts: dict[str, list[int]] = {}
+            for v in rec.judge_report.verdicts:
+                if v.verdict in ("kept", "broken"):
+                    jc = judge_counts.setdefault(v.promiser, [0, 0])
+                    jc[1] += 1
+                    if v.verdict == "kept":
+                        jc[0] += 1
+
+            # Preserve equal-VP ties for non-winners in Plackett-Luce input!
             rankings = list(rec.analytics.final_rankings)
             pl_input: list[tuple[str, int]] = []
+            prev_vp: int | None = None
+            eff_rank = 1
             for rank_pos, fid_str in enumerate(rankings, start=1):
                 fid = FactionId(fid_str)
                 spec = rec.entry.seat_specs[fid]
-                pl_input.append((spec, rank_pos))
+                prof = rec.analytics.per_player.get(fid_str)
+                cur_vp = prof.vp_final if prof is not None else 0
+                if rank_pos == 1:
+                    eff_rank = 1
+                elif prev_vp is not None and cur_vp == prev_vp and rank_pos > 2:
+                    pass  # Tied rank with previous non-winner
+                elif prev_vp is not None and cur_vp == prev_vp and fid_str != rec.analytics.winner and rankings[0] != rec.analytics.winner:
+                    pass
+                else:
+                    eff_rank = rank_pos
+                prev_vp = cur_vp
+
+                pl_input.append((spec, eff_rank))
                 ms = summaries.setdefault(spec, ModelTournamentSummary(model_spec=spec))
                 ms.seats_played += 1
-                if fid_str == rec.analytics.winner:
+                is_win = fid_str == rec.analytics.winner
+                if is_win:
                     ms.wins += 1
 
-                prof = rec.analytics.per_player.get(fid_str)
+                fa = faction_accum.setdefault(fid_str, [0, 0, 0])
+                fa[0] += 1
+                fa[1] += 1 if is_win else 0
+                fa[2] += cur_vp
+
                 if prof is not None:
                     ms.total_vp += prof.vp_final
                     ms.rank_sum += rank_pos
@@ -409,15 +618,20 @@ class TournamentRunner:
                     ms.activations_productive += prof.activations_productive
                     ms.combats_total += prof.combats_initiated + prof.combats_defended
                     ms.combats_won += prof.combats_won
+                    ms.mecatol_rounds_sum += prof.mecatol_control_rounds
+                    ms.techs_researched_sum += prof.techs_researched
+                    ms.action_cards_played_sum += prof.action_cards_played
 
                 dm = rec.diplomacy.per_player.get(fid_str)
                 if dm is not None:
                     ms.messages_sent += dm.messages_sent
                     ms.transactions_proposed += dm.transactions_proposed
                     ms.transactions_accepted += dm.transactions_accepted
-                    ms.promises_audited += dm.promises_audited
-                    ms.promises_kept += dm.promises_kept
                     ms.initiative_sum += dm.diplomacy_initiative
+
+                if fid_str in judge_counts:
+                    ms.promises_kept += judge_counts[fid_str][0]
+                    ms.promises_audited += judge_counts[fid_str][1]
 
             self.rating_model.update_match(pl_input)
 
@@ -429,23 +643,35 @@ class TournamentRunner:
 
         ordered = sorted(
             summaries.values(),
-            key=lambda m: (m.pl_ordinal, m.win_rate, m.avg_vp),
+            key=lambda m: (m.seats_played > 0, m.pl_ordinal, m.win_rate, m.avg_vp),
             reverse=True,
         )
+        faction_stats = {
+            fid: {
+                "games": g,
+                "wins": w,
+                "win_rate": round(w / g, 4) if g else 0.0,
+                "avg_vp": round(v / g, 2) if g else 0.0,
+            }
+            for fid, (g, w, v) in sorted(faction_accum.items())
+        }
         t_report = TournamentReport(
             num_players=cfg.num_players,
             seeds=list(cfg.seeds),
             duplicate_bridge=cfg.duplicate_bridge,
             matches_played=len(completed_records),
             resumed_matches=resumed_count,
+            failed_matches=failed_matches,
             budget_stopped=budget_stopped,
             total_cost_usd=sum(m.total_cost_usd for m in ordered),
             leaderboard=ordered,
             match_logs=match_logs,
+            faction_stats=faction_stats,
         )
 
         (cfg.out_dir / "leaderboard.json").write_text(
             json.dumps(t_report.to_dict(), indent=2), encoding="utf-8"
         )
         (cfg.out_dir / "leaderboard.md").write_text(t_report.to_markdown(), encoding="utf-8")
+        _write_leaderboard_csv(cfg.out_dir / "leaderboard.csv", ordered)
         return t_report
