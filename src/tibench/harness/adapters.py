@@ -568,6 +568,8 @@ class OllamaAdapter:
         num_ctx: int = 8192,
         timeout: float = 180.0,
         think: bool | None = None,
+        num_gpu: int | None = None,
+        num_thread: int | None = None,
     ) -> None:
         from urllib.parse import urlparse
 
@@ -582,6 +584,8 @@ class OllamaAdapter:
         self.num_ctx = num_ctx
         self.timeout = timeout
         self.think = think
+        self.num_gpu = num_gpu
+        self.num_thread = num_thread
         self._conn: Any = None
         self._last_prompt_tokens: int = 0
 
@@ -631,15 +635,21 @@ class OllamaAdapter:
         if self.think is False and "qwen3" in self.model_id.lower():
             dyn_content = dyn_content + "\n/no_think"
 
+        opts_dict: dict[str, Any] = {
+            "num_ctx": self.num_ctx,
+            "num_predict": self.max_tokens,
+            "temperature": self.temperature,
+        }
+        if self.num_gpu is not None:
+            opts_dict["num_gpu"] = self.num_gpu
+        if self.num_thread is not None:
+            opts_dict["num_thread"] = self.num_thread
+
         payload: dict[str, Any] = {
             "model": self.model_id,
             "stream": False,
             "keep_alive": "15m",
-            "options": {
-                "num_ctx": self.num_ctx,
-                "num_predict": self.max_tokens,
-                "temperature": self.temperature,
-            },
+            "options": opts_dict,
             "tools": _to_openai_tools(blocks.tools),
             "messages": [
                 {"role": "system", "content": blocks.static_system},
@@ -963,14 +973,25 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
             # Default qwen3 to think=False for fast crisp tool calls unless OLLAMA_THINK=1 or /think
             think_mode = os.environ.get("OLLAMA_THINK", "0").lower() in ("1", "true", "yes")
 
-        # Keep 7B/8B models 100% in 8GB VRAM (6144 ctx) while giving <=4B models 8192 ctx
-        default_ctx = "8192" if any(tag in clean_model.lower() for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b")) else "6144"
+        env_num_gpu = os.environ.get("OLLAMA_NUM_GPU")
+        env_num_thread = os.environ.get("OLLAMA_NUM_THREAD")
+        num_gpu = int(env_num_gpu) if env_num_gpu is not None and env_num_gpu.strip() != "" else None
+        num_thread = int(env_num_thread) if env_num_thread is not None and env_num_thread.strip() != "" else None
+
+        # Keep 7B/8B models 100% in 8GB VRAM (6144 ctx) while giving CPU-only or <=4B models 8192 ctx
+        default_ctx = (
+            "8192"
+            if (num_gpu == 0 or any(tag in clean_model.lower() for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b")))
+            else "6144"
+        )
         max_toks = 1600 if think_mode is True else 350
         return OllamaAdapter(
             model_id=clean_model,
             num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", default_ctx)),
             max_tokens=max_toks,
             think=think_mode,
+            num_gpu=num_gpu,
+            num_thread=num_thread,
         )
     if provider == "anthropic":
         return AnthropicAdapter(model_id=model_id)
