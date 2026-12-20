@@ -465,4 +465,48 @@ def test_strict_information_isolation_no_hidden_state_leaks() -> None:
             assert secret_phrase in blocks.dynamic_prompt, f"Participant {viewer} missing their own private message!"
 
 
+def test_six_player_prompt_stays_under_6144_ctx_budget() -> None:
+    """6-player 37-hex galaxy prompts MUST stay under ~4,600 text tokens (<=6,000 total with 15 tools) for 8GB VRAM."""
+    from tibench.bots import RandomBot
+
+    eng = GameEngine.create("budget_6p", seed=77, num_players=6, max_rounds=6, hash_events=False)
+    bots = {f: (HeuristicBot(seed=770 + i) if i < 3 else RandomBot(seed=770 + i)) for i, f in enumerate(eng.state.players)}
+    builders = {f: ThreeBlockPromptBuilder(f, eng.state) for f in eng.state.players}
+    max_text_tokens = 0
+    while eng.state.phase.value != "game_over":
+        dec = eng.get_pending_decision()
+        if dec is None:
+            break
+        b = builders[dec.player_id].build_blocks(eng.state, dec)
+        tot = (len(b.static_system) + len(b.semi_static_context) + len(b.dynamic_prompt)) // 4
+        max_text_tokens = max(max_text_tokens, tot)
+        res = eng.step(dec.player_id, bots[dec.player_id].choose_action(eng.state, dec))
+        assert res.ok
+        for bl in builders.values():
+            bl.observe_events(res.events, eng.state)
+
+    assert max_text_tokens <= 4600, f"6P prompt text peaked at ~{max_text_tokens} tokens (too close to 6144 ctx with tools)!"
+
+
+def test_pricing_and_tournament_cost_estimator() -> None:
+    from tibench.harness import ModelPricing, estimate_tournament_cost, register_model_pricing
+
+    register_model_pricing("custom-test-model", ModelPricing(1.0, 0.2, 1.0, 4.0))
+    est = estimate_tournament_cost(
+        models=["google:gemini-2.5-flash", "openai:gpt-4.1-mini", "ollama:qwen3:8b", "heuristic"],
+        num_players=4,
+        num_seeds=2,
+        duplicate_bridge=True,
+    )
+    assert est.total_matches == 8
+    assert est.total_est_cost_usd > 0
+    assert est.total_est_cost_usd < est.total_uncached_cost_usd
+    by_spec = {m.model_spec: m for m in est.per_model}
+    assert by_spec["ollama:qwen3:8b"].est_cost_usd == 0.0
+    assert by_spec["heuristic"].est_cost_usd == 0.0
+    assert by_spec["google:gemini-2.5-flash"].cache_savings_pct >= 0.40
+    assert "# Dry-Run Cost Estimate" in est.to_markdown()
+
+
+
 

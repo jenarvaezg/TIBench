@@ -48,6 +48,7 @@ from tibench.rules.types import (
     AgendaOutcomeType,
     FactionId,
     StrategyCardId,
+    TechColor,
     UnitType,
 )
 from tibench.rules.units import get_unit_spec, production_cost
@@ -94,7 +95,33 @@ class HeuristicBot:
             tx = decision.context["transaction"]
             offer_val = tx["offer"]["trade_goods"] + tx["offer"]["commodities"] + 3 * len(tx["offer"]["promissory_notes"])
             req_val = tx["request"]["trade_goods"] + tx["request"]["commodities"] + 3 * len(tx["request"]["promissory_notes"])
-            return RespondTransactionAction(transaction_id=tx["transaction_id"], accept=offer_val >= req_val)
+            if offer_val >= req_val:
+                return RespondTransactionAction(transaction_id=tx["transaction_id"], accept=True)
+            # Counter-offer a fair mutual commodity wash if allowed (counter_count < 1)!
+            if int(tx.get("counter_count", 0)) < 1:
+                prop_f = FactionId(tx["proposer"])
+                prop_pl = state.players[prop_f]
+                if pl.commodities > 0 and prop_pl.commodities > 0:
+                    k = min(pl.commodities, prop_pl.commodities)
+                    return RespondTransactionAction(
+                        transaction_id=tx["transaction_id"],
+                        accept=False,
+                        counter_offer=True,
+                        offer=TradeBundle(commodities=k),
+                        request=TradeBundle(commodities=k),
+                        non_binding_note="Counter-offer: fair mutual commodity wash and truce this round",
+                    )
+                if pl.trade_goods >= 1 and prop_pl.commodities >= 1:
+                    k = min(pl.trade_goods, prop_pl.commodities)
+                    return RespondTransactionAction(
+                        transaction_id=tx["transaction_id"],
+                        accept=False,
+                        counter_offer=True,
+                        offer=TradeBundle(trade_goods=k),
+                        request=TradeBundle(commodities=k),
+                        non_binding_note="Counter-offer: fair 1-for-1 TG for commodities",
+                    )
+            return RespondTransactionAction(transaction_id=tx["transaction_id"], accept=False)
 
         if kind == "negotiation_window":
             # Propose mutually beneficial equal commodity wash when available!
@@ -183,29 +210,53 @@ class HeuristicBot:
 
         return safe_fallback_action(state, decision)
 
+    def _unscored_public_objectives(self, state: AuthoritativeState, pid: FactionId) -> set[str]:
+        scored = set(state.players[pid].scored_objectives)
+        return {oid for oid in state.revealed_public_objectives if oid not in scored}
+
+    def _should_preserve_for_status_scoring(self, state: AuthoritativeState, pid: FactionId) -> bool:
+        """Avoid burning ready resources/tokens on optional home production if it breaks an unscored Public Objective."""
+        pl = state.players[pid]
+        unscored = self._unscored_public_objectives(state, pid)
+        res_tot = ready_resources(state, pid) + pl.trade_goods
+        tok_tot = pl.tactic_tokens + pl.strategy_tokens
+        if "erect_a_monument" in unscored and 8 <= res_tot <= 11:
+            return True
+        if "found_golden_age" in unscored and 16 <= res_tot <= 19:
+            return True
+        if "lead_from_the_front" in unscored and tok_tot == 3:
+            return True
+        if "galvanize_the_people" in unscored and tok_tot == 6:
+            return True
+        return False
+
     def _pick_strategy_card(
         self, state: AuthoritativeState, pid: FactionId, avail_strs: list[str]
     ) -> SelectStrategyCardAction:
         avail = [StrategyCardId(c) for c in avail_strs]
         mec_owner = state.systems["18_mecatol"].planets[0].owner
         can_score_pub = any(can_score_objective(state, pid, oid) for oid in state.revealed_public_objectives)
+        unscored = self._unscored_public_objectives(state, pid)
+        need_tg_obj = bool(unscored & {"negotiate_trade_routes", "centralize_galactic_trade"})
+        need_tech_obj = bool(unscored & {"diversify_research", "develop_weaponry", "master_the_sciences", "revolutionize_warfare"})
+        need_tok_obj = bool(unscored & {"lead_from_the_front", "galvanize_the_people"})
 
         def score_card(c: StrategyCardId) -> float:
             tg = state.strategy_card_trade_goods.get(c, 0)
             base = tg * 1.5
             if c == StrategyCardId.IMPERIAL:
                 if mec_owner == pid:
-                    base += 15.0
+                    base += 16.0
                 elif can_score_pub and state.round >= 3:
-                    base += 11.0
+                    base += 12.0
                 else:
                     base += 3.0
             elif c == StrategyCardId.TECHNOLOGY:
-                base += 10.5 if state.round <= 4 else 6.0
+                base += (10.5 if state.round <= 4 else 6.0) + (3.5 if need_tech_obj else 0.0)
             elif c == StrategyCardId.LEADERSHIP:
-                base += 9.5
+                base += 9.5 + (3.0 if need_tok_obj else 0.0)
             elif c == StrategyCardId.TRADE:
-                base += 8.5 + (2.0 if pid == FactionId.HACAN else 0.0)
+                base += 8.5 + (2.0 if pid == FactionId.HACAN else 0.0) + (4.0 if need_tg_obj else 0.0)
             elif c == StrategyCardId.WARFARE:
                 base += 8.0 if state.round <= 2 else 6.5
             elif c == StrategyCardId.POLITICS:
@@ -250,8 +301,12 @@ class HeuristicBot:
         if unex:
             return self._build_strategic_action(state, pid, unex[0])
 
-        # 5. Produce fleet at home system if we have ready resources & tactic tokens
-        if pl.tactic_tokens > 0 and (ready_resources(state, pid) + pl.trade_goods) >= 3:
+        # 5. Produce fleet at home system if we have ready resources & tactic tokens (unless saving for a Public Objective!)
+        if (
+            pl.tactic_tokens > 0
+            and (ready_resources(state, pid) + pl.trade_goods) >= 3
+            and not self._should_preserve_for_status_scoring(state, pid)
+        ):
             prod_tac = self._plan_home_production(state, pid)
             if prod_tac is not None:
                 return prod_tac
@@ -419,8 +474,19 @@ class HeuristicBot:
             if enemy_inf > 0 and total_sent_inf < enemy_inf + 1:
                 continue
 
-            # Score this tactical opportunity
-            val = sum(p.resources + p.influence for p in unowned_planets) * 2.5
+            # Score this tactical opportunity (boost planets matching needed Public Objective trait!)
+            unscored_objs = self._unscored_public_objectives(state, pid)
+            trait_bonus = 0.0
+            if unscored_objs & {"corner_the_market", "unify_the_colonies"}:
+                my_traits: dict[object, int] = {}
+                for mp in controlled_planets(state, pid):
+                    if mp.trait is not None:
+                        my_traits[mp.trait] = my_traits.get(mp.trait, 0) + 1
+                best_trait = max(my_traits, key=lambda t: my_traits[t]) if my_traits else None
+                if best_trait is not None:
+                    trait_bonus = sum(3.0 for p in unowned_planets if p.trait == best_trait)
+
+            val = sum(p.resources + p.influence for p in unowned_planets) * 2.5 + trait_bonus
             val += sum(p.resources + p.influence for p in enemy_planets) * 1.4
             if is_mecatol:
                 val += 18.0 if not state.custodians_claimed else 12.0
@@ -605,13 +671,38 @@ class HeuristicBot:
         pl = state.players[pid]
         owned = set(pl.technologies)
         specs = available_tech_specialties(state, pid)
+        ignore_one = pid == FactionId.JOL_NAR
+        eligible = [
+            tid
+            for tid in TECHNOLOGIES
+            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=ignore_one)
+        ]
+        if not eligible:
+            return None
+
+        unscored = self._unscored_public_objectives(state, pid)
+        # Prioritize unit upgrades when unit-upgrade Public Objectives are active
+        if unscored & {"develop_weaponry", "revolutionize_warfare"}:
+            upgrades = [tid for tid in eligible if TECHNOLOGIES[tid].color == TechColor.UNIT_UPGRADE]
+            if upgrades:
+                return upgrades[0]
+
+        # Prioritize completing pairs of 2 techs in a color when Diversify Research / Master the Sciences are active
+        if unscored & {"diversify_research", "master_the_sciences"}:
+            color_counts: dict[TechColor, int] = {}
+            for ot in owned:
+                if ot in TECHNOLOGIES and TECHNOLOGIES[ot].color != TechColor.UNIT_UPGRADE:
+                    c = TECHNOLOGIES[ot].color
+                    color_counts[c] = color_counts.get(c, 0) + 1
+            for tid in eligible:
+                c = TECHNOLOGIES[tid].color
+                if c != TechColor.UNIT_UPGRADE and color_counts.get(c, 0) == 1:
+                    return tid
+
         for tid in TECH_PRIORITY:
-            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR)):
+            if tid in eligible:
                 return tid
-        for tid in TECHNOLOGIES:
-            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR)):
-                return tid
-        return None
+        return eligible[0]
 
     def _choose_secondary(
         self, state: AuthoritativeState, pid: FactionId, card: StrategyCardId

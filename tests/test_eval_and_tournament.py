@@ -290,3 +290,53 @@ async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path) -> None
     assert report_b.budget_stopped is True
     assert 1 <= report_b.matches_played < 4
 
+
+def test_six_player_schedule_and_heuristic_v2_counter_offer() -> None:
+    from tibench.bots import HeuristicBot
+
+    # 1. 6-player duplicate bridge schedule rotates every model across all 6 base factions (including Jol-Nar & Sardakk)
+    models = ["m1", "m2", "m3", "m4", "m5", "m6"]
+    sched = build_duplicate_bridge_schedule(models, seeds=[42], num_players=6, duplicate_bridge=True)
+    assert len(sched) == 6
+    all_factions = {fid for entry in sched for fid in entry.seat_specs}
+    assert FactionId.JOL_NAR in all_factions and FactionId.SARDAKK in all_factions
+    for m in models:
+        played = {fid for entry in sched for fid, sp in entry.seat_specs.items() if sp == m}
+        assert len(played) == 6
+
+    # 2. HeuristicBot v2 responds to an unfair proposal with a legal fair counter-offer!
+    eng = GameEngine.create("hb_v2_co", seed=42, num_players=4)
+    st = eng.state
+    for pl in st.players.values():
+        pl.action_cards = []
+    cards = list(StrategyCardId)
+    i = 0
+    while st.phase == Phase.STRATEGY:
+        d = eng.get_pending_decision()
+        assert d is not None
+        assert eng.step(d.player_id, SelectStrategyCardAction(card_id=cards[i])).ok
+        i += 1
+
+    st.active_player_idx = st.turn_order.index(FactionId.HACAN)
+    st.players[FactionId.HACAN].commodities = 3
+    st.players[FactionId.SOL].commodities = 3
+    st.players[FactionId.SOL].trade_goods = 2
+    assert eng.step(
+        FactionId.HACAN,
+        ProposeTransactionAction(
+            target_player=FactionId.SOL,
+            offer=TradeBundle(commodities=1),
+            request=TradeBundle(trade_goods=2),
+        ),
+    ).ok
+    d_tx = eng.get_pending_decision()
+    assert d_tx is not None and d_tx.kind == "respond_transaction" and d_tx.player_id == FactionId.SOL
+    bot = HeuristicBot(seed=1)
+    reply = bot.choose_action(st, d_tx)
+    assert isinstance(reply, RespondTransactionAction)
+    assert reply.counter_offer is True
+    res = eng.step(FactionId.SOL, reply)
+    assert res.ok
+    assert any(e.event_type == "TRANSACTION_COUNTERED" for e in res.events)
+
+

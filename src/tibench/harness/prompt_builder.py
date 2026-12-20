@@ -176,8 +176,34 @@ def _format_public_event_line(event: EventEnvelope) -> str | None:
         "REACTIVE_WINDOW_UPDATED",
         "REACTIVE_WINDOW_POPPED",
         "AGENDA_STATE_UPDATED",
+        # Micro-bookkeeping already reflected in round snapshots / standings (saves ~45% Block 2 tokens in 6P!)
+        "PLANETS_EXHAUSTED",
+        "PLANETS_READIED",
+        "TOKENS_UPDATED",
+        "TRADE_GOODS_CHANGED",
+        "COMMODITIES_CHANGED",
+        "UNITS_REPAIRED",
+        "UNIT_DAMAGED",
+        "UNITS_LANDED",
+        "UNITS_DESTROYED",
+        "STRATEGY_CARDS_RETURNED",
+        "COMMAND_TOKENS_CLEARED",
+        "COMBAT_STARTED",
+        "COMBAT_ROUND_RESOLVED",
+        "AFB_RESOLVED",
+        "BOMBARDMENT_RESOLVED",
+        "SPACE_CANNON_FIRED",
+        "SPACE_CANNON_DEFENSE_FIRED",
+        "TRANSACTION_PROPOSED",
+        "TRANSACTION_COUNTERED",
     ):
         return None
+    if t == "SECONDARY_RESOLVED":
+        if not p.get("accepted"):
+            return None
+        return f"#{event.seq} {p['faction']} sec:{p['card_id']}"
+    if t == "STRATEGY_CARD_EXHAUSTED":
+        return f"#{event.seq} {p['faction']} primary:{p['card_id']}"
     if t == "ACTION_CARD_DRAWN":
         return f"#{event.seq} {p['faction']} drew {len(p.get('card_ids', []))} action card(s)"
     if t == "SECRET_OBJECTIVE_DRAWN":
@@ -544,7 +570,7 @@ class ThreeBlockPromptBuilder:
         if closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS:
             compact_domain = {"kind": decision.kind}
         elif decision.kind == "action_turn":
-            # Strip duplicate planet details (already in Block 2 MAP) to keep Block 3 crisp & cache-friendly!
+            # Strip duplicate planet details (already in Block 2 MAP) and cap detailed entries at top 16 nearest for 6P ctx fit!
             compact_domain = dict(legal_dom)
             compact_domain["activatable_systems"] = [
                 {
@@ -556,7 +582,7 @@ class ThreeBlockPromptBuilder:
                     "dock": s["has_friendly_dock"],
                     "can_invade": s["can_carry_infantry"],
                 }
-                for s in legal_dom.get("activatable_systems", [])
+                for s in legal_dom.get("activatable_systems", [])[:16]
             ]
         else:
             compact_domain = legal_dom

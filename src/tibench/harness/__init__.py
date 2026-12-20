@@ -15,10 +15,14 @@ from tibench.harness.metrics import HarnessMatchReport, PlayerHarnessMetrics
 from tibench.harness.options import ClosedOption, build_closed_options
 from tibench.harness.pricing import (
     MODEL_PRICING,
+    ModelCostProjection,
     ModelPricing,
     TokenUsage,
+    TournamentCostEstimate,
     compute_cost_usd,
+    estimate_tournament_cost,
     lookup_pricing,
+    register_model_pricing,
 )
 from tibench.harness.prompt_builder import (
     PromptBlocks,
@@ -46,6 +50,7 @@ __all__ = [
     "LLMAgent",
     "LLMResponse",
     "MockLLMAdapter",
+    "ModelCostProjection",
     "ModelPricing",
     "OllamaAdapter",
     "OpenAIAdapter",
@@ -54,12 +59,15 @@ __all__ = [
     "ThreeBlockPromptBuilder",
     "TokenUsage",
     "ToolSpec",
+    "TournamentCostEstimate",
     "build_closed_options",
     "build_static_system_prompt",
     "compute_cost_usd",
     "create_adapter",
+    "estimate_tournament_cost",
     "get_game_tool_specs",
     "lookup_pricing",
     "parse_tool_call",
+    "register_model_pricing",
     "run_harness_match",
 ]
