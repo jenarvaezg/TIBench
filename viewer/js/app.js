@@ -20,10 +20,25 @@ import {
   formatBundleText,
   formatEventText,
 } from "./state_engine.js";
-import { GalaxyRenderer3D, axialToWorld } from "./renderer3d.js";
+import { GalaxyRenderer3D, MiniPreviewRenderer, axialToWorld } from "./renderer3d.js";
+import {
+  UNIT_SLOTS,
+  UNIT_SLOT_MAP,
+  COMMUNITY_MODEL_REFERENCES,
+  parseModelFile,
+  CustomModelStore,
+} from "./model_loader.js";
 
 const store = new MatchStore();
+const customModelStore = new CustomModelStore();
 let renderer = null;
+let previewRenderer = null;
+
+// Hangar 3D / STL Customizer UI state
+let hangarOpen = false;
+let hangarScope = "global"; // "global" or factionId ("sol", "hacan", ...)
+let hangarUnit = "flagship";
+let customRecords = new Map(); // slotKey -> { slotKey, filename, buffer, upAxis, yawSteps, scaleMult }
 
 let currentIdx = 0;
 let currentFrame = null;
@@ -1390,6 +1405,188 @@ async function populateLogPicker() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Hangar 3D Miniature Showroom & Custom STL / OBJ Loader
+// ---------------------------------------------------------------------------
+
+function currentHangarSlotKey() {
+  return hangarScope === "global" ? hangarUnit : `${hangarScope}:${hangarUnit}`;
+}
+
+function getHangarPreviewColor() {
+  if (hangarScope !== "global") {
+    return store.factionColors?.[hangarScope] || FACTIONS[hangarScope]?.color || "#3b82f6";
+  }
+  return "#3b82f6";
+}
+
+function buildAndApplyCustomRecord(rec) {
+  const baseUnit = rec.slotKey.includes(":") ? rec.slotKey.split(":")[1] : rec.slotKey;
+  const slotDef = UNIT_SLOT_MAP[baseUnit] || { targetExtent: 1.1 };
+  const mesh = parseModelFile(rec.filename, rec.buffer, {
+    targetExtent: slotDef.targetExtent,
+    upAxis: rec.upAxis || "z",
+    yawSteps: rec.yawSteps || 0,
+    scaleMult: rec.scaleMult || 1.0,
+  });
+  renderer.setCustomMesh(rec.slotKey, mesh);
+  return mesh;
+}
+
+async function restoreSavedCustomModels() {
+  const rows = await customModelStore.listAll();
+  for (const rec of rows) {
+    try {
+      customRecords.set(rec.slotKey, rec);
+      buildAndApplyCustomRecord(rec);
+    } catch (err) {
+      console.warn("Failed to restore custom model", rec.slotKey, err);
+    }
+  }
+}
+
+function openHangarModal() {
+  hangarOpen = true;
+  document.getElementById("hangar-modal").classList.add("open");
+  if (!previewRenderer) {
+    previewRenderer = new MiniPreviewRenderer(document.getElementById("hangar-canvas"));
+  }
+  previewRenderer.start();
+  renderHangarUi();
+}
+
+function closeHangarModal() {
+  hangarOpen = false;
+  document.getElementById("hangar-modal").classList.remove("open");
+  if (previewRenderer) previewRenderer.stop();
+}
+
+function renderHangarUi() {
+  if (!hangarOpen || !renderer) return;
+
+  // Mode buttons
+  document.getElementById("btn-style-real").classList.toggle("active-toggle", renderer.modelStyle === "ti4_real");
+  document.getElementById("btn-style-proc").classList.toggle("active-toggle", renderer.modelStyle === "procedural");
+
+  // Faction scope pills
+  const fPills = document.getElementById("hangar-faction-pills");
+  const scopes = [{ id: "global", label: "Global (Todas)", color: "#38bdf8" }];
+  for (const [fid, fdef] of Object.entries(FACTIONS)) {
+    scopes.push({ id: fid, label: fdef.short, color: store.factionColors?.[fid] || fdef.color });
+  }
+  fPills.innerHTML = scopes.map(sc => {
+    const active = sc.id === hangarScope;
+    const hasOverrides = sc.id !== "global" && [...customRecords.keys()].some(k => k.startsWith(`${sc.id}:`));
+    return `<button data-scope="${sc.id}" class="${active ? "active-toggle" : ""}" style="border-color:${active ? "#f5c542" : sc.color}">
+      <span class="faction-dot" style="background:${sc.color}"></span>${esc(sc.label)}${hasOverrides ? " ★" : ""}
+    </button>`;
+  }).join("");
+  fPills.querySelectorAll("button").forEach(b => {
+    b.onclick = () => {
+      hangarScope = b.dataset.scope;
+      renderHangarUi();
+    };
+  });
+
+  // Unit grid
+  const uGrid = document.getElementById("hangar-unit-grid");
+  uGrid.innerHTML = UNIT_SLOTS.map(u => {
+    const slotKey = hangarScope === "global" ? u.key : `${hangarScope}:${u.key}`;
+    const isCustom = customRecords.has(slotKey) || (hangarScope === "global" && customRecords.has(u.key));
+    const mesh = renderer.getActiveMeshData(slotKey);
+    const tris = mesh?.meta?.tris ?? Math.floor((mesh?.indices?.length || 0) / 3);
+    return `<button class="hangar-unit-btn${u.key === hangarUnit ? " active" : ""}" data-unit="${u.key}">
+      <strong style="font-size:11px;">${esc(u.label)}</strong>
+      <div class="u-meta">
+        <span>${tris.toLocaleString()} tris</span>
+        ${isCustom ? `<span class="hangar-custom-tag">STL</span>` : ""}
+      </div>
+    </button>`;
+  }).join("");
+  uGrid.querySelectorAll("button").forEach(b => {
+    b.onclick = () => {
+      hangarUnit = b.dataset.unit;
+      renderHangarUi();
+    };
+  });
+
+  // Update 3D turntable preview
+  const slotKey = currentHangarSlotKey();
+  const activeMesh = renderer.getActiveMeshData(slotKey);
+  const unitDef = UNIT_SLOT_MAP[hangarUnit];
+  const scopeLabel = hangarScope === "global" ? "GLOBAL" : FACTIONS[hangarScope]?.short.toUpperCase() || hangarScope.toUpperCase();
+  document.getElementById("hangar-slot-badge").textContent = `${scopeLabel} • ${unitDef?.label || hangarUnit}`;
+  document.getElementById("hangar-mesh-title").textContent =
+    `${unitDef?.label || hangarUnit}${hangarScope !== "global" ? ` (${FACTIONS[hangarScope]?.short || hangarScope})` : ""}`;
+  if (activeMesh) {
+    const tris = activeMesh.meta?.tris ?? Math.floor(activeMesh.indices.length / 3);
+    const src = activeMesh.meta?.source || (renderer.modelStyle === "ti4_real" ? "TI4-TTPG" : "Procedural");
+    document.getElementById("hangar-mesh-stats").textContent = `${tris.toLocaleString()} tris • ${src}`;
+    if (previewRenderer) previewRenderer.setMesh(activeMesh, getHangarPreviewColor());
+  }
+
+  // Custom slot tweak controls
+  const rec = customRecords.get(slotKey);
+  const ctlBox = document.getElementById("hangar-custom-controls");
+  if (rec) {
+    ctlBox.style.display = "block";
+    document.getElementById("hangar-custom-fname").textContent = `Custom activo: ${rec.filename}`;
+    document.getElementById("btn-hangar-upaxis").textContent = `Eje: ${rec.upAxis === "z" ? "Z-Up (STL)" : "Y-Up (OBJ)"}`;
+    document.getElementById("btn-hangar-yaw").textContent = `↻ Proa: ${(rec.yawSteps || 0) * 90}°`;
+    document.getElementById("hangar-slot-scale").value = rec.scaleMult || 1.0;
+    document.getElementById("hangar-slot-scale-val").textContent = `${Number(rec.scaleMult || 1.0).toFixed(2)}×`;
+  } else {
+    ctlBox.style.display = "none";
+  }
+
+  // Curated Thingiverse & Printables references list
+  const refBox = document.getElementById("hangar-refs-list");
+  if (!refBox.dataset.built) {
+    refBox.dataset.built = "1";
+    refBox.innerHTML = COMMUNITY_MODEL_REFERENCES.map(grp => `
+      <div class="hangar-ref-group">
+        <h5>${esc(grp.group)}</h5>
+        <div style="font-size:10px;color:var(--muted);margin-bottom:4px;">${esc(grp.desc)}</div>
+        ${grp.items.map(it => {
+          const dot = it.faction ? `<span class="faction-dot" style="background:${FACTIONS[it.faction]?.color || "#38bdf8"};margin-right:6px;"></span>` : "";
+          return `<a class="hangar-ref-link" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">
+            <span style="display:flex;align-items:center;">${dot}${esc(it.title)}</span>
+            <span style="color:var(--accent);font-size:10px;">Abrir ↗</span>
+          </a>`;
+        }).join("")}
+      </div>
+    `).join("");
+  }
+}
+
+async function handleCustomModelFile(file) {
+  if (!file) return;
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith(".stl") && !lower.endsWith(".obj")) {
+    alert("Formato no soportado. Usa un archivo .stl o .obj.");
+    return;
+  }
+  try {
+    const buffer = await file.arrayBuffer();
+    const slotKey = currentHangarSlotKey();
+    const rec = {
+      slotKey,
+      filename: file.name,
+      buffer,
+      upAxis: lower.endsWith(".stl") ? "z" : "y",
+      yawSteps: 0,
+      scaleMult: 1.0,
+      savedAt: Date.now(),
+    };
+    buildAndApplyCustomRecord(rec);
+    customRecords.set(slotKey, rec);
+    await customModelStore.save(rec);
+    renderHangarUi();
+  } catch (err) {
+    alert("Error cargando modelo 3D: " + err.message);
+  }
+}
+
 async function main() {
   const canvas = document.getElementById("gl-canvas");
   renderer = new GalaxyRenderer3D(canvas, {
@@ -1400,8 +1597,87 @@ async function main() {
     },
     onHoverSystem: sid => renderHoverCard(sid),
     onFrameHud: perf => updateHudPositions(perf),
+    onModelsReady: () => {
+      if (hangarOpen) renderHangarUi();
+    },
   });
   await renderer.init();
+  await restoreSavedCustomModels();
+
+  // Hangar 3D / STL Modal bindings
+  document.getElementById("btn-hangar").onclick = openHangarModal;
+  document.getElementById("btn-close-hangar").onclick = closeHangarModal;
+  document.getElementById("hangar-modal").onclick = e => {
+    if (e.target.id === "hangar-modal") closeHangarModal();
+  };
+  document.getElementById("btn-style-real").onclick = () => {
+    renderer.setModelStyle("ti4_real");
+    renderHangarUi();
+  };
+  document.getElementById("btn-style-proc").onclick = () => {
+    renderer.setModelStyle("procedural");
+    renderHangarUi();
+  };
+  document.getElementById("hangar-global-scale").oninput = e => {
+    const val = Number(e.target.value);
+    document.getElementById("hangar-global-scale-val").textContent = `${val.toFixed(2)}×`;
+    renderer.setMiniScale(val);
+  };
+  document.getElementById("hangar-file-input").onchange = async e => {
+    const f = e.target.files?.[0];
+    if (f) await handleCustomModelFile(f);
+    e.target.value = "";
+  };
+  const dropzone = document.getElementById("hangar-dropzone");
+  dropzone.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); dropzone.classList.add("dragover"); });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+  dropzone.addEventListener("drop", async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropzone.classList.remove("dragover");
+    const f = e.dataTransfer?.files?.[0];
+    if (f) await handleCustomModelFile(f);
+  });
+  document.getElementById("btn-hangar-upaxis").onclick = async () => {
+    const rec = customRecords.get(currentHangarSlotKey());
+    if (!rec) return;
+    rec.upAxis = rec.upAxis === "z" ? "y" : "z";
+    buildAndApplyCustomRecord(rec);
+    await customModelStore.save(rec);
+    renderHangarUi();
+  };
+  document.getElementById("btn-hangar-yaw").onclick = async () => {
+    const rec = customRecords.get(currentHangarSlotKey());
+    if (!rec) return;
+    rec.yawSteps = ((rec.yawSteps || 0) + 1) % 4;
+    buildAndApplyCustomRecord(rec);
+    await customModelStore.save(rec);
+    renderHangarUi();
+  };
+  document.getElementById("hangar-slot-scale").oninput = async e => {
+    const rec = customRecords.get(currentHangarSlotKey());
+    if (!rec) return;
+    rec.scaleMult = Number(e.target.value);
+    document.getElementById("hangar-slot-scale-val").textContent = `${rec.scaleMult.toFixed(2)}×`;
+    buildAndApplyCustomRecord(rec);
+    await customModelStore.save(rec);
+    renderHangarUi();
+  };
+  document.getElementById("btn-hangar-reset-slot").onclick = async () => {
+    const sk = currentHangarSlotKey();
+    customRecords.delete(sk);
+    await customModelStore.remove(sk);
+    renderer.setCustomMesh(sk, null);
+    renderHangarUi();
+  };
+  document.getElementById("btn-hangar-clear-all").onclick = async () => {
+    if (customRecords.size === 0) return;
+    const keys = [...customRecords.keys()];
+    customRecords.clear();
+    await customModelStore.clearAll();
+    for (const k of keys) renderer.setCustomMesh(k, null);
+    renderHangarUi();
+  };
 
   // Camera presets
   document.querySelectorAll("[data-cam]").forEach(btn => {
@@ -1474,13 +1750,21 @@ async function main() {
   window.addEventListener("drop", async e => {
     e.preventDefault();
     const file = e.dataTransfer?.files?.[0];
-    if (file) processText(await file.text(), true);
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".stl") || lower.endsWith(".obj")) {
+      if (!hangarOpen) openHangarModal();
+      await handleCustomModelFile(file);
+    } else {
+      processText(await file.text(), true);
+    }
   });
 
   // Keyboard shortcuts
   window.addEventListener("keydown", e => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-    if (e.key === "Escape") closePlayerMat();
+    if (e.key === "Escape") { closePlayerMat(); closeHangarModal(); }
+    else if (e.key === "m" || e.key === "M") { hangarOpen ? closeHangarModal() : openHangarModal(); }
     else if (e.key === "ArrowRight") { stopPlayback(); goToFrame(currentIdx + 1, true); }
     else if (e.key === "ArrowLeft") { stopPlayback(); goToFrame(currentIdx - 1, false); }
     else if (e.key === " ") { e.preventDefault(); togglePlayback(); }

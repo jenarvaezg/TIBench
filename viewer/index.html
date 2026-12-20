@@ -70,6 +70,7 @@
         <button data-cam="cinematic" title="Ángulo bajo cinematográfico (3)">Cinemático</button>
         <button data-cam="mecatol" title="Zoom a Mecatol Rex (4)">Mecatol</button>
         <button id="btn-autofollow" title="Seguir automáticamente el hexágono del evento activo">🎯 Auto-Seguir</button>
+        <button id="btn-hangar" class="primary" title="Inspeccionar miniaturas 3D y cargar archivos .STL / .OBJ (M)">🚀 Hangar 3D / STL</button>
       </div>
       <div class="toolbar-row">
         <button id="toggle-labels" class="active-toggle" title="Mostrar nombres y R/I de planetas">Planetas</button>
@@ -141,6 +142,82 @@
       <button id="btn-close-mat">✕ Cerrar (Esc)</button>
     </div>
     <div class="mat-body" id="mat-body"></div>
+  </div>
+</div>
+
+<!-- Hangar 3D Miniature Showroom & Custom STL/OBJ Loader Modal -->
+<div id="hangar-modal">
+  <div class="hangar-sheet">
+    <div class="mat-header">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <strong style="font-size:14px;color:var(--gold);">🚀 Hangar 3D — Miniaturas TI4 &amp; Cargador STL / OBJ</strong>
+        <div class="hangar-mode-pills">
+          <button id="btn-style-real" class="active-toggle" title="Miniaturas 3D esculpidas fieles a Twilight Imperium 4">TI4 Esculpidas (3D)</button>
+          <button id="btn-style-proc" title="Geometría procedural minimalista original">Procedural</button>
+        </div>
+        <label class="hangar-scale-ctl" title="Escala global de miniaturas en el tablero 3D">
+          <span>Escala mesa:</span>
+          <input type="range" id="hangar-global-scale" min="0.80" max="1.60" step="0.05" value="1.15" />
+          <strong id="hangar-global-scale-val">1.15×</strong>
+        </label>
+      </div>
+      <button id="btn-close-hangar">✕ Cerrar (Esc)</button>
+    </div>
+    <div class="hangar-body">
+      <div class="hangar-left">
+        <div class="hangar-scope-row">
+          <span style="font-size:10.5px;color:var(--muted);font-weight:700;">ALCANCE / COLOR:</span>
+          <div id="hangar-faction-pills" class="hangar-faction-pills"></div>
+        </div>
+        <div class="hangar-viewport">
+          <canvas id="hangar-canvas"></canvas>
+          <div class="hangar-viewport-hud">
+            <span id="hangar-mesh-title">Flagship</span>
+            <span id="hangar-mesh-stats">—</span>
+          </div>
+          <div class="hangar-viewport-hint">Arrastra para rotar • Rueda para zoom</div>
+        </div>
+        <div id="hangar-unit-grid" class="hangar-unit-grid"></div>
+      </div>
+
+      <div class="hangar-right">
+        <div class="inspector-box">
+          <h4>
+            <span>Cargar modelo custom (.STL / .OBJ)</span>
+            <span id="hangar-slot-badge" class="stage-pill">GLOBAL</span>
+          </h4>
+          <div id="hangar-dropzone" class="hangar-dropzone">
+            <div style="font-size:12px;font-weight:700;color:#e0f2fe;">Arrastra un archivo <code>.stl</code> o <code>.obj</code> aquí</div>
+            <div style="font-size:10.5px;color:var(--muted);margin:4px 0 8px;">Compatible con Binary/ASCII STL (Thingiverse, Printables) y OBJ. Se guarda automáticamente en tu navegador.</div>
+            <label class="btn primary" for="hangar-file-input">Elegir archivo .STL / .OBJ</label>
+            <input type="file" id="hangar-file-input" accept=".stl,.obj" style="display:none" />
+          </div>
+          <div id="hangar-custom-controls" class="hangar-custom-controls" style="display:none;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong id="hangar-custom-fname" style="color:var(--ok);font-size:11px;">—</strong>
+              <button id="btn-hangar-reset-slot" style="border-color:var(--danger);color:#fca5a5;">Restaurar original</button>
+            </div>
+            <div class="hangar-tweak-row">
+              <button id="btn-hangar-upaxis" title="Cambiar entre Z-up (estándar impresión 3D / Thingiverse) e Y-up (OBJ)">Eje: Z-Up (STL)</button>
+              <button id="btn-hangar-yaw" title="Rotar proa 90 grados">↻ Rotar proa 90°</button>
+              <label class="hangar-scale-ctl">
+                <span>Tam:</span>
+                <input type="range" id="hangar-slot-scale" min="0.5" max="1.9" step="0.05" value="1.0" />
+                <strong id="hangar-slot-scale-val">1.00×</strong>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector-box" style="flex:1;overflow-y:auto;">
+          <h4>
+            <span>Referencias STL en Thingiverse &amp; Printables</span>
+            <button id="btn-hangar-clear-all" style="font-size:10px;padding:2px 6px;">Limpiar customs</button>
+          </h4>
+          <div id="hangar-refs-list"></div>
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 

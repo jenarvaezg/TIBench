@@ -180,6 +180,10 @@ def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandle
             ".mjs": "application/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8",
             ".wasm": "application/wasm",
+            ".bin": "application/octet-stream",
+            ".stl": "model/stl",
+            ".obj": "text/plain; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
             ".jsonl": "application/x-ndjson; charset=utf-8",
         }
 

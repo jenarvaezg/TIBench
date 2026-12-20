@@ -29,6 +29,7 @@ import {
   createTableBaseMesh,
   createUnitCubeMesh,
 } from "./meshes.js";
+import { loadBuiltInMiniaturePack } from "./model_loader.js";
 
 const SQRT3 = Math.sqrt(3);
 export const HEX_WORLD_RADIUS = 1.04;
@@ -179,35 +180,61 @@ void main() {
   vec3 N = normalize(vWorldNorm);
   vec3 V = normalize(uCamPos - vWorldPos);
 
-  // Warm overhead tabletop key light + cool cosmic rim fill light
-  vec3 L1 = normalize(vec3(0.42, 0.85, 0.32));
-  vec3 L2 = normalize(vec3(-0.65, 0.40, -0.62));
+  // Studio 3-point tabletop miniature lighting:
+  // 1) Warm overhead tabletop key lamp
+  vec3 L1 = normalize(vec3(0.42, 0.86, 0.34));
+  // 2) Cool galactic cyan nebula fill light
+  vec3 L2 = normalize(vec3(-0.68, 0.42, -0.58));
+  // 3) Subtle warm golden back-rim light to sculpt silhouettes
+  vec3 L3 = normalize(vec3(-0.20, 0.32, 0.92));
 
   float diff1 = max(dot(N, L1), 0.0);
   float diff2 = max(dot(N, L2), 0.0);
+  float diff3 = max(dot(N, L3), 0.0);
 
-  // Crisp Blinn-Phong specular sheen (makes plastic miniatures & planets look tactile!)
+  // Half-Lambert wrap for richer sculptural falloff on curved hulls & miniatures
+  float wrap1 = max((dot(N, L1) + 0.18) / 1.18, 0.0);
+
+  // Dual-lobe satin plastic / anodized metal specular (tight edge glint + soft hull sheen)
   vec3 H1 = normalize(L1 + V);
-  float spec = pow(max(dot(N, H1), 0.0), 38.0) * 0.42;
+  vec3 H2 = normalize(L2 + V);
+  float ridgeMask = smoothstep(0.52, 1.18, vShade);
+  float specTight = pow(max(dot(N, H1), 0.0), 58.0) * 0.56 * ridgeMask;
+  float specBroad = pow(max(dot(N, H1), 0.0), 14.0) * 0.16 * ridgeMask;
+  float specCool  = pow(max(dot(N, H2), 0.0), 28.0) * 0.22 * ridgeMask;
 
-  // Fresnel rim glow so dark ships never blend into space
-  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+  // Crisp Fresnel rim so detailed silhouettes always pop against dark space tiles
+  float ndv = max(dot(N, V), 0.0);
+  float fresnel = pow(1.0 - ndv, 3.2);
 
-  // Hemisphere ambient (deep indigo sky + subtle table bounce)
-  vec3 hemi = mix(vec3(0.08, 0.11, 0.19), vec3(0.24, 0.30, 0.44), N.y * 0.5 + 0.5);
+  // Hemisphere tabletop ambient (deep cosmic indigo bounce below, cool starlight above)
+  vec3 hemi = mix(vec3(0.07, 0.10, 0.19), vec3(0.27, 0.34, 0.48), N.y * 0.5 + 0.5);
 
-  vec3 base = vColor.rgb * vShade;
-  vec3 lit = base * (hemi + vec3(1.05, 0.99, 0.90) * diff1 * 0.88 + vec3(0.45, 0.72, 1.0) * diff2 * 0.34);
-  lit += vec3(0.95, 0.97, 1.0) * spec * (0.45 + 0.55 * vShade);
-  lit += mix(vColor.rgb, vec3(0.65, 0.88, 1.0), 0.35) * fresnel * 0.24;
+  // vShade encodes baked crevice wash (Nuln Oil darkening) + dry-brush ridge highlights
+  float ao = clamp(vShade, 0.35, 1.45);
+  vec3 base = vColor.rgb * ao;
 
-  // Emissive boost for glowing borders, supernovas, tech orbs, lasers, damaged flicker
-  lit += vColor.rgb * vEmissive;
+  vec3 lit = base * (
+    hemi * 0.95 +
+    vec3(1.08, 1.00, 0.90) * mix(diff1, wrap1, 0.35) * 0.92 +
+    vec3(0.42, 0.74, 1.00) * diff2 * 0.38 +
+    vec3(0.95, 0.78, 0.55) * diff3 * 0.18
+  );
+
+  // Specular highlights slightly tinted toward miniature color (satin tabletop resin look)
+  vec3 specTint = mix(vec3(0.96, 0.98, 1.0), vColor.rgb + vec3(0.25), 0.22);
+  lit += specTint * (specTight + specBroad);
+  lit += vec3(0.48, 0.80, 1.0) * specCool;
+  lit += mix(vColor.rgb, vec3(0.68, 0.90, 1.0), 0.38) * fresnel * (0.28 + 0.14 * ridgeMask);
+
+  // Emissive boost (gentle pulse on high-emissive energy rings & active markers)
+  float pulse = vEmissive > 0.45 ? (0.92 + 0.08 * sin(uTime * 3.2 + vWorldPos.x * 1.3 + vWorldPos.z)) : 1.0;
+  lit += vColor.rgb * vEmissive * pulse;
 
   // Gentle tabletop distance atmospheric depth
   float dist = length(uCamPos - vWorldPos);
-  float fog = clamp((dist - 19.0) / 36.0, 0.0, 0.55);
-  lit = mix(lit, vec3(0.03, 0.05, 0.10), fog);
+  float fog = clamp((dist - 20.0) / 38.0, 0.0, 0.50);
+  lit = mix(lit, vec3(0.025, 0.042, 0.088), fog);
 
   fragColor = vec4(lit, vColor.a);
 }
@@ -301,6 +328,7 @@ export class GalaxyRenderer3D {
     this.onSelectSystem = callbacks.onSelectSystem || (() => {});
     this.onHoverSystem = callbacks.onHoverSystem || (() => {});
     this.onFrameHud = callbacks.onFrameHud || (() => {});
+    this.onModelsReady = callbacks.onModelsReady || null;
 
     this.gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" });
     if (!this.gl) throw new Error("WebGL2 no está disponible en este navegador.");
@@ -341,6 +369,12 @@ export class GalaxyRenderer3D {
 
     // Instanced batches per mesh key
     this.meshes = {};
+    this.proceduralMeshData = {};
+    this.realMeshData = {};
+    this.customMeshData = {};
+    this.modelStyle = "ti4_real"; // "ti4_real" | "procedural"
+    this.miniScaleMult = 1.15;
+    this.realPackLoaded = false;
     this.batches = [];       // [{ meshKey, startIdx, count }]
     this.totalInstances = 0;
     this.instColors = new Float32Array(MAX_INSTANCES * 4);
@@ -380,6 +414,126 @@ export class GalaxyRenderer3D {
     this._running = true;
     this._lastTime = performance.now();
     requestAnimationFrame(this._loop.bind(this));
+
+    // Load real sculpted TI4 3D miniatures pack asynchronously (non-blocking, instant fallback to procedural)
+    try {
+      const pack = await loadBuiltInMiniaturePack("./models/ti4_miniatures.bin?v=1");
+      this.realMeshData = pack;
+      this.realPackLoaded = true;
+      this.applyActiveMeshSet();
+      if (this.onModelsReady) this.onModelsReady(pack);
+    } catch (err) {
+      console.warn("Built-in TI4 miniature pack unavailable (using procedural fallback):", err);
+    }
+  }
+
+  _uploadMesh(key, data) {
+    const gl = this.gl;
+    const prev = this.meshes[key];
+    if (prev) {
+      gl.deleteVertexArray(prev.vao);
+      for (const b of prev.bufs || []) gl.deleteBuffer(b);
+    }
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, data.positions, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const normBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, data.normals, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+    const shadeBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, shadeBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, data.shades, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
+
+    const idxBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
+
+    gl.bindVertexArray(null);
+
+    const isU32 = data.indices instanceof Uint32Array;
+    this.meshes[key] = {
+      vao,
+      indexCount: data.indices.length,
+      indexType: isU32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+      bufs: [posBuf, normBuf, shadeBuf, idxBuf],
+      meta: data.meta || { source: "procedural", verts: data.positions.length / 3, tris: data.indices.length / 3 },
+    };
+  }
+
+  setModelStyle(style) {
+    this.modelStyle = style === "procedural" ? "procedural" : "ti4_real";
+    this.applyActiveMeshSet();
+  }
+
+  setMiniScale(mult) {
+    this.miniScaleMult = Math.max(0.75, Math.min(1.65, Number(mult) || 1.15));
+    this.rebuildScene();
+  }
+
+  setCustomMesh(slotKey, meshData) {
+    if (!meshData) {
+      delete this.customMeshData[slotKey];
+      // If faction-scoped slot, delete its GPU mesh entry so it falls back to base unit key
+      if (slotKey.includes(":") && this.meshes[slotKey]) {
+        const prev = this.meshes[slotKey];
+        this.gl.deleteVertexArray(prev.vao);
+        for (const b of prev.bufs || []) this.gl.deleteBuffer(b);
+        delete this.meshes[slotKey];
+      }
+    } else {
+      this.customMeshData[slotKey] = meshData;
+    }
+    this.applyActiveMeshSet();
+  }
+
+  getActiveMeshData(slotKey) {
+    if (this.customMeshData[slotKey]) return this.customMeshData[slotKey];
+    const baseKey = slotKey.includes(":") ? slotKey.split(":")[1] : slotKey;
+    if (this.customMeshData[baseKey]) return this.customMeshData[baseKey];
+    if (this.modelStyle === "ti4_real" && this.realMeshData[baseKey]) {
+      return this.realMeshData[baseKey];
+    }
+    return this.proceduralMeshData[baseKey] || null;
+  }
+
+  applyActiveMeshSet() {
+    const unitKeys = [
+      "flagship", "dreadnought", "carrier", "cruiser", "destroyer",
+      "fighter", "infantry", "pds", "space_dock", "warsun", "commandToken", "wormhole",
+    ];
+    for (const k of unitKeys) {
+      const data = this.customMeshData[k]
+        || (this.modelStyle === "ti4_real" ? this.realMeshData[k] : null)
+        || this.proceduralMeshData[k];
+      if (data) this._uploadMesh(k, data);
+    }
+    // Upload any faction-specific custom STL/OBJ overrides (e.g., "sol:flagship", "barony:dreadnought")
+    for (const [slotKey, data] of Object.entries(this.customMeshData)) {
+      if (slotKey.includes(":")) {
+        this._uploadMesh(slotKey, data);
+      }
+    }
+    this.rebuildScene();
+  }
+
+  _resolveUnitMeshKey(factionId, unitType) {
+    if (factionId) {
+      const fk = `${factionId}:${unitType}`;
+      if (this.meshes[fk]) return fk;
+    }
+    return unitType;
   }
 
   _initGL() {
@@ -405,8 +559,8 @@ export class GalaxyRenderer3D {
       tableBase: createTableBaseMesh(8.8),
       hexTile: createHexTileMesh(HEX_WORLD_RADIUS * 0.96, 0.14),
       hexBorder: createHexBorderMesh(HEX_WORLD_RADIUS * 0.975, HEX_WORLD_RADIUS * 0.895, 0.055),
-      planet: createSphereMesh(14, 22),
-      ring: createRingMesh(1.0, 0.065, 28, 8),
+      planet: createSphereMesh(18, 28),
+      ring: createRingMesh(1.0, 0.065, 32, 10),
       flagship: createFlagshipMesh(),
       dreadnought: createDreadnoughtMesh(),
       carrier: createCarrierMesh(),
@@ -416,6 +570,7 @@ export class GalaxyRenderer3D {
       infantry: createInfantryMesh(),
       pds: createPdsMesh(),
       space_dock: createSpaceDockMesh(),
+      warsun: createSphereMesh(16, 24),
       commandToken: createCommandTokenMesh(),
       speakerToken: createSpeakerTokenMesh(),
       asteroid: createAsteroidMesh(),
@@ -423,35 +578,9 @@ export class GalaxyRenderer3D {
     };
 
     for (const [key, data] of Object.entries(meshDefs)) {
-      const vao = gl.createVertexArray();
-      gl.bindVertexArray(vao);
-
-      const posBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, data.positions, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-
-      const normBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, data.normals, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
-
-      const shadeBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, shadeBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, data.shades, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
-
-      const idxBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
-
-      // Instanced attributes bound per-batch offset during draw via vertexAttribPointer
-      this.meshes[key] = { vao, indexCount: data.indices.length };
+      this.proceduralMeshData[key] = data;
+      this._uploadMesh(key, data);
     }
-    gl.bindVertexArray(null);
 
     // Line VAO
     this.lineVao = gl.createVertexArray();
@@ -559,7 +688,7 @@ export class GalaxyRenderer3D {
         const dy = e.clientY - lastY;
         lastX = e.clientX; lastY = e.clientY;
         this.camTarget.yaw -= dx * 0.0065;
-        this.camTarget.pitch = Math.max(0.24, Math.min(1.52, this.camTarget.pitch + dy * 0.006));
+        this.camTarget.pitch = Math.max(0.16, Math.min(1.52, this.camTarget.pitch + dy * 0.006));
       } else if (mode === "pan") {
         const dx = e.clientX - lastX;
         const dy = e.clientY - lastY;
@@ -584,7 +713,7 @@ export class GalaxyRenderer3D {
     this.canvas.addEventListener("wheel", e => {
       e.preventDefault();
       const f = e.deltaY > 0 ? 1.11 : 0.90;
-      this.camTarget.dist = Math.max(3.6, Math.min(26.0, this.camTarget.dist * f));
+      this.camTarget.dist = Math.max(1.85, Math.min(26.0, this.camTarget.dist * f));
     }, { passive: false });
   }
 
@@ -865,21 +994,25 @@ export class GalaxyRenderer3D {
         }
       }
 
-      // Wormhole Portal Ring inside hex
+      // Wormhole Portal Disk + Energy Ring inside hex
       if (sys.wormhole) {
         const wCol = sys.wormhole === "alpha" ? [1.0, 0.55, 0.15] : [0.15, 0.86, 0.98];
         const wx = x - 0.52, wz = z - 0.30;
-        pushInst("ring", wx, 0.14, wz, 0, 0, 0, 0.20, 0.75, 0.20, 0.02, 1.4, seedIdx, wCol, 0.95, 0.85);
+        if (this.meshes.wormhole) {
+          pushInst("wormhole", wx, 0.085, wz, 0, 0, 0, 0.68, 0.85, 0.68, 0.006, 0.55, seedIdx, mixRgb(wCol, [0.12, 0.16, 0.25], 0.35), 1.0, 0.35);
+        }
+        pushInst("ring", wx, 0.14, wz, 0, 0, 0, 0.22, 0.75, 0.22, 0.02, 1.4, seedIdx, wCol, 0.95, 0.85);
       }
 
-      // Command / Tactic Tokens (chunky 3D TI4 triangles along top-right rim)
+      // Command / Tactic Tokens (authentic sculpted TI4 curved triangle chits along top-right rim)
       const tokens = sys.command_tokens || [];
       tokens.forEach((fid, idx) => {
         const col = hexToRgb(this.factionColors[fid]);
         const tx = x + 0.52 - idx * 0.28;
         const tz = z - 0.48;
         const spotBoost = this.spotlightFaction === fid ? 0.55 : 0.18;
-        pushInst("commandToken", tx, 0.11, tz, 0, 0, 0, 0.72, 0.72, 0.72, this.spotlightFaction === fid ? 0.05 : 0.0, 0, idx, col, 1.0, spotBoost);
+        const tokKey = this._resolveUnitMeshKey(fid, "commandToken");
+        pushInst(tokKey, tx, 0.08, tz, 0, 0, 0, 0.76, 1.15, 0.76, this.spotlightFaction === fid ? 0.05 : 0.0, 0, idx, col, 1.0, spotBoost);
       });
 
       // Planets (3D textured-shaded spheres + ownership rings + ground forces + structures)
@@ -938,73 +1071,92 @@ export class GalaxyRenderer3D {
         const inf = pl.units?.infantry || 0;
         const pds = pl.units?.pds || 0;
         const sd = pl.units?.space_dock || 0;
+        const gm = this.miniScaleMult;
 
-        // Space Dock orbits prominently above the planet!
+        // Space Dock orbits prominently above the planet with subtle orbital glow ring!
         if (sd > 0) {
-          pushInst("space_dock", px, pY + pr + 0.12, pz, 0.15, 0, 0, 0.48, 0.48, 0.48, 0.015, 0.45, idx, gOwnerCol, 1.0, 0.22);
+          const sdKey = this._resolveUnitMeshKey(pl.owner, "space_dock");
+          const sdSc = 0.44 * gm;
+          pushInst(sdKey, px, pY + pr + 0.08, pz, 0.12, 0, 0, sdSc, sdSc, sdSc, 0.014, 0.38, idx, gOwnerCol, 1.0, 0.20);
+          pushInst("ring", px, pY + pr + 0.06, pz, 0.12, 0, 0, pr * 0.82, 0.35, pr * 0.82, 0.014, -0.5, idx, gOwnerCol, 0.55, 0.55);
         }
-        // PDS bunker turret(s) flanking the planet
+        // PDS cannon turret(s) flanking the planet
+        const pdsKey = this._resolveUnitMeshKey(pl.owner, "pds");
         for (let k = 0; k < Math.min(pds, 2); k++) {
-          const ang = -0.7 + k * 1.4;
-          pushInst("pds", px + Math.cos(ang) * (pr + 0.11), 0.10, pz + Math.sin(ang) * (pr + 0.11), 0, -ang, 0, 0.45, 0.45, 0.45, 0, 0, 0, gOwnerCol, 1.0, 0.2);
+          const ang = -0.75 + k * 1.5;
+          const pdsSc = 0.42 * gm;
+          pushInst(pdsKey, px + Math.cos(ang) * (pr + 0.12), 0.08, pz + Math.sin(ang) * (pr + 0.12), 0, -ang + Math.PI * 0.5, 0, pdsSc, pdsSc, pdsSc, 0, 0, 0, gOwnerCol, 1.0, 0.16);
         }
         // Infantry troopers standing around planet front edge (show up to 4 minis representing force)
+        const infKey = this._resolveUnitMeshKey(pl.owner, "infantry");
         const infVis = Math.min(inf, 4);
         for (let k = 0; k < infVis; k++) {
-          const ang = 0.7 + (k - (infVis - 1) * 0.5) * 0.52;
-          pushInst("infantry", px + Math.cos(ang) * (pr + 0.10), 0.09, pz + Math.sin(ang) * (pr + 0.10), 0, 0, 0, 0.46, 0.46, 0.46, 0, 0, 0, gOwnerCol, 1.0, 0.15);
+          const ang = 0.72 + (k - (infVis - 1) * 0.5) * 0.52;
+          const infSc = 0.44 * gm;
+          pushInst(infKey, px + Math.cos(ang) * (pr + 0.11), 0.08, pz + Math.sin(ang) * (pr + 0.11), 0, Math.atan2(Math.cos(ang), Math.sin(ang)), 0, infSc, infSc, infSc, 0, 0, 0, gOwnerCol, 1.0, 0.12);
         }
       });
 
-      // Space Fleets (3D Plastic Miniatures orbiting in formation!)
+      // Space Fleets (Sculpted 3D TI4 Plastic Miniatures orbiting in 2-tier armada formation!)
       const fleets = Object.entries(sys.space_units || {}).filter(([, fl]) => Object.keys(fl.units || {}).length > 0);
       const isBattle = fleets.length >= 2;
+      const sm = this.miniScaleMult;
 
       fleets.forEach(([fid, fl], fIdx) => {
         const fCol = hexToRgb(this.factionColors[fid] || "#e2e8f0");
-        const shipList = [];
-        // Priority order: Flagship, Dreadnought, Carrier, Cruiser, Destroyer, Fighter
-        const order = ["flagship", "dreadnought", "carrier", "cruiser", "destroyer", "fighter"];
+        const capitalList = [];
+        const fighterList = [];
+        // Priority order: Flagship, War Sun, Dreadnought, Carrier, Cruiser, Destroyer, Fighter
+        const order = ["flagship", "warsun", "dreadnought", "carrier", "cruiser", "destroyer", "fighter"];
         for (const u of order) {
           const cnt = fl.units[u] || 0;
           const dmg = fl.damaged?.[u] || 0;
           const vis = u === "fighter" ? Math.min(cnt, 4) : Math.min(cnt, 3);
           for (let k = 0; k < vis; k++) {
-            shipList.push({ type: u, damaged: k < dmg });
+            const entry = { type: u, damaged: k < dmg };
+            if (u === "fighter") fighterList.push(entry);
+            else capitalList.push(entry);
           }
         }
 
-        const nShips = shipList.length;
-        // If 2 fleets in battle, place them facing each other across left/right arcs!
-        const arcBase = isBattle ? (fIdx === 0 ? Math.PI * 0.85 : -Math.PI * 0.15) : Math.PI * 0.52;
-        const arcSpan = isBattle ? 1.55 : Math.min(2.4, 0.46 * nShips);
-
-        shipList.forEach((sh, sIdx) => {
-          const frac = nShips === 1 ? 0 : (sIdx / (nShips - 1)) - 0.5;
-          const ang = arcBase + frac * arcSpan;
-          const ringR = sh.type === "fighter" ? 0.72 : 0.62;
-          const sx = x + Math.cos(ang) * ringR;
-          const sz = z + Math.sin(ang) * ringR;
-          const sy = sh.type === "fighter" ? 0.44 : (sh.type === "flagship" ? 0.40 : 0.34);
-
-          // Ships face toward the center of battle (or along orbit tangent)
-          const yaw = isBattle ? Math.atan2(x - sx, z - sz) : (ang + Math.PI * 0.5);
-          // Damaged units roll 42 degrees sideways (real TI4 sustain damage convention!)
-          const roll = sh.damaged ? 0.76 : 0.0;
-
+        const placeTier = (list, ringR, baseY, arcBase, maxSpan, perShipSpan) => {
+          const n = list.length;
+          if (n === 0) return;
+          const span = isBattle ? maxSpan : Math.min(maxSpan, perShipSpan * Math.max(1, n - 1));
           const scaleMap = {
             flagship: 0.36,
-            dreadnought: 0.30,
-            carrier: 0.28,
-            cruiser: 0.25,
-            destroyer: 0.24,
-            fighter: 0.18,
+            warsun: 0.33,
+            dreadnought: 0.32,
+            carrier: 0.31,
+            cruiser: 0.29,
+            destroyer: 0.28,
+            fighter: 0.29,
           };
-          const sc = scaleMap[sh.type] || 0.24;
-          const col = sh.damaged ? mixRgb(fCol, [1.0, 0.45, 0.12], 0.35) : fCol;
-          const em = sh.damaged ? 0.42 : (sh.type === "flagship" ? 0.28 : 0.14);
-          pushInst(sh.type, sx, sy, sz, 0, yaw, roll, sc, sc, sc, 0.022, 0, seedIdx + sIdx * 0.9, col, 1.0, em);
-        });
+
+          list.forEach((sh, sIdx) => {
+            const frac = n === 1 ? 0 : (sIdx / (n - 1)) - 0.5;
+            const ang = arcBase + frac * span;
+            const sx = x + Math.cos(ang) * ringR;
+            const sz = z + Math.sin(ang) * ringR;
+            const sy = baseY + (sh.type === "flagship" ? 0.04 : 0.0);
+
+            // Ships face toward battle center or smoothly along orbital flight path
+            const yaw = isBattle ? Math.atan2(x - sx, z - sz) : (ang + Math.PI * 0.5);
+            // Damaged units roll 42 degrees sideways (authentic TI4 sustain damage tabletop convention!)
+            const roll = sh.damaged ? 0.74 : (sh.type === "fighter" ? 0.14 : 0.0);
+            const pitch = sh.type === "fighter" ? -0.08 : 0.0;
+
+            const sc = (scaleMap[sh.type] || 0.28) * sm;
+            const col = sh.damaged ? mixRgb(fCol, [1.0, 0.42, 0.10], 0.36) : fCol;
+            const em = sh.damaged ? 0.42 : (sh.type === "flagship" ? 0.22 : 0.10);
+            const mKey = this._resolveUnitMeshKey(fid, sh.type);
+            pushInst(mKey, sx, sy, sz, pitch, yaw, roll, sc, sc, sc, 0.018, 0, seedIdx + sIdx * 0.85, col, 1.0, em);
+          });
+        };
+
+        const arcBase = isBattle ? (fIdx === 0 ? Math.PI * 0.86 : -Math.PI * 0.14) : Math.PI * 0.54;
+        placeTier(capitalList, 0.58, 0.25, arcBase, isBattle ? 1.50 : 2.35, 0.56);
+        placeTier(fighterList, 0.77, 0.40, arcBase + 0.12, isBattle ? 1.35 : 1.90, 0.44);
       });
     }
 
@@ -1279,7 +1431,7 @@ export class GalaxyRenderer3D {
       gl.vertexAttribPointer(8, 1, gl.FLOAT, false, 4, batch.start * 4);
       gl.vertexAttribDivisor(8, 1);
 
-      gl.drawElementsInstanced(gl.TRIANGLES, m.indexCount, gl.UNSIGNED_SHORT, 0, batch.count);
+      gl.drawElementsInstanced(gl.TRIANGLES, m.indexCount, m.indexType || gl.UNSIGNED_SHORT, 0, batch.count);
       drawCalls++;
     }
 
@@ -1332,5 +1484,201 @@ export class GalaxyRenderer3D {
 
     // Notify HUD overlay layer so 2D labels & seat badges track the 3D camera smoothly!
     this.onFrameHud(this.perf);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Interactive 3D Turntable Renderer for the Hangar / STL Studio
+// ---------------------------------------------------------------------------
+
+const PREVIEW_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in float aShade;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+out vec3 vWorldPos;
+out vec3 vWorldNorm;
+out vec4 vColor;
+out float vShade;
+out float vEmissive;
+uniform vec4 uColor;
+uniform float uEmissive;
+void main() {
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vWorldPos = wp.xyz;
+  vWorldNorm = normalize(mat3(uModel) * aNorm);
+  vColor = uColor;
+  vShade = aShade;
+  vEmissive = uEmissive;
+  gl_Position = uViewProj * wp;
+}
+`;
+
+export class MiniPreviewRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.gl = canvas.getContext("webgl2", { antialias: true, alpha: true });
+    if (!this.gl) return;
+    const gl = this.gl;
+    this.prog = linkProgram(gl, PREVIEW_VS, INSTANCED_FS);
+    this.yaw = 0.65;
+    this.pitch = 0.38;
+    this.dist = 2.55;
+    this.autoSpin = true;
+    this.color = [0.23, 0.51, 0.96, 1.0];
+    this.mesh = null;
+    this.pedestal = this._upload(createRingMesh(0.74, 0.028, 36, 10));
+    this.pedestalDisk = this._upload(createHexTileMesh(0.72, 0.05));
+    this.projMat = new Float32Array(16);
+    this.viewMat = new Float32Array(16);
+    this.vpMat = new Float32Array(16);
+    this.modelMat = new Float32Array(16);
+    this._running = false;
+    this._lastT = performance.now();
+    this._bindDrag();
+  }
+
+  _upload(data) {
+    const gl = this.gl;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const bufs = [];
+    const bindBuf = (loc, arr, size) => {
+      const b = gl.createBuffer();
+      bufs.push(b);
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    };
+    bindBuf(0, data.positions, 3);
+    bindBuf(1, data.normals, 3);
+    bindBuf(2, data.shades, 1);
+    const ib = gl.createBuffer();
+    bufs.push(ib);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return {
+      vao,
+      bufs,
+      indexCount: data.indices.length,
+      indexType: data.indices instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+      bounds: data.meta?.bounds || [1, 0.5, 1],
+    };
+  }
+
+  setMesh(data, hexColor = "#3b82f6") {
+    if (!this.gl || !data) return;
+    if (this.mesh) {
+      this.gl.deleteVertexArray(this.mesh.vao);
+      for (const b of this.mesh.bufs) this.gl.deleteBuffer(b);
+    }
+    this.mesh = this._upload(data);
+    this.setColor(hexColor);
+  }
+
+  setColor(hexColor) {
+    const rgb = hexToRgb(hexColor || "#3b82f6");
+    this.color = [rgb[0], rgb[1], rgb[2], 1.0];
+  }
+
+  _bindDrag() {
+    let dragging = false, lx = 0, ly = 0;
+    this.canvas.addEventListener("mousedown", e => {
+      dragging = true; lx = e.clientX; ly = e.clientY; this.autoSpin = false;
+    });
+    window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("mousemove", e => {
+      if (!dragging) return;
+      this.yaw -= (e.clientX - lx) * 0.012;
+      this.pitch = Math.max(-0.2, Math.min(1.35, this.pitch + (e.clientY - ly) * 0.01));
+      lx = e.clientX; ly = e.clientY;
+    });
+    this.canvas.addEventListener("wheel", e => {
+      e.preventDefault();
+      this.dist = Math.max(1.2, Math.min(4.8, this.dist * (e.deltaY > 0 ? 1.08 : 0.92)));
+    }, { passive: false });
+  }
+
+  start() {
+    if (!this.gl || this._running) return;
+    this._running = true;
+    this._lastT = performance.now();
+    const tick = (now) => {
+      if (!this._running) return;
+      requestAnimationFrame(tick);
+      const dt = Math.min(0.05, (now - this._lastT) / 1000);
+      this._lastT = now;
+      if (this.autoSpin) this.yaw += dt * 0.62;
+      this._draw(now * 0.001);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  stop() {
+    this._running = false;
+  }
+
+  _draw(tSec) {
+    const gl = this.gl;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(this.canvas.clientWidth * dpr);
+    const h = Math.floor(this.canvas.clientHeight * dpr);
+    if (w <= 0 || h <= 0) return;
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w; this.canvas.height = h;
+    }
+
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.03, 0.055, 0.11, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    let fitScale = 1.0;
+    let targetY = 0.28;
+    if (this.mesh) {
+      const b = this.mesh.bounds;
+      const horiz = Math.max(b[0] || 0.001, b[2] || 0.001);
+      const vert = Math.max(b[1] || 0.001, 0.001);
+      fitScale = Math.min(1.20 / horiz, 0.90 / vert);
+      targetY = Math.max(0.22, Math.min(0.46, vert * fitScale * 0.46 + 0.05));
+    }
+
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    const camPos = [this.dist * cp * Math.sin(this.yaw), this.dist * sp + targetY, this.dist * cp * Math.cos(this.yaw)];
+    mat4Perspective(this.projMat, (36 * Math.PI) / 180, w / h, 0.1, 30.0);
+    mat4LookAt(this.viewMat, camPos, [0, targetY, 0], [0, 1, 0]);
+    mat4Mul(this.vpMat, this.projMat, this.viewMat);
+
+    gl.useProgram(this.prog);
+    gl.uniformMatrix4fv(gl.getUniformLocation(this.prog, "uViewProj"), false, this.vpMat);
+    gl.uniform3fv(gl.getUniformLocation(this.prog, "uCamPos"), camPos);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "uTime"), tSec);
+
+    const drawObj = (obj, ty, sc, col, em) => {
+      this.modelMat.fill(0);
+      this.modelMat[0] = sc; this.modelMat[5] = sc; this.modelMat[10] = sc; this.modelMat[15] = 1;
+      this.modelMat[13] = ty;
+      gl.uniformMatrix4fv(gl.getUniformLocation(this.prog, "uModel"), false, this.modelMat);
+      gl.uniform4fv(gl.getUniformLocation(this.prog, "uColor"), col);
+      gl.uniform1f(gl.getUniformLocation(this.prog, "uEmissive"), em);
+      gl.bindVertexArray(obj.vao);
+      gl.drawElements(gl.TRIANGLES, obj.indexCount, obj.indexType, 0);
+    };
+
+    // Illuminated tabletop pedestal base
+    drawObj(this.pedestalDisk, -0.025, 1.0, [0.09, 0.14, 0.25, 1.0], 0.05);
+    drawObj(this.pedestal, 0.015, 1.0, [this.color[0], this.color[1], this.color[2], 0.9], 0.65);
+
+    if (this.mesh) {
+      const hoverY = 0.05 + Math.sin(tSec * 2.1) * 0.022;
+      drawObj(this.mesh, hoverY, fitScale, this.color, 0.08);
+    }
+    gl.bindVertexArray(null);
   }
 }
