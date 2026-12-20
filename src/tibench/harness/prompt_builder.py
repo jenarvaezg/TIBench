@@ -251,11 +251,18 @@ def _decision_call_guide(
             'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({"option_id": "OPT_X"})):',
             *opt_lines,
         ]
-        if k == "respond_transaction":
+        if k == "select_strategy_card":
+            lines.append(
+                'IMPORTANT: Call `choose_option({"option_id": "OPT_X"})` to pick your card (do NOT call `play_strategy_card`, which is only for Action Phase).'
+            )
+        elif k == "respond_transaction":
             tx = decision.context["transaction"]
             if tx.get("counter_count", 0) < 1:
                 lines.append(
-                    'OR make 1 counter-offer via `respond_transaction({"decision": "counter_offer", "offer": {...}, "request": {...}, "non_binding_note": "..."})`.'
+                    f"OR make 1 counter-offer via `respond_transaction` strictly within balances: "
+                    f"you have {legal_domain.get('your_trade_goods', 0)} TG / {legal_domain.get('your_commodities', 0)} Comm; "
+                    f"{legal_domain.get('partner_faction')} has {legal_domain.get('partner_trade_goods', 0)} TG / {legal_domain.get('partner_commodities', 0)} Comm; "
+                    f"action_cards allowed={legal_domain.get('can_trade_action_cards', False)}."
                 )
         elif k == "move_ships":
             lines.append(

@@ -248,7 +248,21 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         }
 
     if kind == "respond_transaction":
-        return {"kind": kind, "transaction": dict(decision.context.get("transaction", {}))}
+        tx = dict(decision.context.get("transaction", {}))
+        proposer_id = FactionId(tx["proposer"])
+        prop_pl = state.players[proposer_id]
+        return {
+            "kind": kind,
+            "transaction": tx,
+            "your_trade_goods": pl.trade_goods,
+            "your_commodities": pl.commodities,
+            "your_promissory_notes": list(pl.promissory_notes_held),
+            "partner_faction": proposer_id.value,
+            "partner_trade_goods": prop_pl.trade_goods,
+            "partner_commodities": prop_pl.commodities,
+            "can_trade_action_cards": FactionId.HACAN in (pid, proposer_id),
+            "can_counter_offer": int(tx.get("counter_count", 0)) < 1,
+        }
 
     if kind == "negotiation_window":
         done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
