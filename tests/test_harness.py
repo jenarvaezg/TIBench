@@ -507,6 +507,19 @@ def test_pricing_and_tournament_cost_estimator() -> None:
     assert by_spec["google:gemini-2.5-flash"].cache_savings_pct >= 0.40
     assert "# Dry-Run Cost Estimate" in est.to_markdown()
 
+    # Bare model names without provider prefix must resolve pricing identically (not fall back to $0 local_bot)
+    bare_est = estimate_tournament_cost(
+        models=["gemini-2.5-flash", "claude-haiku-4-5", "custom-test-model", "random"],
+        num_players=4,
+        num_seeds=1,
+        duplicate_bridge=False,
+    )
+    bare_by = {m.model_spec: m for m in bare_est.per_model}
+    assert bare_by["gemini-2.5-flash"].est_cost_usd > 0
+    assert bare_by["claude-haiku-4-5"].est_cost_usd > 0
+    assert bare_by["custom-test-model"].est_cost_usd > 0
+    assert bare_by["random"].est_cost_usd == 0.0
+
 
 
 

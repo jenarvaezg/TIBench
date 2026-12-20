@@ -193,13 +193,22 @@ def estimate_tournament_cost(
 
     for spec, seats in seat_counts.items():
         if ":" in spec:
+            provider: str | None
             provider, model_id = spec.split(":", 1)
             provider = provider.strip().lower()
             model_id = model_id.strip()
             if provider == "mock":
                 model_id = f"mock-{model_id}"
         else:
-            provider, model_id = "local_bot", spec.strip().lower()
+            model_id = spec.strip()
+            low = model_id.lower()
+            if low in ("heuristic", "random"):
+                provider = "local_bot"
+                model_id = low
+            elif low.startswith("claude"):
+                provider = "anthropic"
+            else:
+                provider = None
 
         calls = seats * est_calls_seat
         total_in = calls * est_prompt_tok
