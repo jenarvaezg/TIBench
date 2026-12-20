@@ -17,8 +17,8 @@ Ver especificación completa y decisión arquitectónica **ADR-001 (Variant B)**
   - Calcula `Diplomacy Initiative` y audita promesas no vinculantes (`Deal Reliability`) directamente desde los logs `.jsonl`.
 - **TournamentRunner (`src/tibench/tournament/`)**:
   - Rotación *duplicate bridge* (cuadrado latino de asientos y facciones por semilla) con ratings multijugador **Plackett-Luce** (`μ`, `σ`, `ordinal`) y reportes en JSON + Markdown.
-- **Visualizador Galáctico Interactivo (`viewer/index.html`)**:
-  - Mapa hexagonal SVG con *pan/zoom*, seguimiento en directo (`🔴 LIVE`), pestaña **Fichas** (fichas de táctica por ronda/facción con filtro *spotlight*), inspector de sistemas y pestaña **Chat** sincronizada con mensajes públicos/privados, propuestas, contraofertas y tratos resueltos.
+- **Visualizador Galáctico 3D Interactivo (`viewer/index.html`) — [Ver Demo 3D en vivo en GitHub Pages](https://jenarvaezg.github.io/TIBench/)**:
+  - Motor **WebGL2 Instanced + WebAssembly** con **miniaturas 3D esculpidas de TI4**, **Hangar 3D / cargador `.STL` y `.OBJ`** (global o por facción), seguimiento en directo (`🔴 LIVE`), pestaña **Fichas**, inspector de sistemas, telemetría LLM y **Chat** diplomático sincronizado.
 
 ## Inicio Rápido (Python 3.15 + `uv`)
 

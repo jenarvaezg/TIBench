@@ -1383,26 +1383,51 @@ function jumpMarker(list, dir = 1) {
 // ---------------------------------------------------------------------------
 
 async function populateLogPicker() {
+  let logs = null;
+  let staticMode = false;
+
+  // 1. Try local `tibench view` server API first
   try {
     const resp = await fetch("/api/logs", { cache: "no-store" });
-    if (!resp.ok) return;
-    const logs = await resp.json();
-    if (!Array.isArray(logs) || logs.length === 0) return;
-    const sel = document.getElementById("log-picker");
-    sel.style.display = "inline-block";
-    for (const item of logs) {
-      const opt = document.createElement("option");
-      opt.value = item.url;
-      const kb = Math.round((item.size || 0) / 1024);
-      opt.textContent = `${item.name} (${kb} KB)`;
-      sel.appendChild(opt);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (Array.isArray(data) && data.length > 0) logs = data;
     }
-    sel.onchange = () => {
-      if (sel.value) loadLogUrl(sel.value);
-    };
   } catch {
-    // Offline / static file server without /api/logs
+    // Ignore: running on static host (e.g. GitHub Pages) or file://
   }
+
+  // 2. Fallback to static bundled demo matches (works directly on GitHub Pages!)
+  if (!logs) {
+    try {
+      const resp = await fetch("./demos/manifest.json", { cache: "no-store" });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (Array.isArray(data) && data.length > 0) {
+          logs = data;
+          staticMode = true;
+        }
+      }
+    } catch {
+      // Offline / file:// without fetch
+    }
+  }
+
+  if (!logs || logs.length === 0) return { staticMode, defaultUrl: null };
+
+  const sel = document.getElementById("log-picker");
+  sel.style.display = "inline-block";
+  for (const item of logs) {
+    const opt = document.createElement("option");
+    opt.value = item.url;
+    const kb = Math.round((item.size || 0) / 1024);
+    opt.textContent = `${item.name} (${kb} KB)`;
+    sel.appendChild(opt);
+  }
+  sel.onchange = () => {
+    if (sel.value) loadLogUrl(sel.value);
+  };
+  return { staticMode, defaultUrl: logs[0].url };
 }
 
 // ---------------------------------------------------------------------------
@@ -1775,18 +1800,24 @@ async function main() {
     else if (e.key === "4") renderer.setCameraPreset("mecatol");
   });
 
-  await populateLogPicker();
+  const { staticMode, defaultUrl } = await populateLogPicker();
 
-  // Auto-load ?log=... query parameter (supports &live=1)
+  // Auto-load ?log=... query parameter (supports &live=1 &frame=N), or auto-open default demo on GitHub Pages
   const params = new URLSearchParams(window.location.search);
-  const logUrl = params.get("log");
+  const logUrl = params.get("log") || (staticMode ? defaultUrl : null);
   const wantLive = params.get("live") === "1" || params.get("live") === "true";
+  const startFrame = params.get("frame") ? Number(params.get("frame")) : null;
   if (logUrl) {
     activeLogUrl = logUrl;
     const picker = document.getElementById("log-picker");
     if (picker) picker.value = logUrl;
-    if (wantLive) startLiveMode();
-    else await loadLogUrl(logUrl);
+    if (wantLive && !staticMode) startLiveMode();
+    else {
+      await loadLogUrl(logUrl);
+      if (Number.isFinite(startFrame) && startFrame > 0) {
+        goToFrame(startFrame, false);
+      }
+    }
   }
 }
 
