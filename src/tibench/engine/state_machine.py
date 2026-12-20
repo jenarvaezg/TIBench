@@ -814,6 +814,22 @@ class GameEngine:
                 f"Already completed a transaction with {target.value} this turn.",
             )
 
+        if (
+            action.offer.trade_goods == 0
+            and action.offer.commodities == 0
+            and not action.offer.promissory_notes
+            and not action.offer.action_cards
+            and action.request.trade_goods == 0
+            and action.request.commodities == 0
+            and not action.request.promissory_notes
+            and not action.request.action_cards
+        ):
+            return self._fail(
+                "EMPTY_TRANSACTION",
+                "Transaction must exchange at least 1 item (trade goods, commodities, promissory note, or action card).",
+                hint="Include at least 1 item in offer or request, or use send_message / pass.",
+            )
+
         allow_ac = FactionId.HACAN in (player_id, target)
         ok_o, code_o, msg_o = self._validate_bundle(player_id, target, action.offer, allow_ac)
         if not ok_o:
@@ -851,6 +867,21 @@ class GameEngine:
                 )
             offer_b = action.offer or TradeBundle()
             req_b = action.request or TradeBundle()
+            if (
+                offer_b.trade_goods == 0
+                and offer_b.commodities == 0
+                and not offer_b.promissory_notes
+                and not offer_b.action_cards
+                and req_b.trade_goods == 0
+                and req_b.commodities == 0
+                and not req_b.promissory_notes
+                and not req_b.action_cards
+            ):
+                return self._fail(
+                    "EMPTY_TRANSACTION",
+                    "Counter-offer must exchange at least 1 item (trade goods, commodities, promissory note, or action card).",
+                    hint="Specify non-empty offer/request, or respond with decision='accept' or 'decline'.",
+                )
             allow_ac = FactionId.HACAN in (player_id, tx.proposer)
             ok_o, code_o, msg_o = self._validate_bundle(player_id, tx.proposer, offer_b, allow_ac)
             if not ok_o:

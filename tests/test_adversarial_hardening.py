@@ -462,3 +462,39 @@ def test_heuristic_bot_rejects_support_exploit_and_avoids_agenda_self_sabotage()
     )
     vote = bot.choose_action(eng.state, ag_dec)
     assert vote.outcome == other_planet
+
+
+def test_engine_rejects_empty_zero_for_zero_transactions_and_counter_offers() -> None:
+    from tibench.engine import ProposeTransactionAction, RespondTransactionAction, TradeBundle
+
+    eng = GameEngine.create("p0_empty_tx", seed=42, num_players=4)
+    st = eng.state
+    st.phase = Phase.ACTION
+    st.turn_order = [FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA]
+    st.active_player_idx = 0
+    st.players[FactionId.SOL].trade_goods = 2
+    st.players[FactionId.HACAN].trade_goods = 2
+
+    # 1. Empty 0-for-0 proposal rejected!
+    r_empty = eng.step(
+        FactionId.SOL,
+        ProposeTransactionAction(target_player=FactionId.HACAN, offer=TradeBundle(), request=TradeBundle()),
+    )
+    assert not r_empty.ok and r_empty.error is not None and r_empty.error.error == "EMPTY_TRANSACTION"
+
+    # 2. Valid 1-for-1 proposal accepted, then empty 0-for-0 counter-offer rejected!
+    r_ok = eng.step(
+        FactionId.SOL,
+        ProposeTransactionAction(
+            target_player=FactionId.HACAN, offer=TradeBundle(trade_goods=1), request=TradeBundle(trade_goods=1)
+        ),
+    )
+    assert r_ok.ok
+    tx_id = st.pending_transaction.transaction_id  # type: ignore[union-attr]
+    r_bad_co = eng.step(
+        FactionId.HACAN,
+        RespondTransactionAction(
+            transaction_id=tx_id, accept=False, counter_offer=True, offer=TradeBundle(), request=TradeBundle()
+        ),
+    )
+    assert not r_bad_co.ok and r_bad_co.error is not None and r_bad_co.error.error == "EMPTY_TRANSACTION"
