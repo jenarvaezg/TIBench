@@ -3449,10 +3449,16 @@ class GameEngine:
         st = self.state
 
         stage_i_revealed = sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_I)
+        stage_ii_revealed = sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_II)
         if stage_i_revealed < 5 and st.stage_i_deck:
             self._emit("OBJECTIVE_REVEALED", None, {"objective_id": st.stage_i_deck[0], "stage": "stage_i"})
-        elif st.stage_ii_deck:
+        elif stage_ii_revealed < 5 and st.stage_ii_deck:
             self._emit("OBJECTIVE_REVEALED", None, {"objective_id": st.stage_ii_deck[0], "stage": "stage_ii"})
+        else:
+            # Official TI4 rule (LRR 81.2): when all 5 Stage I and 5 Stage II objectives are already
+            # revealed and another objective would be revealed, the game ends IMMEDIATELY!
+            self._end_game("public_objectives_exhausted")
+            return
 
         for fid in st.turn_order:
             draw_n = 2 if "neural_motivator" in st.players[fid].technologies else 1

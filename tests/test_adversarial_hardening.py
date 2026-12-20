@@ -538,3 +538,25 @@ def test_home_dock_skip_move_first_duplicate_chat_blocked_and_no_stale_opt_hints
     b = ThreeBlockPromptBuilder(FactionId.SOL, st).build_blocks(st, neg_dec)
     assert "OPT_X" not in b.dynamic_prompt
     assert "OPT_1" not in b.dynamic_prompt
+
+
+def test_engine_ends_immediately_when_sixth_stage_ii_would_be_revealed() -> None:
+    """Official TI4 LRR 81.2: once 5 Stage I + 5 Stage II are revealed, next Status reveal ends the game immediately."""
+    from tibench.rules import OBJECTIVES, ObjectiveStage
+
+    eng = GameEngine.create("ti4_end_stage_ii", seed=42, num_players=4, max_rounds=12)
+    st = eng.state
+    stage_i_ids = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_I]
+    stage_ii_ids = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_II]
+    # Simulate end of Round 9: 5 Stage I and 5 Stage II already revealed, extra Stage II still in deck
+    st.revealed_public_objectives = stage_i_ids[:5] + stage_ii_ids[:5]
+    st.stage_i_deck = stage_i_ids[5:]
+    st.stage_ii_deck = stage_ii_ids[5:]
+    st.players[FactionId.XXCHA].vp = 7
+    st.phase = Phase.STATUS
+
+    eng._after_status_scoring()
+    assert st.phase == Phase.GAME_OVER
+    assert st.winner == FactionId.XXCHA
+    # Must NOT have revealed a 6th Stage II objective!
+    assert sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_II) == 5
