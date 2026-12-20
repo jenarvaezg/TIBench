@@ -15,9 +15,11 @@ async def run_harness_match(
     participants: dict[FactionId, LLMAgent | AgentProtocol],
     logger: MatchLogger | None = None,
     max_decisions: int = 6000,
+    *,
+    write_header: bool = True,
 ) -> HarnessMatchReport:
     """Run a complete match with any mix of Variant B LLMAgents and local bots."""
-    if logger is not None:
+    if logger is not None and write_header:
         logger.write_header(
             engine.state,
             agent_labels={f.value: p.name for f, p in participants.items()},

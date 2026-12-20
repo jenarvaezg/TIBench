@@ -15,10 +15,10 @@ from tibench.rules.factions import FACTIONS
 class MatchLogger:
     """Append-only .jsonl writer for events, snapshots, messages, and LLM traces."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, append: bool = False) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fp = self.path.open("w", encoding="utf-8", newline="\n")
+        self._fp = self.path.open("a" if append else "w", encoding="utf-8", newline="\n")
 
     def write_header(
         self,
