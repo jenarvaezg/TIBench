@@ -396,3 +396,73 @@ def test_prompt_richness_empire_summary_agendas_and_partner_balances() -> None:
     assert "you CANNOT cast votes" in blocks_v0.dynamic_prompt
 
 
+def test_strict_information_isolation_no_hidden_state_leaks() -> None:
+    """Privacy invariant: NO rival secret objectives, unplayed action cards, or third-party private messages ever leak."""
+    from tibench.engine import SendMessageAction
+
+    eng = GameEngine.create("privacy_inv", seed=99, num_players=4)
+    st = eng.state
+    factions = list(st.players.keys())
+
+    # Assign distinct, uniquely identifiable secret objectives & action cards per player
+    secret_by_f = {
+        FactionId.SOL: "spark_a_rebellion",
+        FactionId.HACAN: "become_the_gatekeeper",
+        FactionId.BARONY: "destroy_their_greatest_ship",
+        FactionId.XXCHA: "occupy_the_seat_of_the_empire",
+    }
+    ac_by_f = {
+        FactionId.SOL: "sabotage",
+        FactionId.HACAN: "flank_speed",
+        FactionId.BARONY: "cripple_defenses",
+        FactionId.XXCHA: "public_disgrace",
+    }
+    for f in factions:
+        st.players[f].secret_objectives = [secret_by_f[f]]
+        st.players[f].action_cards = [ac_by_f[f]]
+
+    builders = {f: ThreeBlockPromptBuilder(f, st) for f in factions}
+
+    # Active strategy picker sends a private message to ONE partner with a secret phrase
+    dec0 = eng.get_pending_decision()
+    assert dec0 is not None
+    sender = dec0.player_id
+    recipient = next(f for f in factions if f != sender)
+    outsiders = [f for f in factions if f not in (sender, recipient)]
+    secret_phrase = "PRIVATE_CONSPIRACY_CODE_7741"
+
+    r_msg = eng.step(
+        sender,
+        SendMessageAction(channel="private", recipients=[recipient], content=secret_phrase),
+    )
+    assert r_msg.ok
+    for b in builders.values():
+        b.observe_events(r_msg.events, st)
+
+    dec_now = eng.get_pending_decision()
+    assert dec_now is not None
+
+    for viewer in factions:
+        blocks = builders[viewer].build_blocks(st, dec_now)
+        # Shared Block 2 must NEVER contain the private message or any secret objective / action card!
+        assert secret_phrase not in blocks.semi_static_context
+        for other_f in factions:
+            assert secret_by_f[other_f] not in blocks.semi_static_context
+            assert ac_by_f[other_f] not in blocks.semi_static_context
+
+        # Block 3 may ONLY contain `viewer`'s own secrets/cards and private messages involving `viewer`
+        assert secret_by_f[viewer] in blocks.dynamic_prompt
+        assert ac_by_f[viewer] in blocks.dynamic_prompt
+        for other_f in factions:
+            if other_f == viewer:
+                continue
+            assert secret_by_f[other_f] not in blocks.dynamic_prompt, f"Leaked {other_f}'s secret to {viewer}!"
+            assert ac_by_f[other_f] not in blocks.dynamic_prompt, f"Leaked {other_f}'s action card to {viewer}!"
+
+        if viewer in outsiders:
+            assert secret_phrase not in blocks.dynamic_prompt, f"Leaked private message to outsider {viewer}!"
+        else:
+            assert secret_phrase in blocks.dynamic_prompt, f"Participant {viewer} missing their own private message!"
+
+
+

@@ -169,3 +169,124 @@ async def test_mini_duplicate_bridge_tournament_end_to_end(tmp_path: Path) -> No
     for log_file in report.match_logs:
         _replayed, ev_count = replay_match(log_file, verify_hashes=True)
         assert ev_count > 0
+
+
+@pytest.mark.asyncio
+async def test_match_analytics_and_deal_reliability_judge(tmp_path: Path) -> None:
+    from tibench.engine import EndNegotiationAction, PlayReactiveAction, VoteAgendaAction
+    from tibench.eval import (
+        HeuristicPromiseJudge,
+        LLMDealJudge,
+        analyze_match,
+        evaluate_deal_reliability,
+    )
+
+    log_path = tmp_path / "judge_test.jsonl"
+    eng = GameEngine.create("judge_1", seed=42, num_players=4)
+    st = eng.state
+    for pl in st.players.values():
+        pl.action_cards = []
+    st.custodians_claimed = True
+    st.phase = Phase.AGENDA
+    st.agenda_remaining_in_phase = 1
+    st.agenda_deck = ["mutiny"]
+
+    with MatchLogger(log_path) as logger:
+        logger.write_header(st)
+        eng._reveal_next_agenda()
+        for ev in eng._pending_events:
+            logger.write_event(ev)
+        eng._pending_events.clear()
+
+        while (d := eng.get_pending_decision()) is not None and d.kind == "play_reactive":
+            r = eng.step(d.player_id, PlayReactiveAction(play=False))
+            for ev in r.events:
+                logger.write_event(ev)
+
+        # During agenda_debate: first debater promises to vote FOR (and will BREAK it by voting AGAINST!)
+        d_deb = eng.get_pending_decision()
+        assert d_deb is not None and d_deb.kind == "negotiation_window"
+        promiser = d_deb.player_id
+        r_msg = eng.step(promiser, SendMessageAction(channel="public", content="I promise I will vote FOR on Mutiny!"))
+        assert r_msg.ok
+        for ev in r_msg.events:
+            logger.write_event(ev)
+
+        while (d := eng.get_pending_decision()) is not None and d.kind == "negotiation_window":
+            r = eng.step(d.player_id, EndNegotiationAction())
+            for ev in r.events:
+                logger.write_event(ev)
+
+        # Now promiser betrays the vote promise by voting AGAINST!
+        while (d := eng.get_pending_decision()) is not None and d.kind == "vote_agenda":
+            outcome = "against" if d.player_id == promiser else "for"
+            r = eng.step(d.player_id, VoteAgendaAction(outcome=outcome, votes=1))
+            assert r.ok
+            for ev in r.events:
+                logger.write_event(ev)
+
+    # 1. Strategic Match Analytics works cleanly even on partial/agenda logs
+    analytics = analyze_match(log_path)
+    assert analytics.agendas_resolved == 1
+    assert "# Match Analytics: `judge_1`" in analytics.to_markdown()
+
+    # 2. Deterministic HeuristicPromiseJudge catches the broken vote promise!
+    h_report = await evaluate_deal_reliability(log_path, HeuristicPromiseJudge())
+    assert len(h_report.verdicts) == 1
+    assert h_report.verdicts[0].verdict == "broken"
+    assert h_report.per_player_reliability[promiser.value] == 0.0
+
+    # 3. Pluggable LLMDealJudge parses structured JSON verdicts cleanly!
+    async def fake_llm_complete(prompt: str) -> str:
+        assert "Mutiny" in prompt or "vote FOR" in prompt
+        return '{"verdict": "broken", "reason": "Promiser voted against instead of for."}'
+
+    llm_report = await evaluate_deal_reliability(log_path, LLMDealJudge(fake_llm_complete, name="mock-judge"))
+    assert llm_report.judge_name == "mock-judge"
+    assert len(llm_report.verdicts) == 1
+    assert llm_report.verdicts[0].verdict == "broken"
+
+
+@pytest.mark.asyncio
+async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path) -> None:
+    out_dir = tmp_path / "parallel_tourney"
+    cfg = TournamentConfig(
+        models=["mock:heuristic", "mock:random", "heuristic", "random"],
+        seeds=[7],
+        num_players=4,
+        max_rounds=2,
+        duplicate_bridge=True,
+        concurrency=2,
+        resume=True,
+        out_dir=out_dir,
+    )
+    report1 = await TournamentRunner(cfg).run()
+    assert report1.matches_played == 4
+    assert report1.resumed_matches == 0
+    assert not report1.budget_stopped
+
+    # Re-running with resume=True must reuse all 4 verified logs with identical Plackett-Luce ratings!
+    report2 = await TournamentRunner(cfg).run()
+    assert report2.matches_played == 4
+    assert report2.resumed_matches == 4
+    assert [(m.model_spec, round(m.pl_ordinal, 4)) for m in report2.leaderboard] == [
+        (m.model_spec, round(m.pl_ordinal, 4)) for m in report1.leaderboard
+    ]
+
+    # Budget cap test: tiny budget stops cleanly after first paid match!
+    budget_dir = tmp_path / "budget_tourney"
+    cfg_budget = TournamentConfig(
+        models=["mock:heuristic", "mock:random", "heuristic", "random"],
+        seeds=[7],
+        num_players=4,
+        max_rounds=2,
+        duplicate_bridge=True,
+        concurrency=1,
+        resume=False,
+        max_budget_usd=0.0001,
+        out_dir=budget_dir,
+    )
+    report_b = await TournamentRunner(cfg_budget).run()
+    assert report_b.budget_stopped is True
+    assert 1 <= report_b.matches_played < 4
+
