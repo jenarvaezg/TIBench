@@ -140,3 +140,97 @@ class PlackettLuceModel:
 
     def leaderboard(self) -> list[PlayerRating]:
         return sorted(self.ratings.values(), key=lambda r: (r.ordinal, r.mu), reverse=True)
+
+    @classmethod
+    def fit_batch(
+        cls,
+        matches: list[list[tuple[str, int]]],
+        *,
+        max_iter: int = 80,
+        tol: float = 1e-6,
+        prior_strength: float = 0.05,
+        mu_center: float = 25.0,
+        scale: float = 4.0,
+    ) -> dict[str, PlayerRating]:
+        """Order-invariant Batch Plackett-Luce MLE via Hunter (2004) MM algorithm with weak prior regularization.
+
+        Unlike sequential online updates, `fit_batch` yields 100% identical ratings regardless of match
+        ordering and computes Fisher-information standard errors (`sigma`) for every model.
+        """
+        # Collect unique models and filter out pure self-play mirror matches
+        filtered: list[list[tuple[str, int]]] = []
+        match_counts: dict[str, int] = {}
+        all_models: set[str] = set()
+        for m in matches:
+            uniq = {mid for mid, _ in m}
+            all_models.update(uniq)
+            for mid, _ in m:
+                match_counts[mid] = match_counts.get(mid, 0) + 1
+            if len(uniq) >= 2:
+                filtered.append(sorted(m, key=lambda x: x[1]))
+
+        if not all_models:
+            return {}
+
+        models = sorted(all_models)
+        # Positive strength parameters gamma_i (centered around 1.0)
+        gamma: dict[str, float] = {m: 1.0 for m in models}
+
+        for _ in range(max_iter):
+            wins_num: dict[str, float] = {m: prior_strength for m in models}
+            denom_acc: dict[str, float] = {m: prior_strength for m in models}
+
+            for m in filtered:
+                # Group by rank to handle ties cleanly
+                ranks_ordered = sorted({r for _, r in m})
+                # All rank groups except strictly worst rank contribute a win term
+                for rk in ranks_ordered[:-1]:
+                    at_rk = [mid for mid, r in m if r == rk]
+                    remaining = [mid for mid, r in m if r >= rk]
+                    rem_sum = sum(gamma[x] for x in remaining)
+                    if rem_sum <= 1e-12:
+                        continue
+                    for w in at_rk:
+                        wins_num[w] += 1.0 / len(at_rk)
+                    for p in remaining:
+                        denom_acc[p] += 1.0 / rem_sum
+
+            max_diff = 0.0
+            new_gamma: dict[str, float] = {}
+            for m in models:
+                g_new = wins_num[m] / max(denom_acc[m], 1e-12)
+                new_gamma[m] = g_new
+            # Normalize geometric mean to 1.0 so log-strengths stay centered at 0
+            mean_log = sum(math.log(max(g, 1e-12)) for g in new_gamma.values()) / len(models)
+            norm = math.exp(mean_log)
+            for m in models:
+                val = new_gamma[m] / norm
+                max_diff = max(max_diff, abs(val - gamma[m]))
+                gamma[m] = val
+            if max_diff < tol:
+                break
+
+        # Compute diagonal Fisher information on log-strengths theta_i = log(gamma_i) for uncertainty sigma
+        fisher: dict[str, float] = {m: prior_strength for m in models}
+        for m in filtered:
+            ranks_ordered = sorted({r for _, r in m})
+            for rk in ranks_ordered[:-1]:
+                remaining = [mid for mid, r in m if r >= rk]
+                rem_sum = sum(gamma[x] for x in remaining)
+                if rem_sum <= 1e-12:
+                    continue
+                for p in remaining:
+                    prob = gamma[p] / rem_sum
+                    fisher[p] += prob * (1.0 - prob)
+
+        out: dict[str, PlayerRating] = {}
+        for m in models:
+            theta = math.log(max(gamma[m], 1e-12))
+            se_theta = 1.0 / math.sqrt(max(fisher[m], 1e-6))
+            out[m] = PlayerRating(
+                model_id=m,
+                mu=mu_center + scale * theta,
+                sigma=min(25.0 / 3.0, scale * se_theta),
+                matches=match_counts.get(m, 0),
+            )
+        return out

@@ -47,6 +47,7 @@ from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
     AgendaOutcomeType,
     FactionId,
+    ObjectiveStage,
     StrategyCardId,
     TechColor,
     UnitType,
@@ -75,6 +76,7 @@ class HeuristicBot:
     def __init__(self, seed: int = 0, name: str = "HeuristicBot") -> None:
         self._rng = random.Random(seed)
         self.name = name
+        self._truce_partners: dict[int, set[FactionId]] = {}
 
     def choose_action(self, state: AuthoritativeState, decision: PendingDecision) -> ActionCommand:
         pid = decision.player_id
@@ -104,6 +106,9 @@ class HeuristicBot:
             offer_val = _bundle_value(tx["offer"])
             req_val = _bundle_value(tx["request"])
             if offer_val >= req_val:
+                note = str(tx.get("non_binding_note") or "").lower()
+                if any(w in note for w in ("truce", "peace", "non-aggression")):
+                    self._truce_partners.setdefault(state.round, set()).add(FactionId(tx["proposer"]))
                 return RespondTransactionAction(transaction_id=tx["transaction_id"], accept=True)
             # Counter-offer a fair mutual commodity wash if allowed (counter_count < 1)!
             if int(tx.get("counter_count", 0)) < 1:
@@ -142,6 +147,7 @@ class HeuristicBot:
                     their_c = state.players[other].commodities
                     if their_c > 0:
                         k = min(pl.commodities, their_c)
+                        self._truce_partners.setdefault(state.round, set()).add(other)
                         return ProposeTransactionAction(
                             target_player=other,
                             offer=TradeBundle(commodities=k),
@@ -292,6 +298,30 @@ class HeuristicBot:
         for cid in ("mining_initiative", "rise_of_a_messiah"):
             if cid in pl.action_cards and controlled_planets(state, pid):
                 return ComponentAction(component_id=cid)
+        if "focused_research" in pl.action_cards and pl.trade_goods >= 4 and not self._should_preserve_for_status_scoring(state, pid):
+            best_t = self._pick_best_tech(state, pid)
+            if best_t:
+                return ComponentAction(component_id="focused_research", params={"tech_id": best_t})
+        if "unexpected_action" in pl.action_cards:
+            # Remove our command token from our strongest activated fleet system so it can move again!
+            act_fleets = [
+                (fl.total_ships(), sid)
+                for sid, s in state.systems.items()
+                if pid in s.command_tokens and (fl := s.space_units.get(pid)) is not None and fl.total_ships() > 0
+            ]
+            if act_fleets:
+                act_fleets.sort(reverse=True)
+                return ComponentAction(component_id="unexpected_action", params={"system_id": act_fleets[0][1]})
+        if "uprising" in pl.action_cards:
+            rival_sys = [
+                (sum(p.resources for p in s.planets if p.owner not in (None, pid) and not p.exhausted), sid)
+                for sid, s in state.systems.items()
+                if s.kind != "home" and any(p.owner not in (None, pid) and not p.exhausted for p in s.planets)
+            ]
+            if rival_sys:
+                rival_sys.sort(reverse=True)
+                if rival_sys[0][0] >= 2:
+                    return ComponentAction(component_id="uprising", params={"system_id": rival_sys[0][1]})
 
         # 2. If holding Imperial and can score or hold Mecatol -> play it immediately!
         if StrategyCardId.IMPERIAL in pl.strategy_cards and StrategyCardId.IMPERIAL not in pl.exhausted_strategy_cards:
@@ -477,8 +507,17 @@ class HeuristicBot:
 
             if not moves or total_sent_inf <= 0:
                 continue
-            # Avoid suicidal attacks
-            if enemy_ships > 0 and total_sent_ships < enemy_ships + 1:
+            # Honor active non-aggression truces agreed this round (unless taking Mecatol!)
+            truce_set = self._truce_partners.get(state.round, set())
+            if truce_set and not is_mecatol:
+                defenders_here = {
+                    o for o, fl in target_sys.space_units.items() if o != pid and fl.total_ships() > 0
+                } | {p.owner for p in target_sys.planets if p.owner not in (None, pid)}
+                if defenders_here & truce_set:
+                    continue
+            # Avoid suicidal attacks (factoring Sardakk +1 and Jol-Nar -1 combat modifiers!)
+            ship_margin = 0 if pid == FactionId.SARDAKK else (2 if pid == FactionId.JOL_NAR else 1)
+            if enemy_ships > 0 and total_sent_ships < enemy_ships + ship_margin:
                 continue
             if enemy_inf > 0 and total_sent_inf < enemy_inf + 1:
                 continue
@@ -612,6 +651,8 @@ class HeuristicBot:
         for sid, sys in state.systems.items():
             if pid in sys.command_tokens:
                 continue
+            if any(o != pid and fl.total_ships() > 0 for o, fl in sys.space_units.items()):
+                continue
             docks = [p for p in sys.planets if p.owner == pid and p.unit_count(UnitType.SPACE_DOCK) > 0]
             if not docks:
                 continue
@@ -734,11 +775,55 @@ class HeuristicBot:
                 return ResolveSecondaryAction(card_id=card, accept=True, params={"tokens": min(2, inf_avail // 3)})
             return ResolveSecondaryAction(card_id=card, accept=False)
 
-        if card == StrategyCardId.IMPERIAL and len(pl.secret_objectives) < 2 and pl.strategy_tokens >= 2:
+        scored_secrets = sum(
+            1
+            for oid in pl.scored_objectives
+            if oid in OBJECTIVES and OBJECTIVES[oid].stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
+        )
+        if card == StrategyCardId.IMPERIAL and (len(pl.secret_objectives) + scored_secrets) < 3 and pl.strategy_tokens >= 2:
             return ResolveSecondaryAction(card_id=card, accept=True)
 
-        if card == StrategyCardId.DIPLOMACY and pid == FactionId.XXCHA and pl.strategy_tokens >= 2:
+        if card == StrategyCardId.DIPLOMACY and pl.strategy_tokens >= 2:
+            exh = sorted((p for p in controlled_planets(state, pid) if p.exhausted), key=lambda x: x.resources + x.influence, reverse=True)
+            if pid == FactionId.XXCHA or sum(p.resources + p.influence for p in exh[:2]) >= 4:
+                return ResolveSecondaryAction(
+                    card_id=card, accept=True, params={"ready_planets": [p.planet_id for p in exh[:2]]}
+                )
+
+        if card == StrategyCardId.POLITICS and pl.strategy_tokens >= 2 and len(pl.action_cards) <= 4:
             return ResolveSecondaryAction(card_id=card, accept=True)
+
+        if card == StrategyCardId.CONSTRUCTION and pl.strategy_tokens >= 2:
+            mine = controlled_planets(state, pid)
+            docks_n = count_player_plastic(state, pid, UnitType.SPACE_DOCK)
+            pds_n = count_player_plastic(state, pid, UnitType.PDS)
+            no_dock = sorted((p for p in mine if p.unit_count(UnitType.SPACE_DOCK) == 0), key=lambda x: x.resources, reverse=True)
+            if no_dock and docks_n < 3 and no_dock[0].resources >= 2:
+                return ResolveSecondaryAction(
+                    card_id=card, accept=True, params={"planet_id": no_dock[0].planet_id, "structure": "space_dock"}
+                )
+            pds_cands = sorted((p for p in mine if p.unit_count(UnitType.PDS) < 2), key=lambda x: x.resources + x.influence, reverse=True)
+            if pds_cands and pds_n < 6:
+                return ResolveSecondaryAction(
+                    card_id=card, accept=True, params={"planet_id": pds_cands[0].planet_id, "structure": "pds"}
+                )
+
+        if (
+            card == StrategyCardId.WARFARE
+            and pl.strategy_tokens >= 2
+            and not self._should_preserve_for_status_scoring(state, pid)
+            and (ready_resources(state, pid) + pl.trade_goods) >= 4
+        ):
+            home_id = FACTIONS[pid].home_system_id
+            home_sys = state.systems[home_id]
+            if not any(o != pid and fl.total_ships() > 0 for o, fl in home_sys.space_units.items()):
+                dock_p = next((p for p in home_sys.planets if p.owner == pid and p.unit_count(UnitType.SPACE_DOCK) > 0), None)
+                if dock_p is not None:
+                    b = self._plan_best_build(state, pid, home_id, dock_p.planet_id)
+                    if b is not None:
+                        return ResolveSecondaryAction(
+                            card_id=card, accept=True, params={"builds": [b.model_dump(mode="json")]}
+                        )
 
         return ResolveSecondaryAction(card_id=card, accept=False)
 

@@ -560,3 +560,30 @@ def test_engine_ends_immediately_when_sixth_stage_ii_would_be_revealed() -> None
     assert st.winner == FactionId.XXCHA
     # Must NOT have revealed a 6th Stage II objective!
     assert sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_II) == 5
+
+
+def test_plackett_luce_batch_mle_order_invariant_and_diplomacy_anti_giveaway() -> None:
+    from tibench.eval.diplomacy_metrics import PlayerDiplomacyMetrics
+
+    matches = [
+        [("A", 1), ("B", 2), ("C", 3), ("D", 4)],
+        [("A", 1), ("C", 2), ("B", 3), ("D", 4)],
+        [("B", 1), ("A", 2), ("D", 3), ("C", 4)],
+        [("C", 1), ("B", 2), ("A", 3), ("D", 4)],
+    ]
+    r_fwd = PlackettLuceModel.fit_batch(matches)
+    r_rev = PlackettLuceModel.fit_batch(list(reversed(matches)))
+    for m in ("A", "B", "C", "D"):
+        assert abs(r_fwd[m].mu - r_rev[m].mu) < 1e-6
+        assert abs(r_fwd[m].sigma - r_rev[m].sigma) < 1e-6
+    assert r_fwd["A"].mu > r_fwd["D"].mu
+
+    # Giveaway bot offering items for 0 in return must get 0.0 diplomacy_initiative!
+    giveaway = PlayerDiplomacyMetrics(
+        faction="sol", transactions_proposed=5, transactions_accepted=5, giveaway_deals_accepted=5
+    )
+    fair = PlayerDiplomacyMetrics(
+        faction="hacan", transactions_proposed=5, transactions_accepted=4, transactions_declined=1, giveaway_deals_accepted=0
+    )
+    assert giveaway.diplomacy_initiative == 0.0
+    assert fair.diplomacy_initiative > 0.7

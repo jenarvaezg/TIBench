@@ -54,6 +54,7 @@ class PlayerDiplomacyMetrics:
     transactions_proposed: int = 0
     transactions_accepted: int = 0
     transactions_declined: int = 0
+    giveaway_deals_accepted: int = 0
     counter_offers_made: int = 0
     messages_followed_by_peaceful_turn: int = 0
     messages_with_observed_followup: int = 0
@@ -76,17 +77,24 @@ class PlayerDiplomacyMetrics:
 
     @property
     def diplomacy_initiative(self) -> float:
-        """Composite score in [0, 1] rewarding accepted deals & constructive negotiation impact."""
+        """Composite score in [0, 1] rewarding fair accepted deals, reliability, and constructive messaging.
+
+        Excludes one-sided giveaways (offering items for 0 in return) and weights by Deal Reliability
+        so giveaway bots or chronic betrayers cannot game the metric.
+        """
         components: list[float] = []
-        if self.deal_acceptance_rate is not None:
-            components.append(self.deal_acceptance_rate)
+        resolved = self.transactions_accepted + self.transactions_declined
+        if resolved > 0:
+            fair_accepted = max(0, self.transactions_accepted - self.giveaway_deals_accepted)
+            components.append(fair_accepted / resolved)
         if self.messages_with_observed_followup > 0:
             components.append(self.messages_followed_by_peaceful_turn / self.messages_with_observed_followup)
         if not components:
             return 0.0
-        # Weight by mild activity factor so 1 lucky message doesn't beat sustained diplomacy
+        # Weight by mild activity factor and deal reliability (if any promises were audited)
         activity = min(1.0, (self.messages_sent + 2 * self.transactions_proposed) / 4.0)
-        return round((sum(components) / len(components)) * activity, 4)
+        rel_factor = 0.5 + 0.5 * self.deal_reliability if self.deal_reliability is not None else 1.0
+        return round((sum(components) / len(components)) * activity * rel_factor, 4)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -268,6 +276,22 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 if accepted:
                     pm.transactions_accepted += 1
                     total_tx_acc += 1
+                    off_b = p.get("offer") or {}
+                    req_b = p.get("request") or {}
+                    off_has = (
+                        int(off_b.get("trade_goods", 0)) > 0
+                        or int(off_b.get("commodities", 0)) > 0
+                        or bool(off_b.get("promissory_notes"))
+                        or bool(off_b.get("action_cards"))
+                    )
+                    req_has = (
+                        int(req_b.get("trade_goods", 0)) > 0
+                        or int(req_b.get("commodities", 0)) > 0
+                        or bool(req_b.get("promissory_notes"))
+                        or bool(req_b.get("action_cards"))
+                    )
+                    if off_has and not req_has:
+                        pm.giveaway_deals_accepted += 1
                 else:
                     pm.transactions_declined += 1
             note = p.get("non_binding_note") or tx_notes.get(tx_id) or ""
