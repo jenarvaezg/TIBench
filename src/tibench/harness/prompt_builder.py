@@ -241,6 +241,7 @@ def _decision_call_guide(
     legal_domain: dict[str, Any],
     closed_options: list[ClosedOption] | None,
     aux_budget_remaining: int,
+    already_messaged: bool = False,
 ) -> str:
     """Return a concise, exact Variant B tool guide for the current decision."""
     k = decision.kind
@@ -277,20 +278,26 @@ def _decision_call_guide(
         elif k == "negotiation_window":
             reason = legal_domain.get("reason", "diplomacy")
             leader = legal_domain.get("vp_leader", {})
-            if reason == "trade_refresh":
+            if already_messaged:
                 lines.append(
-                    "TRADE NEGOTIATION: Fresh commodities are worthless until traded to convert into Trade Goods! "
-                    "Use `choose_option` (OPT_1+ for instant deal) or `send_message` (uses 1 budget) to negotiate, or OPT_0 to finish."
+                    "Message sent! Now either propose a binding deal (`choose_option` OPT_1+ or `propose_transaction`), "
+                    "or call `choose_option` OPT_0 to finish your negotiation turn."
+                )
+            elif reason == "trade_refresh":
+                lines.append(
+                    "TRADE NEGOTIATION: Fresh commodities are worthless until traded to become Trade Goods! "
+                    "You may speak first (`send_message` public/private) OR pick an instant binding wash (`choose_option` OPT_1+), or OPT_0 to stay silent."
                 )
             elif reason == "agenda_debate":
                 lines.append(
-                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}]: Rally allies via `send_message` (public/private), "
-                    "propose a vote deal (`propose_transaction` / OPT_1+), or call `choose_option` OPT_0 to proceed to voting."
+                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}]: Before voting begins, lobby allies or negotiate votes via "
+                    '`send_message({"channel": "public", "content": "..."})` (or private to 1 rival), propose a vote deal (OPT_1+), or OPT_0 to proceed to voting.'
                 )
             else:
                 lines.append(
                     f"DIPLOMACY WINDOW (VP leader: {leader.get('faction')} at {leader.get('vp')} VP): "
-                    "Coordinate against the leader or negotiate borders via `send_message`, propose a trade (`OPT_1+` / `propose_transaction`), or OPT_0 to pass silently."
+                    'You may send 1 short strategic message via `send_message({"channel": "public"|"private", "recipients": [...], "content": "..."})` '
+                    "(e.g. warn against the VP leader or ask for a border truce), propose a deal (`OPT_1+`), or OPT_0 to stay silent."
                 )
         return "\n".join(lines)
 
@@ -545,7 +552,10 @@ class ThreeBlockPromptBuilder:
         if aux_results:
             dyn_payload["aux_tool_results_this_turn"] = aux_results
 
-        guide = _decision_call_guide(decision, legal_dom, closed_opts, aux_budget_remaining)
+        already_messaged = any(r.get("tool") == "send_message" for r in (aux_results or []))
+        guide = _decision_call_guide(
+            decision, legal_dom, closed_opts, aux_budget_remaining, already_messaged=already_messaged
+        )
         dyn_lines = [
             f"=== YOUR FACTION & PRIVATE STATE ({self.faction.value}) ===",
             self._faction_dossier,

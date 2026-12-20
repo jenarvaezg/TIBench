@@ -8,12 +8,14 @@ from tibench.engine.map_gen import get_adjacent_systems, get_neighbors, hex_dist
 from tibench.engine.models import AuthoritativeState, PendingDecision
 from tibench.engine.objectives import (
     can_score_objective,
+    controlled_planets,
     ready_influence,
     ready_resources,
 )
 from tibench.rules.cards import ACTION_CARDS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
-from tibench.rules.types import FactionId, ObjectiveStage
+from tibench.rules.techs import TECHNOLOGIES
+from tibench.rules.types import FactionId, ObjectiveStage, TechColor
 
 
 def build_player_view(
@@ -121,6 +123,37 @@ def build_player_view(
             }
         )
 
+    me_planets = controlled_planets(state, faction)
+    home_sid = FACTIONS[faction].home_system_id
+    home_pids = {p.planet_id for p in state.systems[home_sid].planets}
+    trait_counts: dict[str, int] = {}
+    tech_spec_cnt = 0
+    for p in me_planets:
+        if p.trait is not None:
+            trait_counts[p.trait.value] = trait_counts.get(p.trait.value, 0) + 1
+        if p.tech_specialty is not None:
+            tech_spec_cnt += 1
+    tech_color_counts: dict[str, int] = {}
+    upgrade_cnt = 0
+    for tid in me.technologies:
+        tdef = TECHNOLOGIES.get(tid)
+        if tdef is None:
+            continue
+        if tdef.color == TechColor.UNIT_UPGRADE:
+            upgrade_cnt += 1
+        else:
+            tech_color_counts[tdef.color.value] = tech_color_counts.get(tdef.color.value, 0) + 1
+
+    empire_summary = {
+        "non_home_planets": sum(1 for p in me_planets if p.planet_id not in home_pids),
+        "traits": trait_counts,
+        "tech_colors": tech_color_counts,
+        "unit_upgrades": upgrade_cnt,
+        "tech_specialty_planets": tech_spec_cnt,
+        "controls_home": all(p.owner == faction for p in state.systems[home_sid].planets),
+        "controls_mecatol": state.systems["18_mecatol"].planets[0].owner == faction,
+    }
+
     view: dict[str, Any] = {
         "match_id": state.match_id,
         "round": state.round,
@@ -141,6 +174,7 @@ def build_player_view(
             "commodities": me.commodities,
             "ready_resources": ready_resources(state, faction),
             "ready_influence": ready_influence(state, faction),
+            "empire_summary": empire_summary,
             "neighbors": neighbors,
             "strategy_cards": [
                 {"id": c.value, "exhausted": c in me.exhausted_strategy_cards}
