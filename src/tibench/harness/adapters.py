@@ -546,6 +546,10 @@ class OllamaAdapter:
     ) -> LLMResponse:
         import asyncio
 
+        dyn_content = blocks.dynamic_prompt
+        if self.think is False and "qwen3" in self.model_id.lower():
+            dyn_content = dyn_content + "\n/no_think"
+
         payload: dict[str, Any] = {
             "model": self.model_id,
             "stream": False,
@@ -559,7 +563,7 @@ class OllamaAdapter:
             "messages": [
                 {"role": "system", "content": blocks.static_system},
                 {"role": "user", "content": blocks.semi_static_context},
-                {"role": "user", "content": blocks.dynamic_prompt},
+                {"role": "user", "content": dyn_content},
             ],
         }
         if self.think is not None:
@@ -869,7 +873,7 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
 
         # Keep 7B/8B models 100% in 8GB VRAM (6144 ctx) while giving <=4B models 8192 ctx
         default_ctx = "8192" if any(tag in clean_model.lower() for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b")) else "6144"
-        max_toks = 1200 if think_mode is True else 350
+        max_toks = 1600 if think_mode is True else 350
         return OllamaAdapter(
             model_id=clean_model,
             num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", default_ctx)),
