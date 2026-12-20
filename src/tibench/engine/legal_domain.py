@@ -19,7 +19,7 @@ from tibench.engine.objectives import (
     ready_influence,
     ready_resources,
 )
-from tibench.rules.cards import ACTION_CARDS, OBJECTIVES
+from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
@@ -282,10 +282,13 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             if tuple(sorted((pid.value, f.value))) not in done_pairs
         ]
         vp_leader = max(state.players.values(), key=lambda x: (x.vp, -x.seat))
+        aid = decision.context.get("agenda_id")
+        adef = AGENDAS.get(aid) if aid else None
         return {
             "kind": kind,
             "reason": decision.context.get("reason", "diplomacy"),
-            "agenda_id": decision.context.get("agenda_id"),
+            "agenda_id": aid,
+            "agenda_description": adef.description if adef else None,
             "your_trade_goods": pl.trade_goods,
             "your_commodities": pl.commodities,
             "your_promissory_notes": list(pl.promissory_notes_held),
@@ -432,9 +435,12 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         return {"kind": kind, **decision.context}
 
     if kind == "vote_agenda":
+        aid = decision.context.get("agenda_id")
+        adef = AGENDAS.get(aid) if aid else None
         return {
             "kind": kind,
             **decision.context,
+            "agenda_description": adef.description if adef else None,
             "ready_planets": [
                 {"planet_id": p.planet_id, "influence": p.influence}
                 for p in controlled_planets(state, pid)

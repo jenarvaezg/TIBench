@@ -247,10 +247,11 @@ def _decision_call_guide(
     k = decision.kind
     if closed_options is not None:
         opt_lines = [f"  {o.option_id}: {o.label}" for o in closed_options]
-        lines = [
-            'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({"option_id": "OPT_X"})):',
-            *opt_lines,
-        ]
+        if k == "negotiation_window" and not already_messaged:
+            header = 'NEGOTIATION OPTIONS (call `send_message` first to speak, OR `choose_option({"option_id": "OPT_X"})` for an instant deal/finish):'
+        else:
+            header = 'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({"option_id": "OPT_X"})):'
+        lines = [header, *opt_lines]
         if k == "select_strategy_card":
             lines.append(
                 'IMPORTANT: Call `choose_option({"option_id": "OPT_X"})` to pick your card (do NOT call `play_strategy_card`, which is only for Action Phase).'
@@ -285,6 +286,15 @@ def _decision_call_guide(
         elif k == "negotiation_window":
             reason = legal_domain.get("reason", "diplomacy")
             leader = legal_domain.get("vp_leader", {})
+            partners = legal_domain.get("eligible_transaction_partners", [])
+            p_bal = ", ".join(
+                f"{p['faction']}({p['trade_goods']}TG,{p['commodities']}Cm,{p['vp']}VP)"
+                for p in partners
+            ) or "none"
+            lines.append(
+                f"BALANCES: You={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
+                f"Eligible partners: {p_bal} | Action cards tradeable ONLY if Hacan is involved."
+            )
             if already_messaged:
                 lines.append(
                     "Message sent! Now either propose a binding deal (`choose_option` OPT_1+ or `propose_transaction`), "
@@ -296,8 +306,9 @@ def _decision_call_guide(
                     "You may speak first (`send_message` public/private) OR pick an instant binding wash (`choose_option` OPT_1+), or OPT_0 to stay silent."
                 )
             elif reason == "agenda_debate":
+                adesc = legal_domain.get("agenda_description") or ""
                 lines.append(
-                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}]: Before voting begins, lobby allies or negotiate votes via "
+                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}] ({adesc}): Before voting begins, lobby allies or negotiate votes via "
                     '`send_message({"channel": "public", "content": "..."})` (or private to 1 rival), propose a vote deal (OPT_1+), or OPT_0 to proceed to voting.'
                 )
             else:
@@ -385,11 +396,22 @@ def _decision_call_guide(
 
     if k == "vote_agenda":
         outs = legal_domain.get("valid_outcomes", ["for", "against"])
-        avail_inf = legal_domain.get("available_influence", 0)
+        avail_inf = int(legal_domain.get("available_influence", 0))
+        has_rider = bool(legal_domain.get("has_imperial_rider", False))
+        adesc = legal_domain.get("agenda_description") or ""
+        header = f"Agenda [{legal_domain.get('agenda_id')}]: {adesc}\n" if adesc else ""
+        if avail_inf <= 0:
+            rider_hint = f' or play Imperial Rider: vote_agenda({{"play_imperial_rider": "{outs[0]}"}})' if has_rider else ""
+            return (
+                header
+                + f"Valid outcomes: {outs} | Ready influence available: 0 (you CANNOT cast votes!).\n"
+                + f'Call abstain: vote_agenda({{"outcome": null, "votes": 0}}){rider_hint}'
+            )
         return (
-            f"Valid outcomes: {outs} | Ready influence available: {avail_inf} | Has Imperial Rider: {legal_domain.get('has_imperial_rider', False)}.\n"
-            f'Example vote: vote_agenda({{"outcome": "{outs[0]}", "votes": {min(avail_inf, max(1, avail_inf // 2))}}}) (planets auto-exhausted)\n'
-            'Example abstain: vote_agenda({"outcome": null, "votes": 0})'
+            header
+            + f"Valid outcomes: {outs} | Ready influence available: {avail_inf} (max votes={avail_inf}) | Has Imperial Rider: {has_rider}.\n"
+            + f'Example vote: vote_agenda({{"outcome": "{outs[0]}", "votes": {min(avail_inf, max(1, avail_inf // 2))}}}) (planets auto-exhausted)\n'
+            + 'Example abstain: vote_agenda({"outcome": null, "votes": 0})'
         )
 
     if k == "combat_assign_hits":
