@@ -1,0 +1,1512 @@
+// Main application controller for TI4-Bench 3D Live Tabletop Viewer.
+
+import {
+  FACTIONS,
+  STRATEGY_CARDS,
+  STRATEGY_CARD_ORDER,
+  TECHNOLOGIES,
+  TECH_COLOR_HEX,
+  ACTION_CARDS,
+  OBJECTIVES,
+  AGENDAS,
+  PROMISSORY_NOTES,
+  UNIT_INFO,
+  UNIT_ABBR,
+  TRAIT_COLORS,
+} from "./catalog.js";
+import {
+  MatchStore,
+  computePlayerSummary,
+  formatBundleText,
+  formatEventText,
+} from "./state_engine.js";
+import { GalaxyRenderer3D, axialToWorld } from "./renderer3d.js";
+
+const store = new MatchStore();
+let renderer = null;
+
+let currentIdx = 0;
+let currentFrame = null;
+let selectedSystemId = null;
+let spotlightFaction = null;
+let eventFilter = "all";
+let chartMetric = "vp";
+let autoFollow = false;
+let matOpenFaction = null;
+
+let hudOptions = {
+  labels: true,
+  fleets: true,
+};
+
+let playTimer = null;
+let activeLogUrl = null;
+let liveTimer = null;
+let lastPerfUpdate = 0;
+
+// Pooled 3D-anchored HUD elements (created on frame change, moved via transform3d at 60fps)
+let hudHexNodes = [];  // [{ el, wx, wy, wz }]
+let hudSeatNodes = []; // [{ el, faction, wx, wy, wz }]
+
+const HIDDEN_FEED_EVENTS = new Set([
+  "TACTICAL_STATE_UPDATED",
+  "TURN_ADVANCED",
+  "SECONDARY_QUEUE_SET",
+  "NEGOTIATION_QUEUE_UPDATED",
+  "STATUS_SCORE_STEP_DONE",
+  "REACTIVE_WINDOW_PUSHED",
+  "REACTIVE_WINDOW_UPDATED",
+  "REACTIVE_WINDOW_POPPED",
+  "REACTIVE_WINDOW_OPENED",
+  "REACTIVE_WINDOW_RESOLVED",
+  "AGENDA_STATE_UPDATED",
+]);
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function getAdjacentIds(state, sysId) {
+  const origin = state.systems[sysId];
+  if (!origin) return [];
+  const [oq, or_] = origin.coords;
+  const travelBan = (state.active_laws || []).some(l => l.agenda_id === "enforced_travel_ban");
+  const out = [];
+  for (const s of Object.values(state.systems)) {
+    if (s.system_id === sysId) continue;
+    const dq = oq - s.coords[0], dr = or_ - s.coords[1];
+    const dist = (Math.abs(dq) + Math.abs(dr) + Math.abs(dq + dr)) / 2;
+    if (dist === 1) out.push({ id: s.system_id, via: "adj" });
+    else if (!travelBan && origin.wormhole && s.wormhole === origin.wormhole) {
+      out.push({ id: s.system_id, via: origin.wormhole });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 3D Projected HUD Overlay (rebuilt on state change, positioned every frame)
+// ---------------------------------------------------------------------------
+
+function rebuildHudDom(state) {
+  const hud = document.getElementById("hud-layer");
+  hud.innerHTML = "";
+  hudHexNodes = [];
+  hudSeatNodes = [];
+  if (!state) return;
+
+  const fCols = store.factionColors;
+
+  for (const sys of Object.values(state.systems)) {
+    const { x, z } = axialToWorld(sys.coords[0], sys.coords[1]);
+    const el = document.createElement("div");
+    el.className = "hud-hex-label";
+
+    let html = "";
+    if (hudOptions.labels) {
+      const idLbl = sys.kind === "home"
+        ? (sys.home_faction || "").toUpperCase()
+        : (sys.kind === "mecatol" ? "MECATOL REX" : sys.system_id);
+      const whBadge = sys.wormhole
+        ? `<span style="color:${sys.wormhole === "alpha" ? "#fb923c" : "#22d3ee"};margin-left:3px;">${sys.wormhole === "alpha" ? "α" : "β"}</span>`
+        : "";
+      html += `<div class="hud-sys-id">${esc(idLbl)}${whBadge}</div>`;
+
+      if (sys.kind === "mecatol" && !state.custodians_claimed) {
+        html += `<div style="font-size:8.5px;font-weight:900;color:#facc15;text-shadow:0 1px 4px #000;">★ CUSTODIANS</div>`;
+      }
+      if (sys.anomaly) {
+        html += `<div style="font-size:8px;font-weight:800;color:#e2e8f0;text-shadow:0 1px 4px #000;">${esc(sys.anomaly.replace(/_/g, " ").toUpperCase())}</div>`;
+      }
+      if (sys.planets.length > 0) {
+        html += `<div style="display:flex;flex-wrap:wrap;justify-content:center;gap:2px;margin-top:1px;">`;
+        for (const pl of sys.planets) {
+          const oCol = pl.owner ? fCols[pl.owner] : "#64748b";
+          const tCol = pl.trait ? TRAIT_COLORS[pl.trait] : null;
+          const gParts = [];
+          if ((pl.units?.infantry || 0) > 0) gParts.push(`${pl.units.infantry}I`);
+          if ((pl.units?.pds || 0) > 0) gParts.push(`${pl.units.pds}P`);
+          if ((pl.units?.space_dock || 0) > 0) gParts.push("SD");
+          const gStr = gParts.length ? ` <span style="color:#93c5fd;">${gParts.join(" ")}</span>` : "";
+          const skipDot = pl.tech_specialty ? `<span style="color:${TECH_COLOR_HEX[pl.tech_specialty]};">◆</span>` : "";
+          html += `<span class="hud-planet-pill${pl.exhausted ? " exhausted" : ""}" style="border-color:${oCol}">` +
+            `${tCol ? `<span style="width:5px;height:5px;border-radius:50%;background:${tCol};display:inline-block;"></span>` : ""}` +
+            `${esc(pl.name.split(" ")[0])} <strong style="color:#fde68a;">${pl.resources}/${pl.influence}</strong>${skipDot}${gStr}</span>`;
+        }
+        html += `</div>`;
+      }
+    }
+
+    if (hudOptions.fleets) {
+      const fleets = Object.entries(sys.space_units || {}).filter(([, fl]) => Object.keys(fl.units || {}).length > 0);
+      for (const [fid, fl] of fleets) {
+        const col = fCols[fid] || "#e2e8f0";
+        const sum = Object.entries(fl.units)
+          .filter(([, c]) => c > 0)
+          .map(([u, c]) => `${c}${UNIT_ABBR[u] || u}${(fl.damaged?.[u] || 0) > 0 ? "*" : ""}`)
+          .join(" ");
+        html += `<div><span class="hud-fleet-pill" style="border-color:${col};color:${col};">${esc(sum)}</span></div>`;
+      }
+    }
+
+    if (html) {
+      el.innerHTML = html;
+      hud.appendChild(el);
+      hudHexNodes.push({ el, wx: x, wy: 0.42, wz: z + 0.14 });
+    }
+  }
+
+  // 3D Seat Nameplates around the table perimeter
+  const activeFaction = state.phase === "action" && state.turn_order?.length
+    ? state.turn_order[state.active_player_idx]
+    : null;
+
+  if (renderer?.layers.seats) {
+    for (const sp of renderer.seatPositions) {
+      const pl = state.players[sp.faction];
+      if (!pl) continue;
+      const col = fCols[sp.faction] || "#94a3b8";
+      const sum = computePlayerSummary(state, sp.faction);
+      const isActive = sp.faction === activeFaction;
+      const scStr = (pl.strategy_cards || []).map(c => STRATEGY_CARDS[c]?.initiative || "?").join(",");
+
+      const el = document.createElement("div");
+      el.className = `hud-seat-card${isActive ? " active" : ""}`;
+      el.style.borderColor = isActive ? "#f5c542" : col;
+      el.title = `Haz clic para ver la Mesa completa de ${sp.faction.toUpperCase()}`;
+      el.innerHTML = `
+        <div class="hud-seat-top">
+          <span style="color:${col}">${esc(sp.faction.toUpperCase())}${state.speaker === sp.faction ? " 👑" : ""}</span>
+          <span style="color:var(--gold)">${pl.vp} PV</span>
+        </div>
+        <div class="hud-seat-sub">
+          <span>TFS ${pl.tactic_tokens}/${pl.fleet_tokens}/${pl.strategy_tokens}</span>
+          <span>TG ${pl.trade_goods}</span>
+          <span>R/I ${sum.readyRes}/${sum.readyInf}</span>
+          ${scStr ? `<span style="color:#93c5fd;">#${scStr}</span>` : ""}
+        </div>
+      `;
+      el.onclick = () => openPlayerMat(sp.faction);
+      hud.appendChild(el);
+      hudSeatNodes.push({ el, wx: sp.wx, wy: sp.wy, wz: sp.wz });
+    }
+  }
+}
+
+function updateHudPositions(perf) {
+  // Update Perf pill ~3 times/sec
+  const now = performance.now();
+  if (now - lastPerfUpdate > 320) {
+    lastPerfUpdate = now;
+    const badge = document.getElementById("perf-badge");
+    if (badge) {
+      badge.textContent = `${perf.wasmActive ? "WASM" : "JS"} • ${perf.fps} FPS • ${perf.instances} obj • ${perf.drawCalls} DC • ${perf.wasmMs.toFixed(2)}ms`;
+    }
+  }
+
+  if (!renderer) return;
+  const dist = renderer.cam.dist;
+  const showLabels = dist < 21.5;
+
+  for (const node of hudHexNodes) {
+    if (!showLabels) {
+      node.el.style.display = "none";
+      continue;
+    }
+    const pt = renderer.projectToScreen(node.wx, node.wy, node.wz);
+    if (!pt) {
+      node.el.style.display = "none";
+    } else {
+      node.el.style.display = "block";
+      const sc = Math.max(0.72, Math.min(1.12, 12.0 / pt.depth));
+      node.el.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0) translate(-50%, -50%) scale(${sc.toFixed(3)})`;
+    }
+  }
+
+  for (const node of hudSeatNodes) {
+    const pt = renderer.projectToScreen(node.wx, node.wy, node.wz);
+    if (!pt) {
+      node.el.style.display = "none";
+    } else {
+      node.el.style.display = "block";
+      node.el.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0) translate(-50%, -50%)`;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tabletop Strip: Live VP Track (0..goal) + 8 Strategy Cards
+// ---------------------------------------------------------------------------
+
+function renderTabletopStrip(state) {
+  const goal = state.vp_to_win || 10;
+  const fCols = store.factionColors;
+
+  // 1. VP Track
+  const byVp = {};
+  for (const pl of Object.values(state.players)) {
+    const v = Math.min(goal, Math.max(0, pl.vp));
+    byVp[v] = byVp[v] || [];
+    byVp[v].push(pl.faction);
+  }
+  let vpHtml = `<span class="vp-track-label">TRACK PV</span>`;
+  for (let v = 0; v <= goal; v++) {
+    const dots = (byVp[v] || [])
+      .map(f => `<span class="vp-token" title="${f.toUpperCase()}: ${v} PV" style="background:${fCols[f]}"></span>`)
+      .join("");
+    vpHtml += `<div class="vp-slot${v === goal ? " goal" : ""}">
+      <span class="vp-slot-num">${v}</span>
+      <div class="vp-slot-dots">${dots}</div>
+    </div>`;
+  }
+  document.getElementById("vp-track").innerHTML = vpHtml;
+
+  // 2. 8 Strategy Cards Tray
+  const ownerMap = {};
+  const exhaustedSet = new Set();
+  for (const pl of Object.values(state.players)) {
+    for (const cid of pl.strategy_cards || []) ownerMap[cid] = pl.faction;
+    for (const cid of pl.exhausted_strategy_cards || []) exhaustedSet.add(cid);
+  }
+  const scTg = state.strategy_card_trade_goods || {};
+  let scHtml = "";
+  for (const cid of STRATEGY_CARD_ORDER) {
+    const def = STRATEGY_CARDS[cid];
+    const owner = ownerMap[cid];
+    const exh = exhaustedSet.has(cid);
+    const tg = scTg[cid] || 0;
+    const tip = `${def.initiative}. ${def.name}\nPrimaria: ${def.primary}\nSecundaria: ${def.secondary}`;
+    scHtml += `<div class="sc-card-pill${!owner ? " unpicked" : ""}${exh ? " exhausted" : ""}" style="border-top-color:${def.color}" title="${esc(tip)}">
+      <span class="sc-init" style="color:${def.color}">${def.initiative}</span>
+      <span class="sc-name">${def.name}</span>
+      ${owner ? `<span class="sc-owner-dot" style="background:${fCols[owner]}" title="Dueño: ${owner.toUpperCase()}"></span>` : ""}
+      ${!owner && tg > 0 ? `<span class="sc-tg-badge">+${tg} TG</span>` : ""}
+    </div>`;
+  }
+  document.getElementById("sc-tray").innerHTML = scHtml;
+}
+
+// ---------------------------------------------------------------------------
+// Hover Quick-Inspect Card
+// ---------------------------------------------------------------------------
+
+function renderHoverCard(sysId) {
+  const card = document.getElementById("hover-card");
+  if (!sysId || !currentFrame?.stateAfter?.systems?.[sysId]) {
+    card.classList.remove("visible");
+    return;
+  }
+  const state = currentFrame.stateAfter;
+  const sys = state.systems[sysId];
+  const fCols = store.factionColors;
+
+  let html = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+    <strong style="color:var(--gold);font-size:12px;">[${esc(sys.system_id)}] ${esc(sys.kind.toUpperCase())}</strong>
+    <span style="font-size:10px;color:var(--muted);">Anillo ${sys.ring} (${sys.coords[0]},${sys.coords[1]})</span>
+  </div>`;
+  if (sys.anomaly) html += `<div style="font-size:10.5px;color:#fb923c;margin-bottom:3px;">⚠ Anomalía: ${esc(sys.anomaly.replace(/_/g, " "))}</div>`;
+  if (sys.wormhole) html += `<div style="font-size:10.5px;color:#22d3ee;margin-bottom:3px;">🌀 Wormhole: ${sys.wormhole.toUpperCase()}</div>`;
+  if ((sys.command_tokens || []).length > 0) {
+    html += `<div style="font-size:10.5px;margin-bottom:4px;">▲ Fichas: ${sys.command_tokens.map(f => `<strong style="color:${fCols[f]}">${f.toUpperCase()}</strong>`).join(", ")}</div>`;
+  }
+  for (const pl of sys.planets) {
+    const oCol = pl.owner ? fCols[pl.owner] : "var(--muted)";
+    const units = Object.entries(pl.units || {}).map(([u, c]) => `${c}${UNIT_ABBR[u] || u}`).join(" ");
+    html += `<div style="font-size:10.5px;padding:3px 0;border-top:1px solid rgba(255,255,255,0.06);">
+      <div style="display:flex;justify-content:space-between;">
+        <strong>${esc(pl.name)} (${pl.resources}/${pl.influence})</strong>
+        <span style="color:${oCol}">${pl.owner ? pl.owner.toUpperCase() : "NEUTRAL"}${pl.exhausted ? " 💤" : ""}</span>
+      </div>
+      ${units ? `<div style="color:#93c5fd;font-size:10px;">Tierra: ${esc(units)}</div>` : ""}
+    </div>`;
+  }
+  const fleets = Object.entries(sys.space_units || {}).filter(([, fl]) => Object.keys(fl.units || {}).length > 0);
+  if (fleets.length > 0) {
+    html += `<div style="padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);margin-top:3px;">`;
+    for (const [fid, fl] of fleets) {
+      const uStr = Object.entries(fl.units).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}${(fl.damaged?.[u] || 0) ? "*" : ""}`).join(" ");
+      html += `<div style="font-size:10.5px;"><strong style="color:${fCols[fid]}">${fid.toUpperCase()}:</strong> ${esc(uStr)}</div>`;
+    }
+    html += `</div>`;
+  }
+  card.innerHTML = html;
+  card.classList.add("visible");
+}
+
+// ---------------------------------------------------------------------------
+// Bottom-Center Contextual Live Action Stage (Combat Dice Tray / Agenda / Deal)
+// ---------------------------------------------------------------------------
+
+function renderLiveStage(frame) {
+  const el = document.getElementById("live-stage-card");
+  const ev = frame.event;
+  const st = frame.stateAfter;
+  const p = ev.payload || {};
+  const fCols = store.factionColors;
+
+  el.className = "";
+
+  // 1. Combat & Dice Tray
+  if (["COMBAT_STARTED", "COMBAT_ROUND_RESOLVED", "COMBAT_ENDED", "SPACE_CANNON_FIRED", "SPACE_CANNON_DEFENSE_FIRED", "BOMBARDMENT_RESOLVED", "AFB_RESOLVED"].includes(ev.event_type)) {
+    el.classList.add("visible", "combat");
+    let body = `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:4px;">
+      <strong style="color:#fca5a5;">${esc(formatEventText(ev))}</strong>
+      <span style="font-size:10px;color:var(--muted);white-space:nowrap;">Evento #${ev.seq}</span>
+    </div>`;
+
+    const mkRolls = (rolls, label, color) => {
+      if (!rolls || !rolls.length) return "";
+      const hits = rolls.filter(r => r.hit).length;
+      return `<div style="margin-top:4px;">
+        <span style="font-size:10.5px;font-weight:700;color:${color};">${label} (${hits} hit${hits === 1 ? "" : "s"}):</span>
+        <div class="dice-tray">${rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${UNIT_ABBR[r.unit] || r.unit || "d10"}: <strong>${r.roll}</strong>${r.hit ? " ✓" : ""}</span>`).join("")}</div>
+      </div>`;
+    };
+
+    if (ev.event_type === "COMBAT_ROUND_RESOLVED") {
+      body += mkRolls(p.attacker_rolls, `Atacante`, "#f87171");
+      body += mkRolls(p.defender_rolls, `Defensor`, "#38bdf8");
+    } else if (ev.event_type === "SPACE_CANNON_FIRED" || ev.event_type === "SPACE_CANNON_DEFENSE_FIRED" || ev.event_type === "BOMBARDMENT_RESOLVED") {
+      body += mkRolls(p.rolls, p.shooter ? p.shooter.toUpperCase() : "Tirada", "#fbbf24");
+    } else if (ev.event_type === "AFB_RESOLVED") {
+      body += mkRolls(p.attacker_rolls, "AFB Atacante", "#f87171");
+      body += mkRolls(p.defender_rolls, "AFB Defensor", "#38bdf8");
+    }
+    el.innerHTML = body;
+    return;
+  }
+
+  // 2. Active Galactic Council / Agenda Phase Stage
+  if (st.current_agenda_id || ev.event_type.startsWith("AGENDA_")) {
+    const aid = st.current_agenda_id || p.agenda_id;
+    const adef = AGENDAS[aid];
+    el.classList.add("visible", "agenda");
+    const votes = st.agenda_votes || {};
+    const totalV = Object.values(votes).reduce((a, b) => a + b, 0) || 1;
+    const bars = Object.entries(votes).sort((a, b) => b[1] - a[1]).map(([out, cnt]) => {
+      const pct = Math.round((cnt / totalV) * 100);
+      return `<div class="vote-bar-row">
+        <strong style="min-width:85px;color:#e9d5ff;">${esc(out.toUpperCase())}</strong>
+        <div class="vote-bar-bg"><div class="vote-bar-fill" style="width:${pct}%"></div></div>
+        <strong style="min-width:44px;text-align:right;">${cnt} v.</strong>
+      </div>`;
+    }).join("");
+
+    const riders = Object.entries(st.agenda_riders || {})
+      .map(([f, pred]) => `<span class="mini-tag" style="border-color:${fCols[f]}">${f.toUpperCase()} Rider→${pred}</span>`).join(" ");
+
+    el.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong style="color:#d8b4fe;">🏛 CONSEJO GALÁCTICO — ${esc(adef ? adef.name : aid || "Agenda")}</strong>
+        ${adef ? `<span class="stage-pill law">${adef.kind} • ${adef.outcome}</span>` : ""}
+      </div>
+      ${adef ? `<div style="font-size:10.5px;color:var(--muted);margin-top:3px;">${esc(adef.desc)}</div>` : ""}
+      <div style="font-size:11px;color:#f8fafc;margin-top:4px;">${esc(formatEventText(ev))}</div>
+      ${bars ? `<div class="vote-bar-wrap">${bars}</div>` : ""}
+      ${riders ? `<div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap;">${riders}</div>` : ""}
+    `;
+    return;
+  }
+
+  // 3. Diplomacy / Active Deal Stage
+  if (["DIPLOMACY_MESSAGE_SENT", "TRANSACTION_PROPOSED", "TRANSACTION_COUNTERED", "TRANSACTION_RESOLVED"].includes(ev.event_type)) {
+    el.classList.add("visible", "diplo");
+    el.innerHTML = `<div style="font-weight:700;color:#7dd3fc;">${esc(formatEventText(ev))}</div>`;
+    return;
+  }
+
+  // 4. Victory Point / Custodians / Action Card / Reactive Highlight
+  if (["OBJECTIVE_SCORED", "CUSTODIANS_CLAIMED", "GAME_ENDED", "ACTION_CARD_PLAYED", "ACTION_CARD_CANCELLED", "CEASEFIRE_TRIGGERED", "PARLEY_TRIGGERED"].includes(ev.event_type)) {
+    el.classList.add("visible", "vp");
+    const ac = p.card_id ? ACTION_CARDS[p.card_id] : null;
+    const obj = p.objective_id ? OBJECTIVES[p.objective_id] : null;
+    el.innerHTML = `
+      <div style="font-weight:800;color:var(--gold);">${esc(formatEventText(ev))}</div>
+      ${ac ? `<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">${esc(ac.name)} (${ac.timing}): ${esc(ac.desc)}</div>` : ""}
+      ${obj ? `<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">${esc(obj.name)}: ${esc(obj.desc)}</div>` : ""}
+    `;
+    return;
+  }
+
+  el.innerHTML = "";
+}
+
+// ---------------------------------------------------------------------------
+// Left Sidebar: Rich Player Scorecards, Public Objectives, Active Laws
+// ---------------------------------------------------------------------------
+
+function renderLeftSidebar(state) {
+  document.getElementById("hdr-round").textContent = `${state.round} / ${state.max_rounds}`;
+  const phasePill = document.getElementById("hdr-phase-pill");
+  phasePill.className = `pill phase-${state.phase}`;
+  document.getElementById("hdr-phase").textContent = state.phase.toUpperCase();
+  document.getElementById("hdr-speaker").textContent = (state.speaker || "-").toUpperCase();
+  document.getElementById("hdr-custodians").textContent = state.custodians_claimed
+    ? `Reclamado (${state.custodians_claimed_by})`
+    : "Sin reclamar";
+
+  const activeFaction = state.phase === "action" && state.turn_order?.length
+    ? state.turn_order[state.active_player_idx]
+    : null;
+  const fCols = store.factionColors;
+  const vpGoal = state.vp_to_win || 10;
+
+  const pList = document.getElementById("players-list");
+  pList.innerHTML = "";
+  const sortedPlayers = Object.values(state.players).sort((a, b) => b.vp - a.vp || a.seat - b.seat);
+
+  for (const pl of sortedPlayers) {
+    const col = fCols[pl.faction] || "#94a3b8";
+    const sum = computePlayerSummary(state, pl.faction);
+    const card = document.createElement("div");
+    card.className = `player-card${pl.faction === activeFaction ? " active" : ""}${pl.passed ? " passed" : ""}`;
+    card.style.borderLeftColor = col;
+
+    const scHtml = (pl.strategy_cards || []).map(c => {
+      const exh = (pl.exhausted_strategy_cards || []).includes(c);
+      const def = STRATEGY_CARDS[c];
+      return `<span class="sc-tag${exh ? " exhausted" : ""}" style="${exh ? "" : `background:${def?.color || "#1d4ed8"}`}">${def ? `${def.initiative} ${def.name}` : c}</span>`;
+    }).join("");
+
+    const techPips = (pl.technologies || []).map(tid => {
+      const tdef = TECHNOLOGIES[tid];
+      const tc = TECH_COLOR_HEX[tdef?.color] || "#94a3b8";
+      return `<span class="tech-pip" style="background:${tc}" title="${esc(tdef ? `${tdef.name}: ${tdef.desc}` : tid)}"></span>`;
+    }).join("");
+
+    const supportBadges = (pl.support_from || [])
+      .map(fromF => `<span class="mini-tag support" title="Support for the Throne de ${fromF.toUpperCase()} (+1 PV)">👑 SfTT:${fromF.slice(0, 2).toUpperCase()}</span>`)
+      .join("");
+
+    const lockedSystems = Object.values(state.systems)
+      .filter(s => (s.command_tokens || []).includes(pl.faction))
+      .map(s => s.system_id)
+      .sort();
+    const isSpot = spotlightFaction === pl.faction;
+    const lockedChips = lockedSystems.length > 0
+      ? lockedSystems.map(sid => `<span class="token-chip" data-sys="${sid}" style="border-color:${col}">▲ ${sid}</span>`).join("")
+      : `<span style="font-size:9.5px;color:var(--muted);">ninguno</span>`;
+
+    const agentLabel = store.matchHeader?.agent_labels?.[pl.faction] || "";
+    const ls = store.llmStats[pl.faction];
+    let llmLine = "";
+    if (ls && ls.calls > 0) {
+      const compPct = (((ls.calls - ls.illegal) / ls.calls) * 100).toFixed(0);
+      const avgMs = (ls.totalLatencyMs / ls.calls / 1000).toFixed(1);
+      llmLine = `<div style="font-size:9.5px;color:#38bdf8;margin-top:3px;">LLM: ${ls.calls} calls • ${compPct}% legal • ${avgMs}s/call • $${ls.cost.toFixed(4)}</div>`;
+    }
+
+    card.innerHTML = `
+      <div class="player-head">
+        <div class="player-name">
+          <span class="faction-dot" style="background:${col}"></span>
+          <span>${pl.faction.toUpperCase()}</span>
+          ${state.speaker === pl.faction ? `<span title="Speaker" style="color:var(--gold)">👑</span>` : ""}
+          ${pl.passed ? `<span style="font-size:9.5px;color:var(--muted)">(PASS)</span>` : ""}
+          ${state.winner === pl.faction ? `<span style="font-size:10px;color:var(--gold)">🏆</span>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="mat-btn" data-mat="${pl.faction}" title="Abrir tablero completo de ${pl.faction.toUpperCase()}">Mesa</button>
+          <button class="spotlight-btn${isSpot ? " on" : ""}" data-spot="${pl.faction}" title="Resaltar fichas de ${pl.faction.toUpperCase()} en 3D">▲${lockedSystems.length}</button>
+          <span class="vp-badge">${pl.vp} PV</span>
+        </div>
+      </div>
+      <div class="vp-bar"><div style="width:${Math.min(100, (pl.vp / vpGoal) * 100)}%;background:${col}"></div></div>
+      <div class="player-stats">
+        <span>T/F/S: <strong>${pl.tactic_tokens}/${pl.fleet_tokens}/${pl.strategy_tokens}</strong></span>
+        <span>TG/Cm: <strong>${pl.trade_goods}/${pl.commodities}</strong></span>
+        <span>R/I: <strong>${sum.readyRes}/${sum.readyInf}</strong> <span style="opacity:.6">(${sum.totalRes}/${sum.totalInf})</span></span>
+      </div>
+      <div class="tech-dot-row">
+        ${techPips || `<span style="font-size:9.5px;color:var(--muted);">0 techs</span>`}
+        <span class="mini-tag" title="Cartas de Acción en mano">🃏 ${pl.action_cards.length} AC</span>
+        <span class="mini-tag" title="Objetivos Secretos en mano">🔒 ${pl.secret_objectives.length} SO</span>
+        <span class="mini-tag" title="Valor plástico total en tablero">🚀 ${sum.totalShips} (${sum.fleetPlasticValue}r)</span>
+        ${supportBadges}
+      </div>
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:3px;margin-top:4px;">
+        <span style="font-size:9.5px;color:var(--muted);">▲ R${state.round}:</span>
+        ${lockedChips}
+      </div>
+      ${scHtml ? `<div class="sc-row">${scHtml}</div>` : ""}
+      ${agentLabel ? `<div style="font-size:9.5px;color:var(--muted);margin-top:2px;">Agente: ${esc(agentLabel)}</div>` : ""}
+      ${llmLine}
+    `;
+
+    card.querySelector(".mat-btn").onclick = () => openPlayerMat(pl.faction);
+    card.querySelector(".spotlight-btn").onclick = () => {
+      spotlightFaction = spotlightFaction === pl.faction ? null : pl.faction;
+      syncView();
+    };
+    card.querySelectorAll(".token-chip").forEach(chip => {
+      chip.onclick = () => {
+        selectedSystemId = chip.dataset.sys;
+        renderer.focusSystem(selectedSystemId);
+        switchRightTab("inspector");
+        syncView();
+      };
+    });
+    pList.appendChild(card);
+  }
+
+  // Public Objectives with full rulebook descriptions
+  const oList = document.getElementById("objectives-list");
+  oList.innerHTML = "";
+  const pubIds = state.revealed_public_objectives || [];
+  document.getElementById("hdr-obj-count").textContent = `${pubIds.length} revelados`;
+
+  for (const oid of pubIds) {
+    const def = OBJECTIVES[oid];
+    const scorers = Object.values(state.players).filter(pl => pl.scored_objectives.includes(oid));
+    const dots = scorers.map(pl => `<span class="faction-dot" title="${pl.faction.toUpperCase()}" style="background:${fCols[pl.faction]}"></span>`).join("");
+    const el = document.createElement("div");
+    el.className = "obj-item";
+    el.innerHTML = `
+      <div class="obj-head">
+        <span><span class="stage-pill${def?.stage === "II" ? " s2" : ""}">E${def?.stage || "I"} • ${def?.vp || 1}PV</span> ${esc(def ? def.name : oid.replace(/_/g, " "))}</span>
+        <span style="color:var(--gold);font-size:10px;">${scorers.length}</span>
+      </div>
+      ${def ? `<div class="obj-desc">${esc(def.desc)}</div>` : ""}
+      <div class="dot-row">${dots || '<span style="color:var(--muted);font-size:9.5px;">Sin anotar aún</span>'}</div>
+    `;
+    oList.appendChild(el);
+  }
+
+  // Active Laws with full rulebook descriptions
+  const lList = document.getElementById("laws-list");
+  if (state.active_laws && state.active_laws.length > 0) {
+    lList.innerHTML = `<div style="font-size:10px;color:var(--purple);margin-bottom:4px;font-weight:800;text-transform:uppercase;">⚖ Leyes Galácticas Activas</div>` +
+      state.active_laws.map(law => {
+        const adef = AGENDAS[law.agenda_id];
+        return `<div class="obj-item" style="border-left:3px solid var(--purple);">
+          <div class="obj-head"><strong>${esc(adef ? adef.name : law.agenda_id)}</strong><span class="stage-pill law">${esc(law.elected_outcome)}</span></div>
+          ${adef ? `<div class="obj-desc">${esc(adef.desc)}</div>` : ""}
+        </div>`;
+      }).join("");
+  } else {
+    lList.innerHTML = "";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Full Player Tabletop Mat Modal (Everything sitting in front of a player!)
+// ---------------------------------------------------------------------------
+
+function openPlayerMat(faction) {
+  matOpenFaction = faction;
+  document.getElementById("mat-modal").classList.add("open");
+  renderPlayerMat();
+}
+
+function closePlayerMat() {
+  matOpenFaction = null;
+  document.getElementById("mat-modal").classList.remove("open");
+}
+
+function renderPlayerMat() {
+  if (!matOpenFaction || !currentFrame) return;
+  const state = currentFrame.stateAfter;
+  const pl = state.players[matOpenFaction];
+  if (!pl) return;
+  const fCols = store.factionColors;
+  const fdef = FACTIONS[matOpenFaction];
+  const sum = computePlayerSummary(state, matOpenFaction);
+  const col = fCols[matOpenFaction] || "#38bdf8";
+
+  // Faction switcher tabs in modal header
+  const tabsEl = document.getElementById("mat-faction-tabs");
+  tabsEl.innerHTML = Object.keys(state.players).map(fid => {
+    const active = fid === matOpenFaction;
+    return `<button class="${active ? "primary" : ""}" style="${active ? `background:${fCols[fid]};border-color:#fff;` : `border-color:${fCols[fid]}`}" data-fid="${fid}">${fid.toUpperCase()} (${state.players[fid].vp} PV)</button>`;
+  }).join("");
+  tabsEl.querySelectorAll("button").forEach(b => (b.onclick = () => openPlayerMat(b.dataset.fid)));
+
+  // Planets grid
+  const planetsHtml = sum.planets.sort((a, b) => (b.resources + b.influence) - (a.resources + a.influence)).map(p => {
+    const tc = p.trait ? TRAIT_COLORS[p.trait] : col;
+    const units = Object.entries(p.units || {}).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}`).join(" ") || "Sin guarnición";
+    return `<div class="planet-card${p.exhausted ? " exhausted" : ""}" style="border-top-color:${tc}" data-sys="${p.system_id}">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>${esc(p.name)}</strong>
+        <span style="color:var(--gold);font-weight:800;">${p.resources}R / ${p.influence}I</span>
+      </div>
+      <div style="font-size:9.5px;color:var(--muted);margin-top:2px;">
+        [${p.system_id}] ${p.trait || "Home"}${p.tech_specialty ? ` • <strong style="color:${TECH_COLOR_HEX[p.tech_specialty]}">${p.tech_specialty.toUpperCase()}</strong>` : ""}
+      </div>
+      <div style="font-size:10px;color:#93c5fd;margin-top:3px;">${esc(units)} ${p.exhausted ? "• AGOTADO" : "• LISTO"}</div>
+    </div>`;
+  }).join("");
+
+  // Tech cards
+  const techHtml = (pl.technologies || []).map(tid => {
+    const tdef = TECHNOLOGIES[tid];
+    const c = TECH_COLOR_HEX[tdef?.color] || "#94a3b8";
+    return `<div class="table-card" style="border-left-color:${c}">
+      <div style="font-weight:800;color:${c};">${esc(tdef ? tdef.name : tid)}</div>
+      <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(tdef?.desc || "")}</div>
+    </div>`;
+  }).join("") || `<div style="color:var(--muted);font-size:11px;">Sin tecnologías aún.</div>`;
+
+  // Action cards hand
+  const acHtml = (pl.action_cards || []).map(cid => {
+    const def = ACTION_CARDS[cid];
+    return `<div class="table-card" style="border-left-color:#f59e0b;">
+      <div style="display:flex;justify-content:space-between;"><strong>${esc(def ? def.name : cid)}</strong><span style="font-size:9.5px;color:#fbbf24;">${def?.timing || ""}</span></div>
+      <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(def?.desc || "")}</div>
+    </div>`;
+  }).join("") || `<div style="color:var(--muted);font-size:11px;">Mano vacía (0 cartas de acción).</div>`;
+
+  // Secrets & Promissory notes
+  const secretsHtml = (pl.secret_objectives || []).map(oid => {
+    const def = OBJECTIVES[oid];
+    return `<div class="table-card" style="border-left-color:#c084fc;">
+      <strong>🔒 ${esc(def ? def.name : oid)}</strong>
+      <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(def?.desc || "")}</div>
+    </div>`;
+  }).join("") || `<div style="color:var(--muted);font-size:11px;">Sin objetivos secretos sin puntuar.</div>`;
+
+  const scoredHtml = (pl.scored_objectives || []).map(oid => {
+    const def = OBJECTIVES[oid];
+    return `<span class="mini-tag support" title="${esc(def?.desc || "")}">🏆 ${esc(def ? def.name : oid)} (+${def?.vp || 1})</span>`;
+  }).join(" ") || `<span style="color:var(--muted);font-size:11px;">Ninguno aún</span>`;
+
+  const pnHtml = (pl.promissory_notes_held || []).map(note => {
+    const [issuer, ntype] = note.split(":");
+    const ndef = PROMISSORY_NOTES[ntype];
+    const foreign = issuer !== matOpenFaction;
+    return `<div class="table-card" style="border-left-color:${fCols[issuer] || "#94a3b8"};${foreign ? "background:rgba(245,197,66,0.08);" : ""}">
+      <strong>${esc(ndef ? ndef.name : ntype)}</strong> <span style="color:${fCols[issuer]};font-size:10px;">(de ${issuer.toUpperCase()})</span>
+      <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(ndef?.desc || "")}</div>
+    </div>`;
+  }).join("");
+
+  // Plastic inventory vs TI4 limits
+  const plasticHtml = Object.entries(UNIT_INFO).map(([ut, info]) => {
+    const cnt = sum.plasticByType[ut] || 0;
+    const lim = info.limit !== null ? ` / ${info.limit}` : "";
+    const full = info.limit !== null && cnt >= info.limit;
+    return `<div class="plastic-cell" style="${full ? "border-color:#f59e0b;" : ""}">
+      <span>${info.name}</span>
+      <strong style="color:${cnt > 0 ? col : "var(--muted)"}">${cnt}${lim}</strong>
+    </div>`;
+  }).join("");
+
+  // Recent LLM traces for this player
+  const pTraces = store.llmTraces
+    .filter(t => t.player_id === matOpenFaction && t.frameIdx <= currentIdx + 1)
+    .slice(-5)
+    .reverse()
+    .map(tr => `<div class="trace-card${tr.validation_error ? " err" : ""}${tr.fallback_used ? " fallback" : ""}">
+      <div style="display:flex;justify-content:space-between;">
+        <strong>R${tr.round} ${tr.decision_kind} → ${tr.tool_name || "fallback"}</strong>
+        <span style="color:var(--muted);">${tr.latency_ms ? `${(tr.latency_ms / 1000).toFixed(1)}s` : ""}</span>
+      </div>
+      <div class="trace-args">${esc(JSON.stringify(tr.tool_args || {}))}</div>
+      ${tr.validation_error ? `<div style="color:var(--danger);font-size:10px;margin-top:2px;">Error: ${esc(tr.validation_error)}</div>` : ""}
+    </div>`).join("");
+
+  const body = document.getElementById("mat-body");
+  body.innerHTML = `
+    <div>
+      <div class="inspector-box" style="border-left:4px solid ${col}">
+        <h4>
+          <span style="color:${col};font-size:14px;">${esc(fdef ? fdef.name : matOpenFaction.toUpperCase())}</span>
+          <span class="vp-badge">${pl.vp} / ${state.vp_to_win || 10} PV</span>
+        </h4>
+        <div style="font-size:11px;color:#cbd5e1;margin-bottom:6px;"><strong>Flagship (${esc(fdef?.flagship || "")}):</strong> ${esc(fdef?.flagshipStats || "")}</div>
+        ${(fdef?.abilities || []).map(ab => `<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px;">• ${esc(ab)}</div>`).join("")}
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px;">
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">TACTIC</div><strong style="font-size:15px;">${pl.tactic_tokens}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">FLEET</div><strong style="font-size:15px;">${pl.fleet_tokens}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">STRATEGY</div><strong style="font-size:15px;">${pl.strategy_tokens}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">TG / COMM</div><strong style="font-size:15px;color:var(--gold);">${pl.trade_goods} / ${pl.commodities}</strong><span style="font-size:9.5px;color:var(--muted);"> (max ${fdef?.commodities || 4})</span></div>
+        </div>
+      </div>
+
+      <div class="inspector-box">
+        <h4><span>Planetas Controlados (${sum.planetCount})</span><span style="color:var(--gold);">Listos: ${sum.readyRes}R / ${sum.readyInf}I • Total: ${sum.totalRes}R / ${sum.totalInf}I</span></h4>
+        <div class="planet-cards-grid">${planetsHtml}</div>
+      </div>
+
+      <div class="inspector-box">
+        <h4><span>Inventario de Plástico en Galaxia</span><span style="color:var(--muted);">Valor flota: ${sum.fleetPlasticValue} rec</span></h4>
+        <div class="plastic-grid">${plasticHtml}</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="inspector-box">
+        <h4><span>Tecnologías Investigadas (${pl.technologies.length})</span></h4>
+        <div class="card-grid">${techHtml}</div>
+      </div>
+
+      <div class="inspector-box">
+        <h4><span>Mano de Cartas de Acción (${pl.action_cards.length})</span></h4>
+        <div class="card-grid">${acHtml}</div>
+      </div>
+
+      <div class="inspector-box">
+        <h4><span>Objetivos Anotados y Secretos en Mano</span></h4>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${scoredHtml}</div>
+        <div class="card-grid">${secretsHtml}</div>
+      </div>
+
+      <div class="inspector-box">
+        <h4><span>Notas Promisorias en Mano (${(pl.promissory_notes_held || []).length})</span></h4>
+        <div class="card-grid">${pnHtml}</div>
+      </div>
+
+      ${pTraces ? `<div class="inspector-box"><h4><span>Últimas Decisiones LLM</span></h4>${pTraces}</div>` : ""}
+    </div>
+  `;
+
+  body.querySelectorAll(".planet-card").forEach(pc => {
+    pc.onclick = () => {
+      selectedSystemId = pc.dataset.sys;
+      closePlayerMat();
+      renderer.focusSystem(selectedSystemId);
+      switchRightTab("inspector");
+      syncView();
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Right Sidebar Tabs (Events, Inspector, Diplomacy, LLM Brain, Tokens, Charts)
+// ---------------------------------------------------------------------------
+
+function switchRightTab(name) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === `tab-${name}`));
+}
+
+function renderEventFeed() {
+  const pane = document.getElementById("tab-events");
+  const filterBtns = [
+    ["all", "Todos"],
+    ["combat", "⚔ Combate"],
+    ["vp", "🏆 PV"],
+    ["diplo", "💬 Diplo"],
+    ["agenda", "🏛 Agenda"],
+    ["reactive", "🃏 Cartas"],
+  ];
+
+  let html = `<div class="filter-bar">${filterBtns.map(([k, lbl]) =>
+    `<button class="filter-pill${eventFilter === k ? " on" : ""}" data-flt="${k}">${lbl}</button>`
+  ).join("")}</div>`;
+
+  const start = Math.max(0, currentIdx - 90);
+  const end = Math.min(store.length - 1, currentIdx + 90);
+
+  for (let i = end; i >= start; i--) {
+    const entry = store.events[i];
+    const ev = entry.event;
+    if (i !== currentIdx && HIDDEN_FEED_EVENTS.has(ev.event_type)) continue;
+    if (eventFilter !== "all" && entry.category !== eventFilter && i !== currentIdx) continue;
+
+    let diceHtml = "";
+    const p = ev.payload || {};
+    if (ev.event_type === "COMBAT_ROUND_RESOLVED") {
+      const mk = (rolls, label) => (rolls || []).length
+        ? `<div class="dice-tray"><span style="color:var(--muted);font-size:9.5px;">${label}:</span>` +
+          rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${UNIT_ABBR[r.unit] || r.unit}:${r.roll}</span>`).join("") + `</div>`
+        : "";
+      diceHtml = mk(p.attacker_rolls, "Atq") + mk(p.defender_rolls, "Def");
+    } else if (ev.event_type === "SPACE_CANNON_FIRED" || ev.event_type === "BOMBARDMENT_RESOLVED") {
+      diceHtml = `<div class="dice-tray">` + (p.rolls || []).map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${r.roll}</span>`).join("") + `</div>`;
+    }
+
+    html += `<div class="event-row${i === currentIdx ? " current" : ""} ${entry.category}" data-idx="${i}">
+      <div class="event-meta"><span>#${ev.seq} • R${ev.round} ${ev.phase}</span><span>${ev.event_type}</span></div>
+      <div>${esc(formatEventText(ev))}</div>
+      ${diceHtml}
+    </div>`;
+  }
+
+  pane.innerHTML = html;
+  pane.querySelectorAll(".filter-pill").forEach(btn => {
+    btn.onclick = () => { eventFilter = btn.dataset.flt; renderEventFeed(); };
+  });
+  pane.querySelectorAll(".event-row").forEach(row => {
+    row.onclick = () => { stopPlayback(); goToFrame(Number(row.dataset.idx)); };
+  });
+}
+
+function renderInspector(state) {
+  const pane = document.getElementById("tab-inspector");
+  if (!selectedSystemId || !state.systems[selectedSystemId]) {
+    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Haz clic en cualquier hexágono 3D del mapa para inspeccionar planetas, flotas, rasgos, tech skips y sistemas adyacentes.</div>`;
+    return;
+  }
+  const sys = state.systems[selectedSystemId];
+  const fCols = store.factionColors;
+  const adjs = getAdjacentIds(state, sys.system_id);
+
+  let html = `<div class="inspector-box">
+    <h4>
+      <span>Sistema [${esc(sys.system_id)}] (${sys.kind.toUpperCase()})</span>
+      <button id="btn-focus-sys" style="padding:2px 6px;font-size:10px;">🎯 Enfocar 3D</button>
+    </h4>
+    <div class="kv"><span>Coords axiales / Anillo</span><strong>(${sys.coords[0]}, ${sys.coords[1]}) • Anillo ${sys.ring}</strong></div>
+    <div class="kv"><span>Anomalía</span><strong>${sys.anomaly ? sys.anomaly.replace(/_/g, " ").toUpperCase() : "Ninguna"}</strong></div>
+    <div class="kv"><span>Wormhole</span><strong>${sys.wormhole ? sys.wormhole.toUpperCase() : "Ninguno"}</strong></div>
+    <div class="kv"><span>Fichas de Táctica</span><strong>${(sys.command_tokens || []).map(f => `<span style="color:${fCols[f]}">${f.toUpperCase()}</span>`).join(", ") || "Ninguna"}</strong></div>
+    <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
+      <span style="font-size:10px;color:var(--muted);">Adyacentes:</span>
+      ${adjs.map(a => `<span class="token-chip" data-sys="${a.id}">${a.via !== "adj" ? `🌀${a.via[0]} ` : ""}${a.id}</span>`).join("")}
+    </div>
+  </div>`;
+
+  if (sys.planets.length > 0) {
+    html += `<div class="inspector-box"><h4>Planetas (${sys.planets.length})</h4>`;
+    for (const p of sys.planets) {
+      const unitsStr = Object.entries(p.units || {}).map(([u, c]) => `${c}× ${UNIT_INFO[u]?.name || u}`).join(", ") || "Sin unidades";
+      const tCol = p.trait ? TRAIT_COLORS[p.trait] : "var(--muted)";
+      html += `<div style="padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>${esc(p.name)}</strong>
+          <span style="color:${p.owner ? fCols[p.owner] : "var(--muted)"};font-weight:700;">${p.owner ? p.owner.toUpperCase() : "NEUTRAL"} ${p.exhausted ? "(Agotado)" : "(Listo)"}</span>
+        </div>
+        <div style="font-size:10.5px;color:var(--muted);margin-top:2px;">
+          Res: <strong style="color:var(--gold)">${p.resources}</strong> | Inf: <strong style="color:#7dd3fc">${p.influence}</strong>
+          ${p.trait ? ` | <span style="color:${tCol}">${p.trait}</span>` : ""}
+          ${p.tech_specialty ? ` | <strong style="color:${TECH_COLOR_HEX[p.tech_specialty]}">Skip ${p.tech_specialty}</strong>` : ""}
+        </div>
+        <div style="font-size:10.5px;margin-top:2px;color:#cbd5e1;">Guarnición: ${esc(unitsStr)}</div>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+
+  const fleets = Object.entries(sys.space_units || {});
+  html += `<div class="inspector-box"><h4>Flotas en Espacio</h4>`;
+  if (fleets.length === 0) {
+    html += `<div style="color:var(--muted);font-size:11px;">Espacio vacío</div>`;
+  } else {
+    for (const [fid, fl] of fleets) {
+      const uRows = Object.entries(fl.units || {}).map(([u, c]) => {
+        const d = fl.damaged?.[u] || 0;
+        const info = UNIT_INFO[u];
+        return `<div class="kv"><span>${c}× ${info?.name || u}${d > 0 ? ` <strong style="color:#fb923c">(${d} dañ.)</strong>` : ""}</span><span style="color:var(--muted);">C:${info?.combat || "-"} M:${info?.move ?? "-"} Cap:${info?.cap ?? 0}</span></div>`;
+      }).join("");
+      html += `<div style="margin-bottom:6px;"><strong style="color:${fCols[fid]}">${fid.toUpperCase()}</strong>${uRows}</div>`;
+    }
+  }
+  html += `</div>`;
+  pane.innerHTML = html;
+
+  const fBtn = document.getElementById("btn-focus-sys");
+  if (fBtn) fBtn.onclick = () => renderer.focusSystem(sys.system_id);
+  pane.querySelectorAll(".token-chip").forEach(el => {
+    el.onclick = () => {
+      selectedSystemId = el.dataset.sys;
+      renderer.focusSystem(selectedSystemId);
+      syncView();
+    };
+  });
+}
+
+function renderDiplomacyTab() {
+  const curSeq = currentFrame?.event?.seq ?? Infinity;
+  const visible = store.messages.filter(m => (m.seq ?? 0) <= curSeq);
+  document.getElementById("msg-count").textContent = `${visible.length}`;
+  const pane = document.getElementById("tab-diplomacy");
+  const fCols = store.factionColors;
+
+  if (visible.length === 0) {
+    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Sin mensajes ni tratos diplomáticos hasta el evento #${curSeq === Infinity ? 0 : curSeq}.</div>`;
+    return;
+  }
+
+  pane.innerHTML = [...visible].reverse().map(m => {
+    if (m.kind === "message") {
+      const badgeCls = m.channel === "private" ? "private" : "public";
+      const recStr = m.channel === "private" && (m.recipients || []).length
+        ? m.recipients.map(r => r.toUpperCase()).join(", ")
+        : "TODOS";
+      return `<div class="inspector-box" style="cursor:pointer;" data-fidx="${m.frameIdx}">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted);margin-bottom:4px;">
+          <span><strong style="color:${fCols[m.sender] || "#fff"}">${esc((m.sender || "").toUpperCase())}</strong> → ${esc(recStr)}</span>
+          <span>R${m.round} <span class="diplo-badge ${badgeCls}">${esc(m.channel)}</span></span>
+        </div>
+        <div style="font-size:11.5px;line-height:1.45;">${esc(m.content)}</div>
+      </div>`;
+    }
+    let badgeCls = "tx", badgeTxt = "PROPUESTA";
+    if (m.kind === "TRANSACTION_COUNTERED") { badgeCls = "counter"; badgeTxt = "CONTRAOFERTA"; }
+    else if (m.kind === "TRANSACTION_RESOLVED") {
+      badgeCls = m.accepted ? "accepted" : "declined";
+      badgeTxt = m.accepted ? "ACEPTADO" : "RECHAZADO";
+    }
+    const noteHtml = m.non_binding_note
+      ? `<div style="margin-top:4px;font-size:10.5px;color:var(--muted);font-style:italic;">Promesa: "${esc(m.non_binding_note)}"</div>`
+      : "";
+    return `<div class="inspector-box" style="cursor:pointer;" data-fidx="${m.frameIdx}">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted);margin-bottom:4px;">
+        <span><strong style="color:${fCols[m.proposer] || "#fff"}">${esc((m.proposer || "").toUpperCase())}</strong> ⇄ <strong style="color:${fCols[m.target] || "#fff"}">${esc((m.target || "").toUpperCase())}</strong></span>
+        <span>R${m.round} <span class="diplo-badge ${badgeCls}">${badgeTxt}</span></span>
+      </div>
+      ${m.offer || m.request ? `<div class="deal-grid">
+        <div class="deal-col"><div style="font-size:9px;color:var(--muted);">OFRECE</div><strong>${esc(formatBundleText(m.offer))}</strong></div>
+        <div class="deal-col"><div style="font-size:9px;color:var(--muted);">PIDE</div><strong>${esc(formatBundleText(m.request))}</strong></div>
+      </div>` : ""}
+      ${noteHtml}
+    </div>`;
+  }).join("");
+
+  pane.querySelectorAll("[data-fidx]").forEach(el => {
+    el.onclick = () => { stopPlayback(); goToFrame(Number(el.dataset.fidx)); };
+  });
+}
+
+function renderLlmTab() {
+  const pane = document.getElementById("tab-llm");
+  const fCols = store.factionColors;
+
+  if (store.llmTraces.length === 0) {
+    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Esta partida se jugó con bots heurísticos/aleatorios (sin trazas <code>llm_trace</code>). Carga un log de <code>tibench benchmark</code> para ver decisiones LLM en vivo.</div>`;
+    return;
+  }
+
+  let rows = "";
+  for (const [f, s] of Object.entries(store.llmStats)) {
+    const compPct = s.calls > 0 ? (((s.calls - s.illegal) / s.calls) * 100).toFixed(0) : "100";
+    const totIn = s.input + s.cacheRead + s.cacheWrite;
+    const cachePct = totIn > 0 ? ((s.cacheRead / totIn) * 100).toFixed(0) : "0";
+    const avgSec = s.calls > 0 ? (s.totalLatencyMs / s.calls / 1000).toFixed(1) : "0.0";
+    rows += `<tr>
+      <td><strong style="color:${fCols[f]}">${f.toUpperCase()}</strong><div style="font-size:9px;color:var(--muted);">${esc(s.model)}</div></td>
+      <td>${s.calls} (${s.fallbacks} fb)</td>
+      <td>${compPct}%</td>
+      <td>${cachePct}%</td>
+      <td>${avgSec}s</td>
+      <td>$${s.cost.toFixed(3)}</td>
+    </tr>`;
+  }
+
+  const near = store.getTracesNear(currentIdx, 25);
+  const traceHtml = near.map(tr => `
+    <div class="trace-card${tr.validation_error ? " err" : ""}${tr.fallback_used ? " fallback" : ""}" style="cursor:pointer;" data-fidx="${tr.frameIdx}">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span><strong style="color:${fCols[tr.player_id]}">${(tr.player_id || "").toUpperCase()}</strong> • ${esc(tr.decision_kind)}</span>
+        <span style="font-size:9.5px;color:var(--muted);">R${tr.round} • ${tr.latency_ms ? `${(tr.latency_ms / 1000).toFixed(1)}s` : "fb"}</span>
+      </div>
+      <div style="margin-top:2px;font-weight:700;color:#e2e8f0;">${tr.fallback_used ? "⚠ Fallback heurístico" : `🔧 ${esc(tr.tool_name)}`}</div>
+      <div class="trace-args">${esc(JSON.stringify(tr.tool_args || {}))}</div>
+      ${tr.validation_error ? `<div style="color:var(--danger);font-size:10px;margin-top:3px;">❌ ${esc(tr.validation_error)}</div>` : ""}
+    </div>
+  `).join("");
+
+  pane.innerHTML = `
+    <div class="inspector-box">
+      <h4>Resumen Telemetría LLM (Partida Completa)</h4>
+      <table class="token-matrix">
+        <thead><tr><th>Facción</th><th>Calls</th><th>Legal</th><th>Cache</th><th>Lat.</th><th>Coste</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div style="font-size:10px;color:var(--muted);text-transform:uppercase;margin:6px 0;">Decisiones Recientes (hasta Frame #${currentIdx})</div>
+    ${traceHtml}
+  `;
+
+  pane.querySelectorAll("[data-fidx]").forEach(el => {
+    el.onclick = () => { stopPlayback(); goToFrame(Number(el.dataset.fidx)); };
+  });
+}
+
+function renderTokensTab(state) {
+  const pane = document.getElementById("tab-tokens");
+  if (!state) return;
+  const fCols = store.factionColors;
+  const factions = Object.keys(state.players).sort();
+  const curSeq = currentFrame?.event?.seq ?? 0;
+
+  let liveRows = "";
+  for (const f of factions) {
+    const col = fCols[f] || "#94a3b8";
+    const sids = Object.values(state.systems)
+      .filter(s => (s.command_tokens || []).includes(f))
+      .map(s => s.system_id).sort();
+    const chips = sids.length
+      ? sids.map(sid => `<span class="token-chip" data-sys="${sid}" style="border-color:${col}">▲ ${sid}</span>`).join(" ")
+      : `<span style="color:var(--muted)">—</span>`;
+    liveRows += `<tr><td><strong style="color:${col}">${f.toUpperCase()}</strong></td><td>${chips}</td></tr>`;
+  }
+
+  const rounds = Object.keys(store.tokensByRound).map(Number).sort((a, b) => b - a);
+  let histHtml = "";
+  for (const r of rounds) {
+    const rMap = store.tokensByRound[r] || {};
+    let rRows = "", any = false;
+    for (const f of factions) {
+      const col = fCols[f] || "#94a3b8";
+      const entries = (rMap[f] || []).filter(e => e.seq <= curSeq);
+      if (entries.length) any = true;
+      const chips = entries.length
+        ? entries.map(e => `<span class="token-chip" data-sys="${e.system_id}" style="border-color:${col};${e.removed ? "opacity:0.45;text-decoration:line-through;" : ""}">▲ ${e.system_id}</span>`).join(" ")
+        : `<span style="color:var(--muted)">—</span>`;
+      rRows += `<tr><td><strong style="color:${col}">${f.toUpperCase()}</strong></td><td>${chips}</td></tr>`;
+    }
+    if (any) {
+      histHtml += `<div class="inspector-box"><h4>Ronda ${r}${r === state.round ? " (Actual)" : ""}</h4><table class="token-matrix"><tbody>${rRows}</tbody></table></div>`;
+    }
+  }
+
+  pane.innerHTML = `
+    <div class="inspector-box">
+      <h4><span>Fichas Activas en Tablero (R${state.round})</span>${spotlightFaction ? `<button class="spotlight-btn on" id="clear-spot">Quitar filtro</button>` : ""}</h4>
+      <table class="token-matrix"><tbody>${liveRows}</tbody></table>
+    </div>
+    <div style="font-size:10px;color:var(--muted);text-transform:uppercase;margin:8px 0 4px;">Historial por Ronda</div>
+    ${histHtml || `<div style="color:var(--muted);font-size:11px;">Aún no hay activaciones.</div>`}
+  `;
+
+  pane.querySelectorAll(".token-chip").forEach(el => {
+    el.onclick = () => { selectedSystemId = el.dataset.sys; renderer.focusSystem(selectedSystemId); switchRightTab("inspector"); syncView(); };
+  });
+  const clr = document.getElementById("clear-spot");
+  if (clr) clr.onclick = () => { spotlightFaction = null; syncView(); };
+}
+
+function renderChartsTab(state) {
+  const pane = document.getElementById("tab-charts");
+  if (!state) return;
+  const fCols = store.factionColors;
+  const rounds = Object.keys(store.roundMetrics).map(Number).sort((a, b) => a - b);
+  const factions = Object.keys(state.players).sort();
+
+  const metrics = [
+    ["vp", "PV"],
+    ["fleetVal", "Flota (rec)"],
+    ["econ", "Res+Inf"],
+    ["planets", "Planetas"],
+    ["techs", "Techs"],
+  ];
+
+  const getVal = (m, f) => {
+    const row = m?.[f];
+    if (!row) return 0;
+    if (chartMetric === "econ") return row.res + row.inf;
+    return row[chartMetric] || 0;
+  };
+
+  let maxVal = 1;
+  for (const r of rounds) {
+    for (const f of factions) maxVal = Math.max(maxVal, getVal(store.roundMetrics[r], f));
+  }
+
+  const W = 315, H = 195, padL = 28, padR = 12, padT = 14, padB = 24;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const xFor = i => padL + (rounds.length <= 1 ? plotW * 0.5 : (i / (rounds.length - 1)) * plotW);
+  const yFor = v => padT + plotH - (v / maxVal) * plotH;
+
+  let gridSvg = "";
+  for (let k = 0; k <= 4; k++) {
+    const v = Math.round((maxVal * k) / 4);
+    const y = yFor(v);
+    gridSvg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e2d4a" stroke-dasharray="3,3" />
+      <text x="${padL - 5}" y="${y + 3}" text-anchor="end" fill="#8ea4c4" font-size="9">${v}</text>`;
+  }
+  rounds.forEach((r, i) => {
+    const x = xFor(i);
+    const isCur = r === state.round;
+    gridSvg += `<text x="${x}" y="${H - 6}" text-anchor="middle" fill="${isCur ? "#f5c542" : "#8ea4c4"}" font-size="9.5" font-weight="${isCur ? "800" : "500"}">R${r}</text>`;
+    if (isCur) gridSvg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#f5c542" stroke-opacity="0.45" stroke-dasharray="2,2" />`;
+  });
+
+  let linesSvg = "";
+  for (const f of factions) {
+    const col = fCols[f] || "#fff";
+    const pts = rounds.map((r, i) => `${xFor(i).toFixed(1)},${yFor(getVal(store.roundMetrics[r], f)).toFixed(1)}`).join(" ");
+    linesSvg += `<polyline fill="none" stroke="${col}" stroke-width="2.2" points="${pts}" />`;
+    rounds.forEach((r, i) => {
+      const cx = xFor(i), cy = yFor(getVal(store.roundMetrics[r], f));
+      linesSvg += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.2" fill="${col}" stroke="#050914" stroke-width="1"><title>${f.toUpperCase()} R${r}: ${getVal(store.roundMetrics[r], f)}</title></circle>`;
+    });
+  }
+
+  // Live power comparison bars at current frame
+  const sums = factions.map(f => ({ f, pl: state.players[f], sum: computePlayerSummary(state, f) }))
+    .sort((a, b) => b.pl.vp - a.pl.vp || b.sum.fleetPlasticValue - a.sum.fleetPlasticValue);
+  const maxFleet = Math.max(1, ...sums.map(x => x.sum.fleetPlasticValue));
+
+  const compRows = sums.map(({ f, pl, sum }) => `
+    <tr>
+      <td><strong style="color:${fCols[f]}">${f.toUpperCase()}</strong></td>
+      <td><strong>${pl.vp}</strong></td>
+      <td>${sum.totalRes}/${sum.totalInf}</td>
+      <td>${sum.totalShips} (${sum.fleetPlasticValue}r)</td>
+      <td>${pl.technologies.length}</td>
+    </tr>
+  `).join("");
+
+  pane.innerHTML = `
+    <div class="inspector-box">
+      <h4>Evolución por Ronda</h4>
+      <div class="filter-bar">${metrics.map(([k, lbl]) => `<button class="filter-pill${chartMetric === k ? " on" : ""}" data-m="${k}">${lbl}</button>`).join("")}</div>
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:rgba(5,9,20,0.65);border-radius:6px;border:1px solid var(--border);">
+        ${gridSvg}${linesSvg}
+      </svg>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;font-size:10px;">
+        ${factions.map(f => `<span><span class="faction-dot" style="background:${fCols[f]};width:8px;height:8px;"></span> ${f.toUpperCase()}</span>`).join("")}
+      </div>
+    </div>
+    <div class="inspector-box">
+      <h4>Balance de Poder Actual (R${state.round})</h4>
+      <table class="token-matrix">
+        <thead><tr><th>Facción</th><th>PV</th><th>R/I</th><th>Flota</th><th>Tech</th></tr></thead>
+        <tbody>${compRows}</tbody>
+      </table>
+    </div>
+  `;
+
+  pane.querySelectorAll("[data-m]").forEach(btn => {
+    btn.onclick = () => { chartMetric = btn.dataset.m; renderChartsTab(state); };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Scrubber Ticks, Round Jumps, Frame Navigation
+// ---------------------------------------------------------------------------
+
+function rebuildTimelineChrome() {
+  const scrubber = document.getElementById("scrubber");
+  const maxIdx = Math.max(0, store.length - 1);
+  scrubber.min = 0;
+  scrubber.max = maxIdx;
+
+  // Color-coded story ticks on scrubber bar!
+  const ticksEl = document.getElementById("scrubber-ticks");
+  ticksEl.innerHTML = "";
+  if (maxIdx > 0) {
+    const frag = document.createDocumentFragment();
+    const addTicks = (arr, cls) => {
+      for (const idx of arr) {
+        const d = document.createElement("div");
+        d.className = `tick-mark ${cls}`;
+        d.style.left = `${(idx / maxIdx) * 100}%`;
+        frag.appendChild(d);
+      }
+    };
+    addTicks(store.markers.combat, "combat");
+    addTicks(store.markers.vp, "vp");
+    addTicks(store.markers.diplo, "diplo");
+    addTicks(store.markers.agenda, "agenda");
+    ticksEl.appendChild(frag);
+  }
+
+  // Round jump buttons
+  const jumps = document.getElementById("round-jumps");
+  jumps.innerHTML = "";
+  for (const [r, idx] of [...store.roundFirstIdx.entries()].sort((a, b) => a[0] - b[0])) {
+    const btn = document.createElement("button");
+    btn.className = "round-btn";
+    btn.textContent = `R${r}`;
+    btn.dataset.round = r;
+    btn.onclick = () => { stopPlayback(); goToFrame(idx); };
+    jumps.appendChild(btn);
+  }
+}
+
+function syncView(triggerVfx = false) {
+  if (!currentFrame) return;
+  const st = currentFrame.stateAfter;
+  renderer.setSceneData({
+    state: st,
+    factionColors: store.factionColors,
+    selectedSystemId,
+    spotlightFaction,
+    focusSystems: currentFrame.focusSystems,
+    event: currentFrame.event,
+    triggerVfx,
+  });
+  rebuildHudDom(st);
+  renderTabletopStrip(st);
+  renderLeftSidebar(st);
+  renderLiveStage(currentFrame);
+  renderEventFeed();
+  renderInspector(st);
+  renderDiplomacyTab();
+  renderLlmTab();
+  renderTokensTab(st);
+  renderChartsTab(st);
+  if (matOpenFaction) renderPlayerMat();
+}
+
+function goToFrame(idx, triggerVfx = true) {
+  if (store.length === 0) return;
+  currentIdx = Math.max(0, Math.min(store.length - 1, idx));
+  currentFrame = store.getFrame(currentIdx);
+  const st = currentFrame.stateAfter;
+
+  document.getElementById("scrubber").value = currentIdx;
+  document.getElementById("frame-counter").textContent = `${currentIdx} / ${store.length - 1}`;
+  document.getElementById("current-event-banner").textContent = `#${currentFrame.event.seq} — ${formatEventText(currentFrame.event)}`;
+
+  document.querySelectorAll(".round-btn").forEach(btn => {
+    btn.classList.toggle("active", Number(btn.dataset.round) === st.round);
+  });
+
+  if (autoFollow && currentFrame.focusSystems.length > 0) {
+    renderer.focusSystem(currentFrame.focusSystems[0]);
+  }
+  syncView(triggerVfx);
+}
+
+// ---------------------------------------------------------------------------
+// Log Loading & LIVE Polling
+// ---------------------------------------------------------------------------
+
+function processText(text, resetAll = true) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  const wasAtEnd = store.length === 0 || currentIdx >= store.length - 1;
+  const added = store.ingestLines(lines, resetAll);
+  if (!store.matchHeader || store.length === 0) {
+    if (resetAll) alert("Archivo .jsonl inválido (no se encontró match_header).");
+    return false;
+  }
+  if (!added && !resetAll) return true;
+
+  document.getElementById("empty-drop").classList.add("hidden");
+  document.getElementById("match-title").textContent =
+    `${store.matchHeader.match_id} • Seed ${store.matchHeader.seed} • ${store.matchHeader.num_players}J`;
+  document.getElementById("hdr-vp-goal").textContent = `Meta: ${store.matchHeader.vp_to_win || 10} PV`;
+
+  rebuildTimelineChrome();
+  if (resetAll) {
+    selectedSystemId = null;
+    spotlightFaction = null;
+    goToFrame(liveTimer ? store.length - 1 : 0, false);
+  } else if (wasAtEnd) {
+    goToFrame(store.length - 1, true);
+  } else {
+    document.getElementById("frame-counter").textContent = `${currentIdx} / ${store.length - 1}`;
+  }
+
+  if (liveTimer && store.liveState?.phase === "game_over") stopLiveMode();
+  return true;
+}
+
+async function loadLogUrl(url) {
+  stopPlayback();
+  activeLogUrl = url;
+  const sep = url.includes("?") ? "&" : "?";
+  const resp = await fetch(`${url}${sep}_t=${Date.now()}`, { cache: "no-store" });
+  if (resp.ok) processText(await resp.text(), true);
+}
+
+async function pollLiveLog() {
+  if (!activeLogUrl) return;
+  try {
+    const sep = activeLogUrl.includes("?") ? "&" : "?";
+    const resp = await fetch(`${activeLogUrl}${sep}_t=${Date.now()}`, { cache: "no-store" });
+    if (!resp.ok) return;
+    const text = await resp.text();
+    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (lines.length > store.lastLoadedLineCount) {
+      processText(text, store.lastLoadedLineCount === 0);
+    }
+  } catch (err) {
+    console.warn("Live poll error:", err);
+  }
+}
+
+function startLiveMode() {
+  if (!activeLogUrl) {
+    alert("El modo LIVE requiere cargar una partida servida desde `tibench view`.");
+    return;
+  }
+  stopPlayback();
+  const btn = document.getElementById("btn-live");
+  btn.classList.add("live-on");
+  btn.textContent = "🔴 LIVE";
+  pollLiveLog();
+  if (!liveTimer) liveTimer = setInterval(pollLiveLog, 1500);
+}
+
+function stopLiveMode() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  const btn = document.getElementById("btn-live");
+  btn.classList.remove("live-on");
+  btn.textContent = "⚪ LIVE";
+}
+
+function stopPlayback() {
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  document.getElementById("btn-play").textContent = "▶ Play";
+}
+
+function togglePlayback() {
+  if (playTimer) { stopPlayback(); return; }
+  if (currentIdx >= store.length - 1) goToFrame(0, false);
+  const ms = Number(document.getElementById("speed-select").value);
+  document.getElementById("btn-play").textContent = "⏸ Pausa";
+  playTimer = setInterval(() => {
+    if (currentIdx >= store.length - 1) { stopPlayback(); return; }
+    goToFrame(currentIdx + 1, true);
+  }, ms);
+}
+
+function jumpMarker(list, dir = 1) {
+  stopPlayback();
+  if (dir > 0) {
+    const nxt = list.find(i => i > currentIdx);
+    if (nxt !== undefined) goToFrame(nxt, true);
+  } else {
+    for (let k = list.length - 1; k >= 0; k--) {
+      if (list[k] < currentIdx) { goToFrame(list[k], true); return; }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap & Event Bindings
+// ---------------------------------------------------------------------------
+
+async function populateLogPicker() {
+  try {
+    const resp = await fetch("/api/logs", { cache: "no-store" });
+    if (!resp.ok) return;
+    const logs = await resp.json();
+    if (!Array.isArray(logs) || logs.length === 0) return;
+    const sel = document.getElementById("log-picker");
+    sel.style.display = "inline-block";
+    for (const item of logs) {
+      const opt = document.createElement("option");
+      opt.value = item.url;
+      const kb = Math.round((item.size || 0) / 1024);
+      opt.textContent = `${item.name} (${kb} KB)`;
+      sel.appendChild(opt);
+    }
+    sel.onchange = () => {
+      if (sel.value) loadLogUrl(sel.value);
+    };
+  } catch {
+    // Offline / static file server without /api/logs
+  }
+}
+
+async function main() {
+  const canvas = document.getElementById("gl-canvas");
+  renderer = new GalaxyRenderer3D(canvas, {
+    onSelectSystem: sid => {
+      selectedSystemId = sid;
+      switchRightTab("inspector");
+      if (currentFrame) renderInspector(currentFrame.stateAfter);
+    },
+    onHoverSystem: sid => renderHoverCard(sid),
+    onFrameHud: perf => updateHudPositions(perf),
+  });
+  await renderer.init();
+
+  // Camera presets
+  document.querySelectorAll("[data-cam]").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll("[data-cam]").forEach(b => b.classList.remove("active-toggle"));
+      btn.classList.add("active-toggle");
+      renderer.setCameraPreset(btn.dataset.cam);
+    };
+  });
+
+  document.getElementById("btn-autofollow").onclick = e => {
+    autoFollow = !autoFollow;
+    e.currentTarget.classList.toggle("active-toggle", autoFollow);
+  };
+
+  // Visual layer toggles
+  const bindToggle = (id, fn) => {
+    document.getElementById(id).onclick = e => {
+      const on = e.currentTarget.classList.toggle("active-toggle");
+      fn(on);
+      if (currentFrame) syncView(false);
+    };
+  };
+  bindToggle("toggle-labels", on => (hudOptions.labels = on));
+  bindToggle("toggle-fleets", on => (hudOptions.fleets = on));
+  bindToggle("toggle-borders", on => (renderer.layers.borders = on));
+  bindToggle("toggle-arcs", on => (renderer.layers.arcs = on));
+  bindToggle("toggle-pds", on => (renderer.layers.pdsRange = on));
+  bindToggle("toggle-seats", on => (renderer.layers.seats = on));
+
+  // Zen mode
+  document.getElementById("btn-zen").onclick = e => {
+    const zen = document.getElementById("main-grid").classList.toggle("zen-mode");
+    e.currentTarget.classList.toggle("active-toggle", zen);
+  };
+
+  // Tabs
+  document.querySelectorAll(".tab").forEach(tab => {
+    tab.onclick = () => switchRightTab(tab.dataset.tab);
+  });
+
+  // Modal close
+  document.getElementById("btn-close-mat").onclick = closePlayerMat;
+  document.getElementById("mat-modal").onclick = e => {
+    if (e.target.id === "mat-modal") closePlayerMat();
+  };
+
+  // Timeline controls
+  document.getElementById("btn-prev").onclick = () => { stopPlayback(); goToFrame(currentIdx - 1, false); };
+  document.getElementById("btn-next").onclick = () => { stopPlayback(); goToFrame(currentIdx + 1, true); };
+  document.getElementById("btn-play").onclick = togglePlayback;
+  document.getElementById("scrubber").oninput = e => { stopPlayback(); goToFrame(Number(e.target.value), false); };
+  document.getElementById("speed-select").onchange = () => { if (playTimer) { stopPlayback(); togglePlayback(); } };
+  document.getElementById("btn-prev-combat").onclick = () => jumpMarker(store.markers.combat, -1);
+  document.getElementById("btn-next-combat").onclick = () => jumpMarker(store.markers.combat, 1);
+  document.getElementById("btn-next-vp").onclick = () => jumpMarker(store.markers.vp, 1);
+  document.getElementById("btn-next-diplo").onclick = () => jumpMarker(store.markers.diplo, 1);
+
+  document.getElementById("btn-live").onclick = () => {
+    if (liveTimer) stopLiveMode();
+    else startLiveMode();
+  };
+
+  // File load & drag-drop
+  document.getElementById("file-input").onchange = async e => {
+    const file = e.target.files[0];
+    if (file) processText(await file.text(), true);
+  };
+  window.addEventListener("dragover", e => e.preventDefault());
+  window.addEventListener("drop", async e => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (file) processText(await file.text(), true);
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", e => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.key === "Escape") closePlayerMat();
+    else if (e.key === "ArrowRight") { stopPlayback(); goToFrame(currentIdx + 1, true); }
+    else if (e.key === "ArrowLeft") { stopPlayback(); goToFrame(currentIdx - 1, false); }
+    else if (e.key === " ") { e.preventDefault(); togglePlayback(); }
+    else if (e.key === "z" || e.key === "Z") document.getElementById("btn-zen").click();
+    else if (e.key === "1") renderer.setCameraPreset("table");
+    else if (e.key === "2") renderer.setCameraPreset("top");
+    else if (e.key === "3") renderer.setCameraPreset("cinematic");
+    else if (e.key === "4") renderer.setCameraPreset("mecatol");
+  });
+
+  await populateLogPicker();
+
+  // Auto-load ?log=... query parameter (supports &live=1)
+  const params = new URLSearchParams(window.location.search);
+  const logUrl = params.get("log");
+  const wantLive = params.get("live") === "1" || params.get("live") === "true";
+  if (logUrl) {
+    activeLogUrl = logUrl;
+    const picker = document.getElementById("log-picker");
+    if (picker) picker.value = logUrl;
+    if (wantLive) startLiveMode();
+    else await loadLogUrl(logUrl);
+  }
+}
+
+main().catch(err => {
+  console.error("Failed to initialize 3D tabletop viewer:", err);
+  alert("Error inicializando el visualizador 3D: " + err.message);
+});

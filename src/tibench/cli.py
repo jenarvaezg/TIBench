@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import functools
 import http.server
 import json
 import os
@@ -173,6 +172,55 @@ def cmd_tournament(args: argparse.Namespace) -> int:
     return 0
 
 
+def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandler]:
+    class ViewerHTTPHandler(http.server.SimpleHTTPRequestHandler):
+        extensions_map = {
+            **http.server.SimpleHTTPRequestHandler.extensions_map,
+            ".js": "application/javascript; charset=utf-8",
+            ".mjs": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".wasm": "application/wasm",
+            ".jsonl": "application/x-ndjson; charset=utf-8",
+        }
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(root), **kwargs)
+
+        def end_headers(self) -> None:
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0] == "/api/logs":
+                logs_dir = root / "logs"
+                items: list[dict[str, object]] = []
+                if logs_dir.is_dir():
+                    files = sorted(
+                        logs_dir.rglob("*.jsonl"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    for fp in files:
+                        rel = fp.relative_to(root).as_posix()
+                        items.append(
+                            {
+                                "name": fp.relative_to(logs_dir).as_posix(),
+                                "url": f"/{rel}",
+                                "size": fp.stat().st_size,
+                            }
+                        )
+                body = json.dumps(items).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+    return ViewerHTTPHandler
+
+
 def cmd_view(args: argparse.Namespace) -> int:
     root = Path(__file__).resolve().parents[2]
     viewer_dir = root / "viewer"
@@ -180,8 +228,8 @@ def cmd_view(args: argparse.Namespace) -> int:
         print(f"Error: viewer directory not found at {viewer_dir}", file=sys.stderr)
         return 1
 
-    # Serve project root so both /viewer/index.html and /logs/*.jsonl are accessible
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
+    # Serve project root so both /viewer/index.html, /viewer/wasm/*.wasm and /logs/*.jsonl are accessible
+    handler = _make_viewer_handler(root)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
 
     query = ""
