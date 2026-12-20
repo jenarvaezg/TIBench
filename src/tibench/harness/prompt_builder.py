@@ -110,10 +110,48 @@ def build_static_system_prompt(
     )
 
 
+_SC_SHORT: dict[str, str] = {
+    "leadership": "lead",
+    "diplomacy": "dip",
+    "politics": "pol",
+    "construction": "con",
+    "trade": "trd",
+    "warfare": "war",
+    "technology": "tec",
+    "imperial": "imp",
+}
+
+
+def _format_live_table_standings(state: AuthoritativeState) -> str:
+    """Ultra-compact (~60 tokens in 6P) real-time public scoreboard sorted by VP descending.
+
+    Contains ONLY official TI4 public table information (never private card/secret IDs):
+    VP, TG, Commodities, T/F/S command tokens, action-card & secret hand counts,
+    strategy card status (`*` = exhausted), passed flag, and face-up Support for the Throne.
+    """
+    parts: list[str] = []
+    for fid, pl in sorted(state.players.items(), key=lambda kv: (-kv[1].vp, kv[0].value)):
+        sc_str = ",".join(
+            f"{_SC_SHORT.get(c.value, c.value)}{'*' if c in pl.exhausted_strategy_cards else ''}"
+            for c in pl.strategy_cards
+        )
+        sup = f",sup=[{','.join(s.value for s in pl.support_from)}]" if pl.support_from else ""
+        pass_tag = ",PASS" if pl.passed else ""
+        parts.append(
+            f"{fid.value}:{pl.vp}VP,{pl.trade_goods}TG,{pl.commodities}Cm,"
+            f"T{pl.tactic_tokens}/F{pl.fleet_tokens}/S{pl.strategy_tokens},"
+            f"ac{len(pl.action_cards)},sec{len(pl.secret_objectives)},"
+            f"sc=[{sc_str}]{sup}{pass_tag}"
+        )
+    return " | ".join(parts)
+
+
 def _format_compact_board(state: AuthoritativeState) -> str:
-    """Ultra-compact, deterministic, privacy-safe public board & standings."""
+    """Ultra-compact, deterministic, privacy-safe public board & round-start standings (with public techs)."""
     standings = " ".join(
-        f"{fid.value}:{pl.vp}VP,{pl.trade_goods}TG,{pl.commodities}Cm,t{len(pl.technologies)},sc=[{','.join(c.value for c in pl.strategy_cards)}]"
+        f"{fid.value}:{pl.vp}VP,{pl.trade_goods}TG,{pl.commodities}Cm,"
+        f"sc=[{','.join(c.value for c in pl.strategy_cards)}],"
+        f"tech=[{','.join(pl.technologies)}]"
         for fid, pl in sorted(state.players.items(), key=lambda kv: kv[0].value)
     )
     header = (
@@ -636,23 +674,41 @@ class ThreeBlockPromptBuilder:
         else:
             compact_domain = legal_dom
 
+        compact_you = dict(view["you"])
+        if compact_you.get("action_cards"):
+            compact_you["action_cards"] = [
+                {
+                    "id": ac["id"],
+                    "t": ac["timing"],
+                    "d": (ac.get("desc") or "")[:68],
+                }
+                for ac in compact_you["action_cards"]
+            ]
+
+        compact_pub_objs: list[dict[str, Any]] = []
+        for o in view["public_objectives"]:
+            scored_by = o.get("scored_by", [])
+            you_scored = self.faction.value in scored_by
+            entry: dict[str, Any] = {
+                "id": o["id"],
+                "vp": o["vp"],
+                "scorable": o["scorable_now_by_you"],
+                "you_scored": you_scored,
+            }
+            if not you_scored:
+                entry["desc"] = o["description"]
+            if scored_by:
+                entry["scored_by"] = scored_by
+            compact_pub_objs.append(entry)
+
         dyn_payload: dict[str, Any] = {
             "round": state.round,
             "phase": state.phase.value,
             "speaker": state.speaker.value,
             "custodians_claimed": state.custodians_claimed,
-            "you": view["you"],
-            "public_objectives": [
-                {
-                    "id": o["id"],
-                    "vp": o["vp"],
-                    "desc": o["description"],
-                    "scorable_now": o["scorable_now_by_you"],
-                    "you_scored": self.faction.value in o.get("scored_by", []),
-                    "scored_by": o.get("scored_by", []),
-                }
-                for o in view["public_objectives"]
-            ],
+            "table_live": _format_live_table_standings(state),
+            "you": compact_you,
+            "public_objectives": compact_pub_objs,
             "legal_domain": compact_domain,
         }
         if visible_msgs:
