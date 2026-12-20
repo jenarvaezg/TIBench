@@ -312,3 +312,87 @@ def test_every_generated_closed_option_is_100_percent_engine_legal() -> None:
     assert tested_by_kind.get("produce_units", 0) >= 2
     assert tested_by_kind.get("resolve_secondary", 0) >= 4
 
+
+def test_prompt_richness_empire_summary_agendas_and_partner_balances() -> None:
+    """Verify Block 3 includes objective descriptions, empire_summary, agenda text, and exact partner balances."""
+    from tibench.engine import ProposeTransactionAction, TradeBundle
+    from tibench.rules import Phase
+
+    eng = GameEngine.create("rich_prompt", seed=42, num_players=4)
+    st = eng.state
+    for pl in st.players.values():
+        pl.action_cards = []
+    # Finish strategy phase
+    cards = list(StrategyCardId)
+    i = 0
+    while st.phase == Phase.STRATEGY:
+        d = eng.get_pending_decision()
+        assert d is not None
+        assert eng.step(d.player_id, SelectStrategyCardAction(card_id=cards[i])).ok
+        i += 1
+
+    # 1. action_turn Block 3: objective descriptions, empire_summary, compact activatable_systems (home last)
+    st.active_player_idx = st.turn_order.index(FactionId.HACAN)
+    d_act = eng.get_pending_decision()
+    assert d_act is not None and d_act.kind == "action_turn"
+    builder = ThreeBlockPromptBuilder(FactionId.HACAN, st)
+    blocks_act = builder.build_blocks(st, d_act)
+    assert '"empire_summary":' in blocks_act.dynamic_prompt
+    assert '"desc":' in blocks_act.dynamic_prompt
+    # Hacan's own adjacent slice ('36', '37') must appear before 'home_hacan'
+    idx_36 = blocks_act.dynamic_prompt.find("'36'")
+    idx_home = blocks_act.dynamic_prompt.find("'home_hacan'")
+    assert idx_36 != -1 and idx_home != -1 and idx_36 < idx_home
+
+    # 2. respond_transaction Block 3: exact partner TG/commodities & Arbiters flag
+    st.players[FactionId.HACAN].trade_goods = 3
+    st.players[FactionId.SOL].commodities = 2
+    assert eng.step(
+        FactionId.HACAN,
+        ProposeTransactionAction(
+            target_player=FactionId.SOL,
+            offer=TradeBundle(trade_goods=1),
+            request=TradeBundle(commodities=1),
+        ),
+    ).ok
+    d_tx = eng.get_pending_decision()
+    assert d_tx is not None and d_tx.kind == "respond_transaction"
+    sol_builder = ThreeBlockPromptBuilder(FactionId.SOL, st)
+    blocks_tx = sol_builder.build_blocks(st, d_tx)
+    assert "partner_trade_goods" in blocks_tx.dynamic_prompt
+    assert "action_cards allowed=True" in blocks_tx.dynamic_prompt
+
+    # 3. agenda_debate & vote_agenda Block 3: include agenda description and 0-influence guard
+    st.pending_transaction = None
+    st.custodians_claimed = True
+    st.phase = Phase.AGENDA
+    st.agenda_remaining_in_phase = 1
+    st.agenda_deck = ["mutiny"]
+    eng._reveal_next_agenda()
+    d_deb = eng.get_pending_decision()
+    assert d_deb is not None and d_deb.kind == "negotiation_window"
+    deb_builder = ThreeBlockPromptBuilder(d_deb.player_id, st)
+    blocks_deb = deb_builder.build_blocks(st, d_deb)
+    assert "AGENDA DEBATE on [mutiny]" in blocks_deb.dynamic_prompt
+    assert "BALANCES:" in blocks_deb.dynamic_prompt
+
+    # Drain debate and check vote_agenda with 0 ready influence
+    from tibench.engine import EndNegotiationAction
+
+    while (d := eng.get_pending_decision()) is not None and d.kind == "negotiation_window":
+        assert eng.step(d.player_id, EndNegotiationAction()).ok
+    d_vote = eng.get_pending_decision()
+    assert d_vote is not None and d_vote.kind == "vote_agenda"
+    # Exhaust all voter's planets to test 0-influence guard
+    for s in st.systems.values():
+        for p in s.planets:
+            if p.owner == d_vote.player_id:
+                p.exhausted = True
+    d_vote_0 = eng.get_pending_decision()
+    assert d_vote_0 is not None
+    v_builder = ThreeBlockPromptBuilder(d_vote_0.player_id, st)
+    blocks_v0 = v_builder.build_blocks(st, d_vote_0)
+    assert "Agenda [mutiny]:" in blocks_v0.dynamic_prompt
+    assert "you CANNOT cast votes" in blocks_v0.dynamic_prompt
+
+
