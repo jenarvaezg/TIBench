@@ -750,6 +750,20 @@ class GameEngine:
         else:
             valid_recips = [f for f in self.state.players if f != player_id]
 
+        cleaned_content = action.content.strip()
+        # Reject duplicate identical messages sent by the same player in the same negotiation window
+        if any(
+            m.window_id == self.state.diplomacy_window_id
+            and m.sender == player_id
+            and m.content.strip().lower() == cleaned_content.lower()
+            for m in self.state.diplomacy_messages[-12:]
+        ):
+            return self._fail(
+                "DUPLICATE_MESSAGE",
+                "You already sent this exact message in this negotiation window.",
+                hint="Either propose a binding deal or finish/proceed with your turn instead of repeating yourself.",
+            )
+
         msg = DiplomacyMessage(
             seq=self.state.event_seq + 1,
             round=self.state.round,
@@ -758,7 +772,7 @@ class GameEngine:
             channel=action.channel,
             sender=player_id,
             recipients=valid_recips,
-            content=action.content.strip(),
+            content=cleaned_content,
         )
         self._emit("DIPLOMACY_MESSAGE_SENT", player_id, {"message": msg.model_dump(mode="json")})
         return self._ok()

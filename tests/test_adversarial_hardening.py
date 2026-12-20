@@ -498,3 +498,43 @@ def test_engine_rejects_empty_zero_for_zero_transactions_and_counter_offers() ->
         ),
     )
     assert not r_bad_co.ok and r_bad_co.error is not None and r_bad_co.error.error == "EMPTY_TRANSACTION"
+
+
+def test_home_dock_skip_move_first_duplicate_chat_blocked_and_no_stale_opt_hints() -> None:
+    from tibench.engine import MoveShipsAction, SendMessageAction
+    from tibench.engine.models import PendingDecision
+
+    eng = GameEngine.create("live_log_fixes", seed=77, num_players=6)
+    st = eng.state
+    st.phase = Phase.ACTION
+    st.turn_order = list(st.players.keys())
+    st.active_player_idx = 0
+
+    # 1. Duplicate message in same window rejected
+    r1 = eng.step(FactionId.SOL, SendMessageAction(channel="public", content="Trade commodities?"))
+    assert r1.ok
+    r2 = eng.step(FactionId.SOL, SendMessageAction(channel="public", content="Trade commodities?"))
+    assert not r2.ok and r2.error is not None and r2.error.error == "DUPLICATE_MESSAGE"
+
+    # 2. Activating peaceful Home Space Dock puts Skip movement FIRST (OPT_0) so frontier fleets stay forward!
+    st.systems["18_mecatol"].get_fleet(FactionId.SOL).units[UnitType.CRUISER] = 1
+    st.tactical = TacticalContext(
+        active_player=FactionId.SOL, target_system="home_sol", stage="movement", awaiting_move=True
+    )
+    mv_dec = PendingDecision(
+        decision_id="mv_home", kind="move_ships", player_id=FactionId.SOL, context={"target_system": "home_sol"}
+    )
+    mv_opts = build_closed_options(st, mv_dec)
+    assert mv_opts is not None and isinstance(mv_opts[0].action, MoveShipsAction)
+    assert mv_opts[0].action.moves == []
+
+    # 3. negotiation_window prompt guide must NEVER reference literal OPT_X or nonexistent OPT_1 when only OPT_0 exists
+    for pl in st.players.values():
+        pl.trade_goods = 0
+        pl.commodities = 0
+    neg_dec = PendingDecision(
+        decision_id="neg_1", kind="negotiation_window", player_id=FactionId.SOL, context={"reason": "round_diplomacy"}
+    )
+    b = ThreeBlockPromptBuilder(FactionId.SOL, st).build_blocks(st, neg_dec)
+    assert "OPT_X" not in b.dynamic_prompt
+    assert "OPT_1" not in b.dynamic_prompt

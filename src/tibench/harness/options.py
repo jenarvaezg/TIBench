@@ -307,6 +307,14 @@ def _build_move_ships_options(
 
     opts: list[ClosedOption] = []
     seen: set[str] = set()
+    has_friendly_dock = any(
+        p.owner == pid and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in target_sys.planets
+    )
+    unowned_or_enemy_planets = [p for p in target_sys.planets if p.owner != pid]
+    enemy_ships_here = any(
+        other != pid and fl.total_ships() > 0 for other, fl in target_sys.space_units.items()
+    )
+    is_peaceful_dock_production = has_friendly_dock and not unowned_or_enemy_planets and not enemy_ships_here
 
     def add_moves(moves: list[UnitMove], *, max_opts: int = 8) -> None:
         if not moves or len(opts) >= max_opts:
@@ -333,6 +341,19 @@ def _build_move_ships_options(
         )
         return opts
 
+    # When activating an uncontested friendly Space Dock (e.g. Home System to build ships),
+    # put Skip movement FIRST so players don't accidentally recall frontier fleets back home!
+    if is_peaceful_dock_production:
+        skip_act = MoveShipsAction(moves=[])
+        seen.add(_canonical_action_key(skip_act))
+        opts.append(
+            ClosedOption(
+                option_id="OPT_0",
+                label="Skip movement (keep frontier fleets forward and proceed to Produce Units at Space Dock)",
+                action=skip_act,
+            )
+        )
+
     # Prioritize stronger fleets and Home System first (never let alphabetical tile IDs truncate Home fleets!)
     sources = sorted(
         sources,
@@ -343,10 +364,6 @@ def _build_move_ships_options(
         reverse=True,
     )
 
-    unowned_or_enemy_planets = [p for p in target_sys.planets if p.owner != pid]
-    enemy_ships_here = any(
-        other != pid and fl.total_ships() > 0 for other, fl in target_sys.space_units.items()
-    )
     enemy_inf = sum(p.unit_count(UnitType.INFANTRY) for p in unowned_or_enemy_planets)
     base_need_inf = max(len(unowned_or_enemy_planets), enemy_inf + 2) if enemy_inf > 0 else max(1, len(unowned_or_enemy_planets))
     if not unowned_or_enemy_planets:
@@ -420,14 +437,15 @@ def _build_move_ships_options(
         if len(combined) >= 2:
             add_moves(combined, max_opts=9)
 
-    # Always append Skip movement LAST (eliminates OPT_0 positional bias on tactical activations!)
-    opts.append(
-        ClosedOption(
-            option_id=f"OPT_{len(opts)}",
-            label="Skip movement (move 0 ships — e.g. only producing at Space Dock here)",
-            action=MoveShipsAction(moves=[]),
+    # Append Skip movement LAST on expansion/combat activations (already OPT_0 on peaceful dock activations!)
+    if not is_peaceful_dock_production:
+        opts.append(
+            ClosedOption(
+                option_id=f"OPT_{len(opts)}",
+                label="Skip movement (move 0 ships — e.g. only producing at Space Dock here)",
+                action=MoveShipsAction(moves=[]),
+            )
         )
-    )
     return opts
 
 

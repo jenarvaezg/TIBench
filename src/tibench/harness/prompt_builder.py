@@ -283,20 +283,27 @@ def _decision_call_guide(
     k = decision.kind
     if closed_options is not None:
         opt_lines = [f"  {o.option_id}: {o.label}" for o in closed_options]
+        first_opt = closed_options[0].option_id
         if k == "negotiation_window" and not already_messaged:
-            header = 'NEGOTIATION OPTIONS (call `send_message` first to speak, OR `choose_option({"option_id": "OPT_X"})` for an instant deal/finish):'
+            header = f'NEGOTIATION OPTIONS (call `send_message` first to speak, OR `choose_option({{"option_id": "{first_opt}"}})` for an option below):'
         else:
-            header = 'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({"option_id": "OPT_X"})):'
+            header = f'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({{"option_id": "{first_opt}"}}) or another ID below):'
         lines = [header, *opt_lines]
         if k == "select_strategy_card":
             lines.append(
-                'IMPORTANT: Call `choose_option({"option_id": "OPT_X"})` to pick your card (do NOT call `play_strategy_card`, which is only for Action Phase).'
+                f'IMPORTANT: Call `choose_option({{"option_id": "{first_opt}"}})` (or another listed ID) to pick your card (do NOT call `play_strategy_card`).'
+            )
+        elif k == "play_reactive":
+            pass_id = closed_options[-1].option_id
+            lines.append(
+                f'IMPORTANT: To decline/pass this reactive window, call `choose_option({{"option_id": "{pass_id}"}})` — do NOT call `pass_turn`! '
+                "Save Sabotage for high-value threats, not minor cards."
             )
         elif k == "respond_transaction":
             tx = decision.context["transaction"]
             if tx.get("counter_count", 0) < 1:
                 lines.append(
-                    f"OR make 1 counter-offer via `respond_transaction` strictly within balances: "
+                    f"OR make 1 counter-offer via `respond_transaction` strictly within balances (must include `decision: 'counter_offer'` and >=1 item): "
                     f"you have {legal_domain.get('your_trade_goods', 0)} TG / {legal_domain.get('your_commodities', 0)} Comm; "
                     f"{legal_domain.get('partner_faction')} has {legal_domain.get('partner_trade_goods', 0)} TG / {legal_domain.get('partner_commodities', 0)} Comm; "
                     f"action_cards allowed={legal_domain.get('can_trade_action_cards', False)}."
@@ -323,35 +330,38 @@ def _decision_call_guide(
             reason = legal_domain.get("reason", "diplomacy")
             leader = legal_domain.get("vp_leader", {})
             partners = legal_domain.get("eligible_transaction_partners", [])
+            finish_id = closed_options[-1].option_id
+            has_quick_deals = len(closed_options) > 1
+            deal_hint = f"pick a quick deal (`OPT_0`..`OPT_{len(closed_options) - 2}`) or " if has_quick_deals else ""
             p_bal = ", ".join(
                 f"{p['faction']}({p['trade_goods']}TG,{p['commodities']}Cm,{p['vp']}VP)"
                 for p in partners
             ) or "none"
             lines.append(
-                f"BALANCES: You={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
-                f"Eligible partners: {p_bal} | Action cards tradeable ONLY if Hacan is involved."
+                f"BALANCES: You ({decision.player_id.value})={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
+                f"Eligible partners: {p_bal} | Action cards tradeable ONLY if Hacan is involved. "
+                f"Never address yourself (`{decision.player_id.value}`) or repeat prior messages verbatim."
             )
             if already_messaged:
                 lines.append(
-                    "Message sent! Now either propose a binding deal (`choose_option` OPT_1+ or `propose_transaction`), "
-                    "or call `choose_option` OPT_0 to finish your negotiation turn."
+                    f"Message sent! Now either {deal_hint}propose a non-empty `propose_transaction`, "
+                    f'or call `choose_option({{"option_id": "{finish_id}"}})` to finish your negotiation turn.'
                 )
             elif reason == "trade_refresh":
                 lines.append(
                     "TRADE NEGOTIATION: Fresh commodities are worthless until traded to become Trade Goods! "
-                    "You may speak first (`send_message` public/private) OR pick an instant binding wash (`choose_option` OPT_1+), or OPT_0 to stay silent."
+                    f'You may speak first (`send_message`), {deal_hint}propose a non-empty deal, or `choose_option({{"option_id": "{finish_id}"}})` to stay silent.'
                 )
             elif reason == "agenda_debate":
                 adesc = legal_domain.get("agenda_description") or ""
                 lines.append(
-                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}] ({adesc}): Before voting begins, lobby allies or negotiate votes via "
-                    '`send_message({"channel": "public", "content": "..."})` (or private to 1 rival), propose a vote deal (OPT_1+), or OPT_0 to proceed to voting.'
+                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}] ({adesc}): Before voting begins, lobby allies via "
+                    f'`send_message({{"channel": "public", "content": "..."}})`, {deal_hint}or `choose_option({{"option_id": "{finish_id}"}})` to proceed to voting.'
                 )
             else:
                 lines.append(
                     f"DIPLOMACY WINDOW (VP leader: {leader.get('faction')} at {leader.get('vp')} VP): "
-                    'You may send 1 short strategic message via `send_message({"channel": "public"|"private", "recipients": [...], "content": "..."})` '
-                    "(e.g. warn against the VP leader or ask for a border truce), propose a deal (`OPT_1+`), or OPT_0 to stay silent."
+                    f'You may send 1 short original message via `send_message`, {deal_hint}or `choose_option({{"option_id": "{finish_id}"}})` to stay silent.'
                 )
         return "\n".join(lines)
 
