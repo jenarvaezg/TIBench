@@ -1,0 +1,432 @@
+"""Pure, read-only legal-domain computation for every PendingDecision (Variant B foundation)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from tibench.engine.combat import get_valid_retreat_systems
+from tibench.engine.map_gen import (
+    can_ship_reach,
+    count_player_plastic,
+    get_neighbors,
+    hex_distance,
+)
+from tibench.engine.models import AuthoritativeState, PendingDecision
+from tibench.engine.objectives import (
+    available_tech_specialties,
+    can_score_objective,
+    controlled_planets,
+    ready_influence,
+    ready_resources,
+)
+from tibench.rules.cards import ACTION_CARDS, OBJECTIVES
+from tibench.rules.factions import FACTIONS
+from tibench.rules.techs import TECHNOLOGIES, can_research_tech
+from tibench.rules.types import (
+    NON_FIGHTER_SHIPS,
+    FactionId,
+    ObjectiveStage,
+    StrategyCardId,
+    TimingWindow,
+    UnitType,
+)
+from tibench.rules.units import BASE_UNIT_SPECS, get_unit_spec
+
+
+def _fleet_supply_limit(state: AuthoritativeState, faction: FactionId) -> int:
+    pl = state.players[faction]
+    return pl.fleet_tokens + (2 if faction == FactionId.BARONY else 0)
+
+
+def compute_reachable_sources(
+    state: AuthoritativeState,
+    faction: FactionId,
+    target_system: str,
+    flank_speed: bool = False,
+) -> dict[str, Any]:
+    """Compute exact unlocked source systems, reachable ships, pickable infantry, and fleet supply room."""
+    pl = state.players[faction]
+    techs = set(pl.technologies)
+    has_gd = "gravity_drive" in techs
+    move_bonus = 1 if flank_speed else 0
+
+    target_sys = state.systems[target_system]
+    existing_fl = target_sys.space_units.get(faction)
+    existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+    fleet_limit = _fleet_supply_limit(state, faction)
+    fleet_room = max(0, fleet_limit - existing_nf)
+
+    sources: list[dict[str, Any]] = []
+    for sid in sorted(state.systems.keys()):
+        if sid == target_system:
+            continue
+        sys = state.systems[sid]
+        if faction in sys.command_tokens:
+            continue
+        fl = sys.space_units.get(faction)
+        if fl is None or fl.total_non_fighter_ships() == 0:
+            continue
+
+        reachable_ships: dict[str, dict[str, Any]] = {}
+        any_capacity = 0
+        for utype, cnt in sorted(fl.units.items(), key=lambda kv: kv[0].value):
+            if utype not in NON_FIGHTER_SHIPS or cnt <= 0:
+                continue
+            spec = get_unit_spec(utype, faction, techs)
+            base_mv = spec.move + move_bonus
+            ok, rifts = can_ship_reach(state, faction, sid, target_system, base_mv)
+            needs_gd = False
+            if not ok and has_gd:
+                ok_gd, rifts_gd = can_ship_reach(state, faction, sid, target_system, base_mv + 1)
+                if ok_gd:
+                    ok = True
+                    rifts = rifts_gd
+                    needs_gd = True
+            if ok:
+                max_movable = 1 if needs_gd else cnt
+                reachable_ships[utype.value] = {
+                    "max_count": max_movable,
+                    "capacity": spec.capacity,
+                    "needs_gravity_drive": needs_gd,
+                    "gravity_rifts": rifts,
+                }
+                any_capacity += spec.capacity * max_movable
+
+        if not reachable_ships:
+            continue
+
+        pickable_infantry = {
+            p.planet_id: p.unit_count(UnitType.INFANTRY)
+            for p in sys.planets
+            if p.owner == faction and p.unit_count(UnitType.INFANTRY) > 0
+        }
+        sources.append(
+            {
+                "from_system": sid,
+                "reachable_ships": reachable_ships,
+                "fighters_in_space": fl.count(UnitType.FIGHTER),
+                "infantry_in_space": fl.count(UnitType.INFANTRY),
+                "pickable_infantry": pickable_infantry,
+                "max_possible_capacity": any_capacity,
+            }
+        )
+
+    return {
+        "target_system": target_system,
+        "flank_speed_active": flank_speed,
+        "gravity_drive_available": has_gd,
+        "fleet_supply_limit": fleet_limit,
+        "existing_non_fighters_at_target": existing_nf,
+        "remaining_fleet_supply_room": fleet_room,
+        "reachable_sources": sources,
+    }
+
+
+def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -> list[dict[str, Any]]:
+    """Return all unactivated systems where `faction` has reachable ships or a friendly Space Dock."""
+    pl = state.players[faction]
+    if pl.tactic_tokens < 1:
+        return []
+    home_coords = state.systems[FACTIONS[faction].home_system_id].coords
+    flank_possible = "flank_speed" in pl.action_cards
+    results: list[dict[str, Any]] = []
+    for sid in sorted(state.systems.keys()):
+        sys = state.systems[sid]
+        if faction in sys.command_tokens:
+            continue
+        has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets)
+        reach = compute_reachable_sources(state, faction, sid, flank_speed=flank_possible)
+        if not has_dock and not reach["reachable_sources"]:
+            continue
+        enemy_ships = sum(
+            fl.total_ships() for f, fl in sys.space_units.items() if f != faction
+        )
+        max_cap = sum(s["max_possible_capacity"] for s in reach["reachable_sources"])
+        can_carry_inf = any(
+            s["max_possible_capacity"] > 0 and (s["infantry_in_space"] > 0 or bool(s["pickable_infantry"]))
+            for s in reach["reachable_sources"]
+        )
+        unowned_cnt = sum(1 for p in sys.planets if p.owner is None)
+        results.append(
+            {
+                "system_id": sid,
+                "distance_from_home": hex_distance(sys.coords, home_coords),
+                "distance_to_mecatol": hex_distance(sys.coords, (0, 0)),
+                "unowned_planets": unowned_cnt,
+                "has_friendly_dock": has_dock,
+                "reachable_source_count": len(reach["reachable_sources"]),
+                "max_reachable_capacity": max_cap,
+                "can_carry_infantry": can_carry_inf,
+                "enemy_ships": enemy_ships,
+                "planets": [
+                    {
+                        "planet_id": p.planet_id,
+                        "res": p.resources,
+                        "inf": p.influence,
+                        "owner": p.owner.value if p.owner else None,
+                        "infantry": p.unit_count(UnitType.INFANTRY),
+                        "pds": p.unit_count(UnitType.PDS),
+                    }
+                    for p in sys.planets
+                ],
+            }
+        )
+    # Sort naturally: non-home expansion targets first (nearest slice & unowned planets first), Home Space Dock last
+    results.sort(
+        key=lambda s: (
+            s["distance_from_home"] == 0,
+            s["distance_from_home"],
+            -s["unowned_planets"],
+            s["distance_to_mecatol"],
+            s["system_id"],
+        )
+    )
+    return results
+
+
+def compute_production_domain(
+    state: AuthoritativeState, faction: FactionId, system_id: str
+) -> dict[str, Any]:
+    """Compute exact legal Space Docks, budget, Sarween discount, fleet room, and remaining plastic."""
+    pl = state.players[faction]
+    techs = set(pl.technologies)
+    sys = state.systems[system_id]
+    docks = [
+        {"planet_id": p.planet_id, "production_limit": p.resources + 2}
+        for p in sys.planets
+        if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0
+    ]
+    existing_fl = sys.space_units.get(faction)
+    existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+    fleet_room = max(0, _fleet_supply_limit(state, faction) - existing_nf)
+
+    remaining_plastic: dict[str, int | str] = {}
+    for utype, spec in BASE_UNIT_SPECS.items():
+        if utype in (UnitType.PDS, UnitType.SPACE_DOCK):
+            continue
+        if spec.plastic_limit is None:
+            remaining_plastic[utype.value] = "unlimited"
+        else:
+            remaining_plastic[utype.value] = max(0, spec.plastic_limit - count_player_plastic(state, faction, utype))
+
+    return {
+        "system_id": system_id,
+        "space_docks": docks,
+        "ready_resources": ready_resources(state, faction),
+        "trade_goods": pl.trade_goods,
+        "total_budget": ready_resources(state, faction) + pl.trade_goods,
+        "sarween_tools_discount": 1 if "sarween_tools" in techs else 0,
+        "remaining_fleet_supply_room": fleet_room,
+        "remaining_plastic": remaining_plastic,
+    }
+
+
+def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -> dict[str, Any]:
+    """Return the exact, read-only legal domain for any PendingDecision."""
+    pid = decision.player_id
+    pl = state.players[pid]
+    kind = decision.kind
+
+    if kind == "select_strategy_card":
+        taken = {c for p in state.players.values() for c in p.strategy_cards}
+        disgraced = state.strategy_disgraced_card.get(pid)
+        avail = [c.value for c in StrategyCardId if c not in taken and c != disgraced]
+        return {
+            "kind": kind,
+            "available_cards": avail,
+            "disgraced_card": disgraced.value if disgraced else None,
+            "trade_goods_on_cards": {c: state.strategy_card_trade_goods.get(StrategyCardId(c), 0) for c in avail},
+        }
+
+    if kind == "play_reactive":
+        return {
+            "kind": kind,
+            "window_id": decision.context.get("window_id"),
+            "window_type": decision.context.get("window_type"),
+            "options": list(decision.context.get("options", [])),
+            "window_context": dict(decision.context.get("window_context", {})),
+        }
+
+    if kind == "respond_transaction":
+        return {"kind": kind, "transaction": dict(decision.context.get("transaction", {}))}
+
+    if kind == "negotiation_window":
+        done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
+        raw_partners = (
+            [f for f in state.players if f != pid]
+            if pid == FactionId.HACAN
+            else get_neighbors(state, pid)
+        )
+        partners_info = [
+            {
+                "faction": f.value,
+                "vp": state.players[f].vp,
+                "trade_goods": state.players[f].trade_goods,
+                "commodities": state.players[f].commodities,
+            }
+            for f in raw_partners
+            if tuple(sorted((pid.value, f.value))) not in done_pairs
+        ]
+        vp_leader = max(state.players.values(), key=lambda x: (x.vp, -x.seat))
+        return {
+            "kind": kind,
+            "reason": decision.context.get("reason", "diplomacy"),
+            "agenda_id": decision.context.get("agenda_id"),
+            "your_trade_goods": pl.trade_goods,
+            "your_commodities": pl.commodities,
+            "your_promissory_notes": list(pl.promissory_notes_held),
+            "vp_leader": {"faction": vp_leader.faction.value, "vp": vp_leader.vp},
+            "eligible_transaction_partners": partners_info,
+            "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
+        }
+
+    if kind == "action_turn":
+        unex = [c.value for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards]
+        comp_actions: list[str] = []
+        mine = controlled_planets(state, pid)
+        if pid == FactionId.SOL and pl.strategy_tokens >= 1 and mine:
+            comp_actions.append("orbital_drop")
+        owned_techs = set(pl.technologies)
+        specs = available_tech_specialties(state, pid)
+        elig_techs = [
+            tid
+            for tid in TECHNOLOGIES
+            if can_research_tech(tid, owned_techs, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+        ]
+        for cid in sorted(set(pl.action_cards)):
+            cdef = ACTION_CARDS.get(cid)
+            if not cdef or cdef.timing != TimingWindow.COMPONENT_ACTION:
+                continue
+            if cid == "unexpected_action" and not any(pid in s.command_tokens for s in state.systems.values()):
+                continue
+            if cid == "mining_initiative" and not mine:
+                continue
+            if cid == "focused_research" and (pl.trade_goods < 4 or not elig_techs):
+                continue
+            if cid == "uprising" and not any(
+                s.kind != "home" and any(p.owner not in (None, pid) and not p.exhausted for p in s.planets)
+                for s in state.systems.values()
+            ):
+                continue
+            comp_actions.append(cid)
+
+        # Eligible transaction partners (neighbors or all if Hacan, excluding pairs already transacted this turn)
+        done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
+        raw_partners = (
+            [f for f in state.players if f != pid]
+            if pid == FactionId.HACAN
+            else get_neighbors(state, pid)
+        )
+        tx_partners = [
+            f.value for f in raw_partners if tuple(sorted((pid.value, f.value))) not in done_pairs
+        ]
+
+        return {
+            "kind": kind,
+            "can_pass": not unex,
+            "unexhausted_strategy_cards": unex,
+            "tactic_tokens": pl.tactic_tokens,
+            "activatable_systems": compute_activatable_systems(state, pid),
+            "component_actions": comp_actions,
+            "eligible_transaction_partners": tx_partners,
+            "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
+        }
+
+    if kind == "move_ships":
+        assert state.tactical is not None
+        return {
+            "kind": kind,
+            **compute_reachable_sources(
+                state,
+                pid,
+                state.tactical.target_system,
+                flank_speed=state.tactical.flank_speed_active,
+            ),
+        }
+
+    if kind == "commit_ground_forces":
+        sid = decision.context["system_id"]
+        sys = state.systems[sid]
+        fl = sys.space_units.get(pid)
+        inf_space = fl.count(UnitType.INFANTRY) if fl else 0
+        can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        return {
+            "kind": kind,
+            "system_id": sid,
+            "infantry_in_space": inf_space,
+            "planets": [
+                {
+                    "planet_id": p.planet_id,
+                    "owner": p.owner.value if p.owner else None,
+                    "resources": p.resources,
+                    "influence": p.influence,
+                    "defending_infantry": p.unit_count(UnitType.INFANTRY),
+                    "defending_pds": p.unit_count(UnitType.PDS),
+                    "requires_custodians_6_inf": p.planet_id == "mecatol_rex" and not state.custodians_claimed,
+                    "can_afford_custodians": can_pay_cust,
+                }
+                for p in sys.planets
+            ],
+        }
+
+    if kind == "produce_units":
+        return {"kind": kind, **compute_production_domain(state, pid, decision.context["system_id"])}
+
+    if kind == "combat_assign_hits":
+        sid = decision.context["system_id"]
+        fl = state.systems[sid].space_units.get(pid)
+        return {
+            "kind": kind,
+            **decision.context,
+            "your_ships": {u.value: c for u, c in fl.units.items() if c > 0} if fl else {},
+            "your_damaged": {u.value: c for u, c in fl.damaged.items() if c > 0} if fl else {},
+        }
+
+    if kind == "combat_retreat":
+        sid = decision.context["system_id"]
+        return {
+            "kind": kind,
+            "system_id": sid,
+            "valid_retreat_systems": get_valid_retreat_systems(state, pid, sid),
+        }
+
+    if kind == "resolve_secondary":
+        card = StrategyCardId(decision.context["card_id"])
+        extra: dict[str, Any] = {}
+        if card == StrategyCardId.TECHNOLOGY:
+            owned = set(pl.technologies)
+            specs = available_tech_specialties(state, pid)
+            extra["eligible_techs"] = [
+                tid
+                for tid in TECHNOLOGIES
+                if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+            ]
+        return {"kind": kind, **decision.context, **extra}
+
+    if kind == "score_objective":
+        return {
+            "kind": kind,
+            "scorable_public": [oid for oid in state.revealed_public_objectives if can_score_objective(state, pid, oid)],
+            "scorable_secret": [
+                oid
+                for oid in pl.secret_objectives
+                if OBJECTIVES[oid].stage == ObjectiveStage.SECRET_STATUS and can_score_objective(state, pid, oid)
+            ],
+        }
+
+    if kind == "redistribute_tokens":
+        return {"kind": kind, **decision.context}
+
+    if kind == "vote_agenda":
+        return {
+            "kind": kind,
+            **decision.context,
+            "ready_planets": [
+                {"planet_id": p.planet_id, "influence": p.influence}
+                for p in controlled_planets(state, pid)
+                if not p.exhausted and p.influence > 0
+            ],
+            "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
+        }
+
+    return {"kind": kind, **decision.context}

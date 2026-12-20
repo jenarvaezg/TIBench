@@ -1,0 +1,1877 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TI4-Bench — Interactive Galaxy Replay Viewer</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0d1424;
+    --panel-2: #121c30;
+    --border: #1e2d4a;
+    --text: #e2e8f0;
+    --muted: #8da2c0;
+    --gold: #f5c542;
+    --accent: #38bdf8;
+    --danger: #f87171;
+    --ok: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at 50% 30%, #101b33 0%, var(--bg) 75%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    font-size: 13px;
+  }
+  header {
+    height: 48px;
+    background: rgba(13, 20, 36, 0.95);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    font-size: 15px;
+  }
+  .brand span.badge {
+    background: linear-gradient(135deg, #2563eb, #7c3aed);
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .status-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--text);
+  }
+  .pill strong { color: var(--gold); }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  button, label.btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 5px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    transition: background 0.15s, border-color 0.15s;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  button:hover, label.btn:hover { background: #1a2944; border-color: #38bdf8; }
+  button.primary { background: #1d4ed8; border-color: #3b82f6; }
+  button.primary:hover { background: #2563eb; }
+  button.live-on { background: #991b1b; border-color: #ef4444; color: #fff; animation: pulseLive 1.6s infinite; }
+  @keyframes pulseLive { 0%, 100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.5); } 50% { box-shadow: 0 0 10px 2px rgba(239,68,68,0.6); } }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  select {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 300px 1fr 340px;
+    min-height: 0;
+  }
+  aside {
+    background: rgba(13, 20, 36, 0.88);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+  }
+  aside.right { border-right: none; border-left: 1px solid var(--border); }
+  .section-title {
+    padding: 8px 12px;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--muted);
+    background: rgba(18, 28, 48, 0.7);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .scroll { overflow-y: auto; padding: 10px; flex: 1; min-height: 0; }
+  .scroll::-webkit-scrollbar { width: 6px; }
+  .scroll::-webkit-scrollbar-thumb { background: #26395c; border-radius: 3px; }
+
+  /* Player cards */
+  .player-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-left: 4px solid #64748b;
+    border-radius: 7px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+  }
+  .player-card.active {
+    border-color: var(--gold);
+    box-shadow: 0 0 12px rgba(245, 197, 66, 0.18);
+  }
+  .player-card.passed { opacity: 0.65; }
+  .player-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 5px;
+  }
+  .player-name { font-weight: 700; display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  .vp-badge {
+    background: rgba(245, 197, 66, 0.16);
+    color: var(--gold);
+    border: 1px solid rgba(245, 197, 66, 0.4);
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-weight: 800;
+    font-size: 12px;
+  }
+  .vp-bar {
+    height: 4px;
+    background: #1e293b;
+    border-radius: 2px;
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+  .vp-bar > div { height: 100%; transition: width 0.2s; }
+  .player-stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .player-stats span strong { color: var(--text); }
+  .sc-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .sc-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #1d4ed8;
+    color: #fff;
+    font-weight: 600;
+  }
+  .sc-tag.exhausted { background: #1e293b; color: #64748b; text-decoration: line-through; }
+
+  /* Objectives & Laws */
+  .obj-item {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    margin-bottom: 6px;
+    font-size: 11.5px;
+  }
+  .obj-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+  .dot-row { display: flex; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+  .faction-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; border: 1px solid rgba(255,255,255,0.4); }
+
+  /* Center Map */
+  #map-stage {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+  }
+  #galaxy-svg { width: 100%; height: 100%; cursor: grab; }
+  #galaxy-svg:active { cursor: grabbing; }
+  .hex-group { cursor: pointer; }
+  .hex-poly { transition: stroke 0.15s, stroke-width 0.15s; }
+  .hex-group:hover .hex-poly { stroke: #38bdf8; stroke-width: 2.5; }
+  .hex-group.selected .hex-poly { stroke: #f5c542; stroke-width: 3; }
+  .hex-group.event-focus .hex-poly { stroke: #fb923c; stroke-width: 3.5; filter: drop-shadow(0 0 8px rgba(251, 146, 60, 0.7)); }
+  .hex-group.token-spotlight .hex-poly { stroke-width: 4; filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.55)); }
+  .hex-group.token-dimmed { opacity: 0.32; }
+  .token-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid #334155;
+    color: var(--text);
+    cursor: pointer;
+    font-weight: 700;
+  }
+  .token-chip:hover { border-color: var(--gold); color: var(--gold); }
+  .spotlight-btn {
+    padding: 1px 6px;
+    font-size: 10px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .spotlight-btn.on { background: rgba(245, 197, 66, 0.22); border-color: var(--gold); color: var(--gold); }
+  .token-matrix { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 6px; }
+  .token-matrix th, .token-matrix td { border: 1px solid var(--border); padding: 4px 6px; text-align: left; vertical-align: top; }
+  .token-matrix th { background: rgba(18, 28, 48, 0.9); color: var(--muted); font-size: 10px; text-transform: uppercase; }
+
+  .map-legend {
+    position: absolute;
+    bottom: 10px;
+    left: 10px;
+    max-width: calc(100% - 20px);
+    background: rgba(13, 20, 36, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    pointer-events: none;
+  }
+  @media (max-width: 1180px) {
+    main { grid-template-columns: 220px 1fr 240px; }
+  }
+  .empty-drop {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(7, 11, 20, 0.85);
+    z-index: 20;
+  }
+  .empty-drop.hidden { display: none; }
+  .drop-box {
+    border: 2px dashed #3b82f6;
+    border-radius: 14px;
+    padding: 36px 48px;
+    text-align: center;
+    background: rgba(18, 28, 48, 0.65);
+    max-width: 460px;
+  }
+  .drop-box h2 { margin-bottom: 8px; font-size: 18px; }
+  .drop-box p { color: var(--muted); margin-bottom: 16px; line-height: 1.5; }
+
+  /* Tabs & Right Sidebar */
+  .tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--panel-2); flex-shrink: 0; }
+  .tab {
+    flex: 1;
+    padding: 8px;
+    text-align: center;
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+    border-bottom: 2px solid transparent;
+  }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+  .tab-pane { display: none; flex: 1; overflow-y: auto; padding: 10px; min-height: 0; }
+  .tab-pane.active { display: block; }
+
+  .event-row {
+    padding: 6px 8px;
+    border-radius: 6px;
+    margin-bottom: 5px;
+    border: 1px solid transparent;
+    background: rgba(18, 28, 48, 0.55);
+    cursor: pointer;
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+  .event-row:hover { border-color: #334155; }
+  .event-row.current {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: var(--accent);
+  }
+  .event-row.combat { border-left: 3px solid var(--danger); }
+  .event-row.vp { border-left: 3px solid var(--gold); }
+  .event-row.diplomacy { border-left: 3px solid #38bdf8; }
+  .event-row.reactive { border-left: 3px solid #c084fc; }
+  .diplo-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+  }
+  .diplo-badge.public { background: rgba(56, 189, 248, 0.18); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); }
+  .diplo-badge.private { background: rgba(168, 85, 247, 0.18); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.4); }
+  .diplo-badge.tx { background: rgba(245, 197, 66, 0.16); color: var(--gold); border: 1px solid rgba(245, 197, 66, 0.4); }
+  .diplo-badge.counter { background: rgba(249, 115, 22, 0.18); color: #fb923c; border: 1px solid rgba(249, 115, 22, 0.4); }
+  .diplo-badge.accepted { background: rgba(52, 211, 153, 0.18); color: var(--ok); border: 1px solid rgba(52, 211, 153, 0.4); }
+  .diplo-badge.declined { background: rgba(248, 113, 113, 0.16); color: var(--danger); border: 1px solid rgba(248, 113, 113, 0.4); }
+  .deal-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin-top: 5px;
+    font-size: 11px;
+  }
+  .deal-col {
+    background: rgba(7, 11, 20, 0.6);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 7px;
+  }
+  .event-meta { font-size: 10px; color: var(--muted); display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .dice-pill {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    margin: 2px 2px 0 0;
+    font-family: monospace;
+  }
+  .dice-pill.hit { background: rgba(52, 211, 153, 0.2); color: var(--ok); border: 1px solid rgba(52, 211, 153, 0.4); }
+  .dice-pill.miss { background: rgba(148, 163, 184, 0.12); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.2); }
+
+  .inspector-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 10px;
+    margin-bottom: 8px;
+  }
+  .inspector-box h4 { font-size: 12px; color: var(--accent); margin-bottom: 6px; }
+  .kv { display: flex; justify-content: space-between; font-size: 11.5px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+
+  /* Footer Timeline Controls */
+  footer {
+    height: 64px;
+    background: rgba(13, 20, 36, 0.96);
+    border-top: 1px solid var(--border);
+    padding: 6px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .controls-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  #scrubber { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .round-jumps { display: flex; gap: 4px; flex-wrap: wrap; }
+  .round-btn { padding: 2px 7px; font-size: 11px; }
+  .round-btn.active { background: #1d4ed8; border-color: #60a5fa; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>TI4-BENCH</span>
+    <span class="badge">REPLAY VIEWER</span>
+    <span id="match-title" style="color: var(--muted); font-weight: 500; font-size: 12px;">Sin partida cargada</span>
+  </div>
+  <div class="status-pills">
+    <div class="pill">Ronda <strong id="hdr-round">-</strong></div>
+    <div class="pill">Fase <strong id="hdr-phase">-</strong></div>
+    <div class="pill">Speaker <strong id="hdr-speaker">-</strong></div>
+    <div class="pill">Custodians <strong id="hdr-custodians">Activo</strong></div>
+  </div>
+  <div class="header-actions">
+    <button id="btn-live" title="Activar seguimiento en vivo cada 1.5s">⚪ LIVE</button>
+    <label class="btn primary" for="file-input">Cargar .jsonl</label>
+    <input type="file" id="file-input" accept=".jsonl,.json,.txt" style="display:none" />
+    <button id="btn-reset-view" title="Centrar mapa">Centrar Mapa</button>
+  </div>
+</header>
+
+<main>
+  <!-- Left Sidebar: Players, Objectives, Laws -->
+  <aside>
+    <div class="section-title"><span>Marcador de Facciones</span><span id="hdr-vp-goal">Meta: 10 PV</span></div>
+    <div class="scroll" style="flex: 1.4;">
+      <div id="players-list"></div>
+    </div>
+    <div class="section-title"><span>Objetivos Públicos y Leyes</span></div>
+    <div class="scroll" style="flex: 1;">
+      <div id="objectives-list"></div>
+      <div id="laws-list" style="margin-top: 8px;"></div>
+    </div>
+  </aside>
+
+  <!-- Center Hex Galaxy -->
+  <section id="map-stage">
+    <svg id="galaxy-svg" viewBox="-460 -420 920 840">
+      <defs>
+        <radialGradient id="mecatol-grad" cx="50%" cy="50%" r="55%">
+          <stop offset="0%" stop-color="#3b2f10" />
+          <stop offset="100%" stop-color="#141a2b" />
+        </radialGradient>
+        <radialGradient id="nebula-grad" cx="50%" cy="50%" r="55%">
+          <stop offset="0%" stop-color="#4c1d95" stop-opacity="0.7" />
+          <stop offset="100%" stop-color="#0f172a" />
+        </radialGradient>
+        <radialGradient id="supernova-grad" cx="50%" cy="50%" r="55%">
+          <stop offset="0%" stop-color="#dc2626" stop-opacity="0.85" />
+          <stop offset="65%" stop-color="#9a3412" stop-opacity="0.5" />
+          <stop offset="100%" stop-color="#111827" />
+        </radialGradient>
+        <radialGradient id="rift-grad" cx="50%" cy="50%" r="55%">
+          <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.6" />
+          <stop offset="100%" stop-color="#0f172a" />
+        </radialGradient>
+      </defs>
+      <g id="viewport-g"></g>
+    </svg>
+    <div class="map-legend">
+      <span><strong>▲</strong> Ficha de Táctica</span>
+      <span><strong>FS</strong> Flagship</span>
+      <span><strong>DN</strong> Dreadnought</span>
+      <span><strong>CA</strong> Carrier</span>
+      <span><strong>CR</strong> Cruiser</span>
+      <span><strong>DD</strong> Destroyer</span>
+      <span><strong>FF</strong> Fighter</span>
+      <span><strong>IN</strong> Infantry</span>
+      <span><strong>R/I</strong> Res/Inf</span>
+    </div>
+    <div id="empty-drop" class="empty-drop">
+      <div class="drop-box">
+        <h2>Visualizador Galáctico TI4-Bench</h2>
+        <p>Arrastra cualquier archivo <code>.jsonl</code> de partida aquí, haz clic en <strong>Cargar .jsonl</strong> o ejecuta:<br/><code>uv run tibench view --log logs/demo_6p_42.jsonl</code></p>
+        <label class="btn primary" for="file-input">Seleccionar archivo .jsonl</label>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right Sidebar: Event Feed, System Inspector, Diplomacy -->
+  <aside class="right">
+    <div class="tabs">
+      <div class="tab active" data-tab="events">Eventos</div>
+      <div class="tab" data-tab="tokens">Fichas</div>
+      <div class="tab" data-tab="inspector">Sistema</div>
+      <div class="tab" data-tab="diplomacy">Chat (<span id="msg-count">0</span>)</div>
+    </div>
+    <div id="tab-events" class="tab-pane active"></div>
+    <div id="tab-tokens" class="tab-pane">
+      <div style="color: var(--muted); padding: 12px;">Carga una partida para ver las fichas de táctica por ronda y facción.</div>
+    </div>
+    <div id="tab-inspector" class="tab-pane">
+      <div style="color: var(--muted); padding: 12px;">Haz clic en cualquier hexágono del mapa para inspeccionar sus planetas, flotas y tokens.</div>
+    </div>
+    <div id="tab-diplomacy" class="tab-pane">
+      <div style="color: var(--muted); padding: 12px;">Los mensajes públicos y privados del DiplomacyBus aparecerán aquí en partidas con diplomacia activa.</div>
+    </div>
+  </aside>
+</main>
+
+<footer>
+  <div class="controls-row">
+    <button id="btn-prev" title="Evento anterior (←)">◀</button>
+    <button id="btn-play" class="primary" title="Reproducir / Pausar (Espacio)">▶ Play</button>
+    <button id="btn-next" title="Siguiente evento (→)">▶</button>
+    <button id="btn-next-combat" title="Saltar al siguiente combate">⚔ Combate</button>
+    <select id="speed-select" title="Velocidad">
+      <option value="700">1x</option>
+      <option value="320" selected>2x</option>
+      <option value="120">5x</option>
+      <option value="35">15x</option>
+    </select>
+    <input type="range" id="scrubber" min="0" max="0" value="0" />
+    <span id="frame-counter" style="font-family: monospace; min-width: 96px; text-align: right; color: var(--muted);">0 / 0</span>
+  </div>
+  <div class="controls-row" style="justify-content: space-between;">
+    <div class="round-jumps" id="round-jumps"></div>
+    <div id="current-event-banner" style="font-size: 11.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%;">—</div>
+  </div>
+</footer>
+
+<script>
+const DEFAULT_COLORS = {
+  sol: "#3b82f6",
+  hacan: "#f59e0b",
+  barony: "#ef4444",
+  jol_nar: "#a855f7",
+  sardakk: "#f97316",
+  xxcha: "#10b981"
+};
+const FACTION_ABBR = {
+  sol: "SO",
+  hacan: "HA",
+  barony: "BA",
+  jol_nar: "JN",
+  sardakk: "SA",
+  xxcha: "XX"
+};
+const UNIT_ABBR = {
+  flagship: "FS",
+  dreadnought: "DN",
+  carrier: "CA",
+  cruiser: "CR",
+  destroyer: "DD",
+  fighter: "FF",
+  infantry: "IN",
+  pds: "PDS",
+  space_dock: "SD"
+};
+const HEX_SIZE = 54;
+const SQRT3 = Math.sqrt(3);
+
+let matchHeader = null;
+let timeline = [];       // [{ event, stateAfter, focusSystems: [] }]
+let messages = [];       // Unified diplomacy feed (messages + transactions) keyed by seq
+let seenMessageKeys = new Set();
+let llmStats = {};       // faction -> { calls, illegal, fallbacks, input, cacheRead, cacheWrite, output, cost }
+let factionColors = { ...DEFAULT_COLORS };
+let currentIdx = 0;
+let selectedSystemId = null;
+let spotlightFaction = null; // Highlight hexes holding this faction's command tokens
+let playTimer = null;
+let activeLogUrl = null;
+let liveTimer = null;
+let lastLoadedLineCount = 0;
+let liveState = null;
+let roundFirstIdxMap = new Map();
+let tokensByRoundHistory = {}; // round -> { faction -> [{ system_id, seq, removed }] }
+
+// Pan & zoom state
+let panX = 0, panY = 0, zoom = 1;
+let isDragging = false, dragStart = { x: 0, y: 0 };
+
+function deepClone(obj) { return JSON.parse(JSON.stringify(obj)); }
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatBundleText(bundle) {
+  if (!bundle) return "nada";
+  const parts = [];
+  if (bundle.trade_goods > 0) parts.push(`${bundle.trade_goods} TG`);
+  if (bundle.commodities > 0) parts.push(`${bundle.commodities} Comm`);
+  if ((bundle.promissory_notes || []).length > 0) parts.push(`PN: ${bundle.promissory_notes.join(", ")}`);
+  if ((bundle.action_cards || []).length > 0) parts.push(`AC: ${bundle.action_cards.join(", ")}`);
+  return parts.length ? parts.join(" + ") : "nada";
+}
+
+function findPlanet(state, planetId) {
+  for (const sys of Object.values(state.systems)) {
+    for (const p of sys.planets) {
+      if (p.planet_id === planetId) return { sys, planet: p };
+    }
+  }
+  return null;
+}
+
+function getFleet(sys, faction) {
+  if (!sys.space_units[faction]) sys.space_units[faction] = { units: {}, damaged: {} };
+  return sys.space_units[faction];
+}
+
+function cleanFleet(sys, faction) {
+  const fl = sys.space_units[faction];
+  if (!fl) return;
+  for (const [u, c] of Object.entries(fl.units)) {
+    if (c <= 0) delete fl.units[u];
+  }
+  for (const [u, c] of Object.entries(fl.damaged || {})) {
+    const maxC = fl.units[u] || 0;
+    if (c <= 0 || maxC <= 0) delete fl.damaged[u];
+    else if (c > maxC) fl.damaged[u] = maxC;
+  }
+  if (Object.keys(fl.units).length === 0) delete sys.space_units[faction];
+}
+
+// Mirror of Python events.py apply_event for instant client-side scrubbing
+function applyEventJS(state, ev) {
+  const t = ev.event_type;
+  const p = ev.payload || {};
+  state.event_seq = ev.seq;
+
+  if (t === "PHASE_CHANGED") {
+    state.phase = p.phase;
+    if (p.round !== undefined) state.round = p.round;
+    if (p.turn_order) state.turn_order = [...p.turn_order];
+    if (p.active_player_idx !== undefined) state.active_player_idx = p.active_player_idx;
+    if (p.reset_passed) Object.values(state.players).forEach(pl => pl.passed = false);
+  } else if (t === "STRATEGY_CARD_PICKED") {
+    const pl = state.players[p.faction];
+    pl.strategy_cards.push(p.card_id);
+    pl.trade_goods += (p.trade_goods_gained || 0);
+  } else if (t === "STRATEGY_CARD_EXHAUSTED") {
+    const pl = state.players[p.faction];
+    if (!pl.exhausted_strategy_cards.includes(p.card_id)) pl.exhausted_strategy_cards.push(p.card_id);
+  } else if (t === "STRATEGY_CARDS_RETURNED") {
+    Object.values(state.players).forEach(pl => { pl.strategy_cards = []; pl.exhausted_strategy_cards = []; });
+  } else if (t === "SYSTEM_ACTIVATED") {
+    const sys = state.systems[p.system_id];
+    if (p.spend_tactic_token !== false) state.players[p.faction].tactic_tokens -= 1;
+    if (!sys.command_tokens.includes(p.faction)) sys.command_tokens.push(p.faction);
+  } else if (t === "COMMAND_TOKEN_PLACED") {
+    const sys = state.systems[p.system_id];
+    if (!sys.command_tokens.includes(p.faction)) sys.command_tokens.push(p.faction);
+  } else if (t === "COMMAND_TOKEN_REMOVED") {
+    const sys = state.systems[p.system_id];
+    sys.command_tokens = sys.command_tokens.filter(f => f !== p.faction);
+  } else if (t === "COMMAND_TOKENS_CLEARED") {
+    Object.values(state.systems).forEach(s => s.command_tokens = []);
+  } else if (t === "SHIPS_MOVED") {
+    const toSys = state.systems[p.to_system];
+    const dst = getFleet(toSys, p.faction);
+    for (const mv of p.moves || []) {
+      const fromSys = state.systems[mv.from_system];
+      const src = getFleet(fromSys, p.faction);
+      for (const [u, cnt] of Object.entries(mv.units || {})) {
+        if (cnt <= 0) continue;
+        src.units[u] = (src.units[u] || 0) - cnt;
+        dst.units[u] = (dst.units[u] || 0) + cnt;
+      }
+      for (const [pid, cnt] of Object.entries(mv.pickup_infantry || {})) {
+        const plObj = fromSys.planets.find(x => x.planet_id === pid);
+        if (plObj) {
+          plObj.units.infantry = Math.max(0, (plObj.units.infantry || 0) - cnt);
+          if (plObj.units.infantry === 0) delete plObj.units.infantry;
+        }
+        dst.units.infantry = (dst.units.infantry || 0) + cnt;
+      }
+      cleanFleet(fromSys, p.faction);
+    }
+    for (const loss of p.rift_losses || []) {
+      dst.units[loss.unit_type] = Math.max(0, (dst.units[loss.unit_type] || 0) - loss.count);
+    }
+    cleanFleet(toSys, p.faction);
+  } else if (t === "UNITS_LANDED") {
+    const sys = state.systems[p.system_id];
+    const fl = getFleet(sys, p.faction);
+    for (const land of p.landings || []) {
+      fl.units.infantry = Math.max(0, (fl.units.infantry || 0) - land.infantry);
+      const plObj = sys.planets.find(x => x.planet_id === land.planet_id);
+      if (plObj && !land.contested) plObj.units.infantry = (plObj.units.infantry || 0) + land.infantry;
+    }
+    cleanFleet(sys, p.faction);
+  } else if (t === "PLANET_CLAIMED") {
+    const found = findPlanet(state, p.planet_id);
+    if (found) {
+      const plObj = found.planet;
+      const oldOwner = plObj.owner;
+      plObj.owner = p.faction;
+      plObj.exhausted = true;
+      if (p.set_infantry !== undefined) plObj.units.infantry = p.set_infantry;
+      if (oldOwner && oldOwner !== p.faction) { delete plObj.units.pds; delete plObj.units.space_dock; }
+      for (const law of state.active_laws || []) {
+        if (law.agenda_id === "holy_planet_of_ixth" && law.elected_outcome === plObj.planet_id) {
+          if (oldOwner && oldOwner !== p.faction) state.players[oldOwner].vp = Math.max(0, state.players[oldOwner].vp - 1);
+          if (oldOwner !== p.faction) state.players[p.faction].vp += 1;
+        }
+      }
+    }
+  } else if (t === "CUSTODIANS_CLAIMED") {
+    state.custodians_claimed = true;
+    state.custodians_claimed_by = p.faction;
+    (p.spent_planets || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = true; });
+    state.players[p.faction].trade_goods -= (p.spent_tg || 0);
+    state.players[p.faction].vp += 1;
+  } else if (t === "UNITS_PRODUCED") {
+    const sys = state.systems[p.system_id];
+    const plObj = sys.planets.find(x => x.planet_id === p.planet_id);
+    const fl = getFleet(sys, p.faction);
+    for (const [u, cnt] of Object.entries(p.units || {})) {
+      if (u === "infantry" && plObj) plObj.units.infantry = (plObj.units.infantry || 0) + cnt;
+      else fl.units[u] = (fl.units[u] || 0) + cnt;
+    }
+    (p.spent_planets || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = true; });
+    state.players[p.faction].trade_goods -= (p.spent_tg || 0);
+    cleanFleet(sys, p.faction);
+  } else if (t === "UNITS_DESTROYED") {
+    const sys = state.systems[p.system_id];
+    if (p.planet_id) {
+      const plObj = sys.planets.find(x => x.planet_id === p.planet_id);
+      if (plObj) {
+        for (const [u, cnt] of Object.entries(p.units || {})) {
+          plObj.units[u] = Math.max(0, (plObj.units[u] || 0) - cnt);
+          if (plObj.units[u] === 0) delete plObj.units[u];
+        }
+      }
+    } else {
+      const fl = getFleet(sys, p.faction);
+      for (const [u, cnt] of Object.entries(p.units || {})) {
+        fl.units[u] = Math.max(0, (fl.units[u] || 0) - cnt);
+      }
+      cleanFleet(sys, p.faction);
+    }
+  } else if (t === "UNIT_DAMAGED") {
+    const fl = getFleet(state.systems[p.system_id], p.faction);
+    fl.damaged = fl.damaged || {};
+    fl.damaged[p.unit_type] = Math.min(fl.units[p.unit_type] || 0, (fl.damaged[p.unit_type] || 0) + p.count);
+  } else if (t === "UNITS_REPAIRED") {
+    if (p.all_players) {
+      Object.values(state.systems).forEach(s => Object.values(s.space_units).forEach(fl => fl.damaged = {}));
+    } else {
+      const fl = state.systems[p.system_id]?.space_units[p.faction];
+      if (fl && fl.damaged) {
+        if (p.unit_type) {
+          fl.damaged[p.unit_type] = Math.max(0, (fl.damaged[p.unit_type] || 0) - (p.count || 1));
+          if (fl.damaged[p.unit_type] === 0) delete fl.damaged[p.unit_type];
+        } else fl.damaged = {};
+      }
+    }
+  } else if (t === "SHIPS_RETREATED") {
+    const fromSys = state.systems[p.from_system];
+    const toSys = state.systems[p.to_system];
+    const src = fromSys.space_units[p.faction];
+    if (src) {
+      delete fromSys.space_units[p.faction];
+      const dst = getFleet(toSys, p.faction);
+      for (const [u, cnt] of Object.entries(src.units || {})) dst.units[u] = (dst.units[u] || 0) + cnt;
+      for (const [u, cnt] of Object.entries(src.damaged || {})) dst.damaged[u] = (dst.damaged[u] || 0) + cnt;
+      cleanFleet(toSys, p.faction);
+    }
+    if (p.place_token !== false && !toSys.command_tokens.includes(p.faction)) toSys.command_tokens.push(p.faction);
+  } else if (t === "STRUCTURE_PLACED") {
+    const sys = state.systems[p.system_id];
+    const plObj = sys.planets.find(x => x.planet_id === p.planet_id);
+    if (plObj) plObj.units[p.unit_type] = (plObj.units[p.unit_type] || 0) + 1;
+    if (p.place_token && !sys.command_tokens.includes(p.faction)) sys.command_tokens.push(p.faction);
+  } else if (t === "INFANTRY_PLACED") {
+    const f = findPlanet(state, p.planet_id);
+    if (f) f.planet.units.infantry = (f.planet.units.infantry || 0) + p.count;
+  } else if (t === "TECH_RESEARCHED") {
+    const pl = state.players[p.faction];
+    if (!pl.technologies.includes(p.tech_id)) pl.technologies.push(p.tech_id);
+    (p.spent_planets || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = true; });
+    pl.trade_goods -= (p.spent_tg || 0);
+  } else if (t === "PLANETS_EXHAUSTED") {
+    (p.planet_ids || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = true; });
+  } else if (t === "PLANETS_READIED") {
+    if (p.all_players) Object.values(state.systems).forEach(s => s.planets.forEach(pl => pl.exhausted = false));
+    else (p.planet_ids || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = false; });
+  } else if (t === "TRADE_GOODS_CHANGED") {
+    const pl = state.players[p.faction];
+    pl.trade_goods = p.set_value !== undefined ? Math.max(0, p.set_value) : Math.max(0, pl.trade_goods + p.delta);
+  } else if (t === "COMMODITIES_CHANGED") {
+    state.players[p.faction].commodities = Math.max(0, p.value);
+  } else if (t === "TOKENS_UPDATED") {
+    const pl = state.players[p.faction];
+    pl.tactic_tokens = p.tactic; pl.fleet_tokens = p.fleet; pl.strategy_tokens = p.strategy;
+  } else if (t === "ACTION_CARD_DRAWN") {
+    state.players[p.faction].action_cards.push(...(p.card_ids || []));
+  } else if (t === "ACTION_CARD_PLAYED") {
+    const arr = state.players[p.faction].action_cards;
+    const i = arr.indexOf(p.card_id);
+    if (i >= 0) arr.splice(i, 1);
+  } else if (t === "ACTION_CARD_DISCARDED") {
+    const arr = state.players[p.faction].action_cards;
+    for (const cid of p.card_ids || []) { const i = arr.indexOf(cid); if (i >= 0) arr.splice(i, 1); }
+  } else if (t === "SECRET_OBJECTIVE_DRAWN") {
+    state.players[p.faction].secret_objectives.push(p.objective_id);
+  } else if (t === "OBJECTIVE_REVEALED") {
+    if (!state.revealed_public_objectives.includes(p.objective_id)) state.revealed_public_objectives.push(p.objective_id);
+  } else if (t === "OBJECTIVE_SCORED") {
+    const pl = state.players[p.faction];
+    if (!pl.scored_objectives.includes(p.objective_id)) pl.scored_objectives.push(p.objective_id);
+    pl.secret_objectives = pl.secret_objectives.filter(x => x !== p.objective_id);
+    pl.vp += p.vp_gained;
+    (p.spent_planets || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = true; });
+    pl.trade_goods -= (p.spent_tg || 0);
+    pl.tactic_tokens -= (p.spent_tactic || 0);
+    pl.strategy_tokens -= (p.spent_strategy || 0);
+  } else if (t === "VP_CHANGED") {
+    state.players[p.faction].vp = Math.max(0, state.players[p.faction].vp + p.delta);
+  } else if (t === "SPEAKER_CHANGED") {
+    state.speaker = p.new_speaker;
+  } else if (t === "PLAYER_PASSED") {
+    state.players[p.faction].passed = true;
+  } else if (t === "TURN_ADVANCED") {
+    state.active_player_idx = p.active_player_idx;
+  } else if (t === "SECONDARY_RESOLVED") {
+    if (p.spend_strategy_token) state.players[p.faction].strategy_tokens -= 1;
+  } else if (t === "AGENDA_VOTED") {
+    (p.exhausted_planets || []).forEach(pid => { const f = findPlanet(state, pid); if (f) f.planet.exhausted = true; });
+  } else if (t === "AGENDA_RESOLVED") {
+    if (p.enacted_law) state.active_laws.push(p.enacted_law);
+  } else if (t === "LAW_DISCARDED") {
+    state.active_laws = (state.active_laws || []).filter(l => l.agenda_id !== p.agenda_id);
+  } else if (t === "PROMISSORY_NOTE_RETURNED") {
+    const holder = state.players[p.from_faction];
+    const owner = state.players[p.to_faction];
+    if (holder && holder.promissory_notes_held) {
+      holder.promissory_notes_held = holder.promissory_notes_held.filter(n => n !== p.note_id);
+    }
+    if (owner) {
+      owner.promissory_notes_held = owner.promissory_notes_held || [];
+      if (!owner.promissory_notes_held.includes(p.note_id)) owner.promissory_notes_held.push(p.note_id);
+    }
+    if (p.vp_penalty && holder) {
+      holder.vp = Math.max(0, holder.vp - p.vp_penalty);
+    }
+  } else if (t === "TRANSACTION_RESOLVED") {
+    if (p.accepted && p.offer && p.request) {
+      const prop = state.players[p.proposer];
+      const targ = state.players[p.target];
+      if (prop && targ) {
+        const applyHalf = (fromPl, toPl, bundle) => {
+          const tg = bundle.trade_goods || 0;
+          const comm = bundle.commodities || 0;
+          fromPl.trade_goods = Math.max(0, fromPl.trade_goods - tg);
+          toPl.trade_goods += tg;
+          fromPl.commodities = Math.max(0, fromPl.commodities - comm);
+          toPl.trade_goods += comm; // Commodities convert to TG upon transaction
+          for (const note of bundle.promissory_notes || []) {
+            fromPl.promissory_notes_held = (fromPl.promissory_notes_held || []).filter(n => n !== note);
+            toPl.promissory_notes_held = toPl.promissory_notes_held || [];
+            if (!toPl.promissory_notes_held.includes(note)) toPl.promissory_notes_held.push(note);
+            if (note.endsWith(":support_for_the_throne")) toPl.vp += 1;
+          }
+          for (const ac of bundle.action_cards || []) {
+            const idx = (fromPl.action_cards || []).indexOf(ac);
+            if (idx >= 0) fromPl.action_cards.splice(idx, 1);
+            toPl.action_cards = toPl.action_cards || [];
+            toPl.action_cards.push(ac);
+          }
+        };
+        applyHalf(prop, targ, p.offer);
+        applyHalf(targ, prop, p.request);
+      }
+    }
+  } else if (t === "GAME_ENDED") {
+    state.phase = "game_over";
+    state.winner = p.winner;
+    state.final_rankings = p.final_rankings || [];
+  }
+}
+
+function eventFocusSystems(ev) {
+  const p = ev.payload || {};
+  const set = new Set();
+  if (p.system_id) set.add(p.system_id);
+  if (p.to_system) set.add(p.to_system);
+  if (p.from_system) set.add(p.from_system);
+  if (p.moves) p.moves.forEach(m => { if (m.from_system) set.add(m.from_system); });
+  return [...set];
+}
+
+function formatEventText(ev) {
+  const t = ev.event_type;
+  const p = ev.payload || {};
+  const actor = ev.actor ? ev.actor.toUpperCase() : "SISTEMA";
+  switch (t) {
+    case "PHASE_CHANGED": return `Fase → ${p.phase.toUpperCase()}${p.round ? ` (Ronda ${p.round})` : ""}`;
+    case "STRATEGY_CARD_PICKED": return `${actor} elige ${p.card_id.toUpperCase()}${p.trade_goods_gained ? ` (+${p.trade_goods_gained} TG)` : ""}`;
+    case "STRATEGY_CARD_EXHAUSTED": return `${actor} ejecuta Estrategia: ${p.card_id.toUpperCase()}`;
+    case "SYSTEM_ACTIVATED": return `${actor} activa sistema [${p.system_id}]`;
+    case "SHIPS_MOVED": return `${actor} mueve naves a [${p.to_system}] (${(p.moves || []).length} origen)`;
+    case "PLANET_CLAIMED": return `${actor} conquista planeta ${p.planet_id}${p.previous_owner ? ` (antes ${p.previous_owner})` : ""}`;
+    case "CUSTODIANS_CLAIMED": return `★ ${actor} reclama CUSTODIANS en Mecatol Rex (+1 PV)!`;
+    case "UNITS_PRODUCED": return `${actor} produce en ${p.planet_id}: ${Object.entries(p.units || {}).map(([u,c]) => `${c}×${UNIT_ABBR[u]||u}`).join(", ")}`;
+    case "COMBAT_STARTED": return `⚔ Combate ${p.combat_type} en [${p.system_id}]${p.planet_id ? ` (${p.planet_id})` : ""}: ${p.attacker} vs ${p.defender}`;
+    case "COMBAT_ROUND_RESOLVED": return `⚔ Ronda ${p.round_num} (${p.combat_type}): Atacante ${p.attacker_hits} hits | Defensor ${p.defender_hits} hits`;
+    case "COMBAT_ENDED": return `⚔ Fin combate [${p.system_id}] → Ganador: ${p.winner || "Empate"}`;
+    case "SPACE_CANNON_FIRED": return `✦ Space Cannon (${p.shooter} → ${p.target} en [${p.system_id}]): ${p.hits} hit(s)`;
+    case "BOMBARDMENT_RESOLVED": return `✦ Bombardment en ${p.planet_id}: ${p.hits} hit(s)`;
+    case "AFB_RESOLVED": return `✦ Anti-Fighter Barrage: Atq ${p.attacker_hits} | Def ${p.defender_hits}`;
+    case "TECH_RESEARCHED": return `${actor} investiga tecnología: ${p.tech_id}`;
+    case "OBJECTIVE_REVEALED": return `★ Nuevo Objetivo Público (${p.stage}): ${p.objective_id}`;
+    case "OBJECTIVE_SCORED": return `🏆 ${actor} anota ${p.objective_id} (+${p.vp_gained} PV)`;
+    case "VP_CHANGED": return `🏆 ${actor} ${p.delta >= 0 ? "+" : ""}${p.delta} PV (${p.reason})`;
+    case "AGENDA_REVEALED": return `🏛 Agenda revelada: ${p.agenda_id}`;
+    case "AGENDA_VOTED": return `🏛 ${actor} ${p.rider ? `juega Imperial Rider (${p.rider})` : (p.outcome ? `vota ${p.outcome} (${p.votes} votos)` : "se abstiene")}`;
+    case "AGENDA_RESOLVED": return `🏛 Agenda ${p.agenda_id} resuelta → ${p.winning_outcome.toUpperCase()}`;
+    case "AGENDA_BRIBERY_ADDED": return `🏛 ${actor} añade +${p.votes || p.trade_goods || 0} votos con Bribery`;
+    case "QUASH_TRIGGERED": return `⚡ ${actor} usa QUASH para descartar agenda ${p.agenda_id || ""}`;
+    case "VETO_TRIGGERED": return `⚡ ${actor} usa VETO para cancelar la agenda`;
+    case "CEASEFIRE_TRIGGERED": return `🛡 ${actor} activa CEASEFIRE: cancela movimiento en [${p.system_id}]`;
+    case "PARLEY_TRIGGERED": return `🛡 ${actor} juega PARLEY: devuelve invasión al espacio en [${p.system_id}]`;
+    case "ACTION_CARD_CANCELLED": return `⚡ SABOTAGE cancela carta ${p.cancelled_card || p.card_id || ""}`;
+    case "SPACE_CANNON_DEFENSE_FIRED": return `✦ Space Cannon Defense (${p.shooter} en ${p.planet_id}): ${p.hits} hit(s)`;
+    case "PROMISSORY_NOTE_RETURNED": return `📜 Nota promisoria ${p.note_id} devuelta a ${(p.to_faction || "").toUpperCase()}`;
+    case "DIPLOMACY_MESSAGE_SENT": {
+      const m = p.message || p;
+      return `💬 ${actor} (${m.channel === "private" ? `privado → ${(m.recipients || []).join(",")}` : "público"}): "${String(m.content || "").slice(0, 72)}"`;
+    }
+    case "TRANSACTION_PROPOSED": {
+      const tx = p.transaction || p;
+      return `🤝 ${actor} propone trato a ${(tx.target || "").toUpperCase()}: ofrece [${formatBundleText(tx.offer)}] por [${formatBundleText(tx.request)}]`;
+    }
+    case "TRANSACTION_COUNTERED": {
+      const tx = p.transaction || p;
+      return `🔄 ${actor} envía CONTRAOFERTA a ${(tx.target || "").toUpperCase()}: ofrece [${formatBundleText(tx.offer)}] por [${formatBundleText(tx.request)}]`;
+    }
+    case "TRANSACTION_RESOLVED": return `${p.accepted ? "✅ Trato ACEPTADO" : "❌ Trato RECHAZADO"} entre ${(p.proposer || "").toUpperCase()} y ${(p.target || "").toUpperCase()}`;
+    case "PLAYER_PASSED": return `${actor} pasa turno${p.auto ? " (auto)" : ""}`;
+    case "GAME_ENDED": return `👑 FIN DE PARTIDA — Ganador: ${p.winner.toUpperCase()} (${p.reason})`;
+    default: return `${actor}: ${t}`;
+  }
+}
+
+function processParsedLines(lines, reset) {
+  if (reset) {
+    stopPlayback();
+    timeline = [];
+    messages = [];
+    seenMessageKeys = new Set();
+    llmStats = {};
+    matchHeader = null;
+    liveState = null;
+    roundFirstIdxMap = new Map();
+    tokensByRoundHistory = {};
+    spotlightFaction = null;
+    lastLoadedLineCount = 0;
+  }
+
+  const wasAtEnd = timeline.length === 0 || currentIdx >= timeline.length - 1;
+  let addedAny = false;
+
+  for (let li = lastLoadedLineCount; li < lines.length; li++) {
+    let rec;
+    try { rec = JSON.parse(lines[li]); } catch { break; } // partial line still flushing
+    lastLoadedLineCount = li + 1;
+    addedAny = true;
+
+    if (rec.record_type === "match_header") {
+      matchHeader = rec;
+      factionColors = { ...DEFAULT_COLORS, ...(rec.faction_colors || {}) };
+      liveState = deepClone(rec.initial_state);
+      timeline.push({
+        event: { seq: 0, round: 1, phase: liveState.phase, event_type: "MATCH_START", actor: null, payload: {} },
+        stateAfter: deepClone(liveState),
+        focusSystems: []
+      });
+      roundFirstIdxMap.set(1, 0);
+    } else if (rec.record_type === "event" && liveState) {
+      applyEventJS(liveState, rec);
+      // Track tactic/command token placements per round & faction for historical inspection
+      if (rec.event_type === "SYSTEM_ACTIVATED" || rec.event_type === "COMMAND_TOKEN_PLACED") {
+        const rNum = rec.round || liveState.round;
+        const f = rec.payload?.faction;
+        const sid = rec.payload?.system_id;
+        if (f && sid) {
+          if (!tokensByRoundHistory[rNum]) tokensByRoundHistory[rNum] = {};
+          if (!tokensByRoundHistory[rNum][f]) tokensByRoundHistory[rNum][f] = [];
+          const arr = tokensByRoundHistory[rNum][f];
+          if (!arr.some(x => x.system_id === sid && !x.removed)) {
+            arr.push({ system_id: sid, seq: rec.seq, kind: rec.event_type === "SYSTEM_ACTIVATED" ? "tactica" : "extra", removed: false });
+          }
+        }
+      } else if (rec.event_type === "COMMAND_TOKEN_REMOVED") {
+        const rNum = rec.round || liveState.round;
+        const f = rec.payload?.faction;
+        const sid = rec.payload?.system_id;
+        const arr = tokensByRoundHistory[rNum]?.[f];
+        if (arr) {
+          const item = arr.find(x => x.system_id === sid && !x.removed);
+          if (item) item.removed = true;
+        }
+      } else if (rec.event_type === "SHIPS_RETREATED" && rec.payload?.place_token !== false) {
+        const rNum = rec.round || liveState.round;
+        const f = rec.payload?.faction;
+        const sid = rec.payload?.to_system;
+        if (f && sid) {
+          if (!tokensByRoundHistory[rNum]) tokensByRoundHistory[rNum] = {};
+          if (!tokensByRoundHistory[rNum][f]) tokensByRoundHistory[rNum][f] = [];
+          if (!tokensByRoundHistory[rNum][f].some(x => x.system_id === sid && !x.removed)) {
+            tokensByRoundHistory[rNum][f].push({ system_id: sid, seq: rec.seq, kind: "retreat", removed: false });
+          }
+        }
+      } else if (rec.event_type === "DIPLOMACY_MESSAGE_SENT") {
+        const m = rec.payload?.message || rec.payload || {};
+        const key = `msg:${rec.round}:${m.sender}:${m.content}`;
+        if (!seenMessageKeys.has(key)) {
+          seenMessageKeys.add(key);
+          messages.push({
+            kind: "message",
+            seq: rec.seq,
+            round: rec.round,
+            sender: m.sender || rec.actor,
+            channel: m.channel || "public",
+            recipients: m.recipients || [],
+            content: m.content || ""
+          });
+        }
+      } else if (rec.event_type === "TRANSACTION_PROPOSED" || rec.event_type === "TRANSACTION_COUNTERED" || rec.event_type === "TRANSACTION_RESOLVED") {
+        const tx = rec.payload?.transaction || rec.payload || {};
+        messages.push({
+          kind: rec.event_type,
+          seq: rec.seq,
+          round: rec.round,
+          proposer: tx.proposer || rec.actor,
+          target: tx.target || "",
+          offer: tx.offer,
+          request: tx.request,
+          non_binding_note: tx.non_binding_note || "",
+          accepted: rec.payload?.accepted
+        });
+      }
+      const idx = timeline.length;
+      timeline.push({
+        event: rec,
+        stateAfter: deepClone(liveState),
+        focusSystems: eventFocusSystems(rec)
+      });
+      if (!roundFirstIdxMap.has(liveState.round)) roundFirstIdxMap.set(liveState.round, idx);
+    } else if (rec.record_type === "round_snapshot" && rec.state) {
+      liveState = deepClone(rec.state);
+      if (timeline.length > 0) timeline[timeline.length - 1].stateAfter = deepClone(liveState);
+    } else if (rec.record_type === "message") {
+      const key = `msg:${rec.round}:${rec.sender}:${rec.content}`;
+      if (!seenMessageKeys.has(key)) {
+        seenMessageKeys.add(key);
+        const lastSeq = timeline.length > 0 ? (timeline[timeline.length - 1].event.seq || 0) : 0;
+        messages.push({
+          kind: "message",
+          seq: rec.seq ?? lastSeq,
+          round: rec.round,
+          sender: rec.sender,
+          channel: rec.channel || "public",
+          recipients: rec.recipients || [],
+          content: rec.content || ""
+        });
+      }
+    } else if (rec.record_type === "llm_trace") {
+      const f = rec.player_id;
+      if (!llmStats[f]) llmStats[f] = { calls: 0, illegal: 0, fallbacks: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 };
+      const s = llmStats[f];
+      if (rec.fallback_used) { s.fallbacks += 1; }
+      else {
+        s.calls += 1;
+        if (rec.validation_error) s.illegal += 1;
+        s.input += (rec.input_tokens || 0);
+        s.cacheRead += (rec.cache_read_tokens || 0);
+        s.cacheWrite += (rec.cache_write_tokens || 0);
+        s.output += (rec.output_tokens || 0);
+        s.cost += (rec.cost_usd || 0);
+      }
+    }
+  }
+
+  if (!matchHeader || timeline.length === 0) return false;
+  if (!addedAny && !reset) return true;
+
+  document.getElementById("empty-drop").classList.add("hidden");
+  document.getElementById("match-title").textContent =
+    `${matchHeader.match_id} • Seed ${matchHeader.seed} • ${matchHeader.num_players}J`;
+  document.getElementById("hdr-vp-goal").textContent = `Meta: ${matchHeader.vp_to_win || 10} PV`;
+
+  const scrubber = document.getElementById("scrubber");
+  scrubber.min = 0;
+  scrubber.max = timeline.length - 1;
+
+  // Rebuild round jump buttons
+  const jumps = document.getElementById("round-jumps");
+  jumps.innerHTML = "";
+  for (const [r, idx] of [...roundFirstIdxMap.entries()].sort((a,b) => a[0]-b[0])) {
+    const btn = document.createElement("button");
+    btn.className = "round-btn";
+    btn.textContent = `R${r}`;
+    btn.onclick = () => goToFrame(idx);
+    btn.dataset.round = r;
+    jumps.appendChild(btn);
+  }
+
+  renderMessages();
+  if (reset) goToFrame(liveTimer ? timeline.length - 1 : 0);
+  else if (wasAtEnd) goToFrame(timeline.length - 1);
+  else {
+    document.getElementById("frame-counter").textContent = `${currentIdx} / ${timeline.length - 1}`;
+    renderSidebar(timeline[currentIdx].stateAfter);
+  }
+
+  // Auto-stop live polling once GAME_OVER arrives
+  if (liveTimer && liveState && liveState.phase === "game_over") {
+    stopLiveMode();
+  }
+  return true;
+}
+
+function loadJsonlText(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  if (!processParsedLines(lines, true)) {
+    alert("Archivo .jsonl inválido (no se encontró match_header).");
+  }
+}
+
+async function pollLiveLog() {
+  if (!activeLogUrl) return;
+  try {
+    const sep = activeLogUrl.includes("?") ? "&" : "?";
+    const resp = await fetch(`${activeLogUrl}${sep}_t=${Date.now()}`, { cache: "no-store" });
+    if (!resp.ok) return;
+    const text = await resp.text();
+    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (lines.length > lastLoadedLineCount) {
+      processParsedLines(lines, lastLoadedLineCount === 0);
+    }
+  } catch (err) {
+    console.warn("Live poll error:", err);
+  }
+}
+
+function startLiveMode() {
+  if (!activeLogUrl) {
+    alert("El modo LIVE requiere abrir una partida desde el servidor local (?log=/logs/...).");
+    return;
+  }
+  stopPlayback();
+  const btn = document.getElementById("btn-live");
+  btn.classList.add("live-on");
+  btn.textContent = "🔴 LIVE";
+  pollLiveLog();
+  if (!liveTimer) liveTimer = setInterval(pollLiveLog, 1500);
+}
+
+function stopLiveMode() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  const btn = document.getElementById("btn-live");
+  btn.classList.remove("live-on");
+  btn.textContent = "⚪ LIVE";
+}
+
+function axialToPixel(q, r) {
+  return {
+    x: HEX_SIZE * SQRT3 * (q + r / 2),
+    y: HEX_SIZE * 1.5 * r
+  };
+}
+
+function hexPolygonPoints(cx, cy, size) {
+  const pts = [];
+  for (let i = 0; i < 6; i++) {
+    const angle = (Math.PI / 180) * (60 * i - 30);
+    pts.push(`${(cx + size * Math.cos(angle)).toFixed(1)},${(cy + size * Math.sin(angle)).toFixed(1)}`);
+  }
+  return pts.join(" ");
+}
+
+function renderBoard(state, focusSystems) {
+  const g = document.getElementById("viewport-g");
+  g.innerHTML = "";
+  g.setAttribute("transform", `translate(${panX}, ${panY}) scale(${zoom})`);
+
+  const focusSet = new Set(focusSystems || []);
+
+  // Draw wormhole dashed connectors
+  const alphaCoords = [], betaCoords = [];
+  for (const sys of Object.values(state.systems)) {
+    const pt = axialToPixel(sys.coords[0], sys.coords[1]);
+    if (sys.wormhole === "alpha") alphaCoords.push(pt);
+    if (sys.wormhole === "beta") betaCoords.push(pt);
+  }
+  const drawWhLinks = (pts, color) => {
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        line.setAttribute("x1", pts[i].x); line.setAttribute("y1", pts[i].y);
+        line.setAttribute("x2", pts[j].x); line.setAttribute("y2", pts[j].y);
+        line.setAttribute("stroke", color); line.setAttribute("stroke-opacity", "0.28");
+        line.setAttribute("stroke-width", "1.5"); line.setAttribute("stroke-dasharray", "5,5");
+        g.appendChild(line);
+      }
+    }
+  };
+  drawWhLinks(alphaCoords, "#f97316");
+  drawWhLinks(betaCoords, "#22d3ee");
+
+  for (const sys of Object.values(state.systems)) {
+    const { x, y } = axialToPixel(sys.coords[0], sys.coords[1]);
+    const hasSpotlightToken = spotlightFaction && (sys.command_tokens || []).includes(spotlightFaction);
+    const dimClass = spotlightFaction ? (hasSpotlightToken ? " token-spotlight" : " token-dimmed") : "";
+    const grp = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    grp.setAttribute("class", `hex-group${selectedSystemId === sys.system_id ? " selected" : ""}${focusSet.has(sys.system_id) ? " event-focus" : ""}${dimClass}`);
+    grp.onclick = (e) => { e.stopPropagation(); selectedSystemId = sys.system_id; renderInspector(state); renderBoard(state, focusSystems); };
+
+    // Hex fill
+    let fill = "#0f172a";
+    let stroke = "#233554";
+    if (sys.kind === "mecatol") { fill = "url(#mecatol-grad)"; stroke = "#d97706"; }
+    else if (sys.kind === "home" && sys.home_faction) { stroke = factionColors[sys.home_faction] || "#64748b"; fill = "#111c33"; }
+    else if (sys.anomaly === "supernova") { fill = "url(#supernova-grad)"; stroke = "#dc2626"; }
+    else if (sys.anomaly === "nebula") { fill = "url(#nebula-grad)"; stroke = "#7c3aed"; }
+    else if (sys.anomaly === "gravity_rift") { fill = "url(#rift-grad)"; stroke = "#06b6d4"; }
+    else if (sys.anomaly === "asteroid_field") { fill = "#1c1f2b"; stroke = "#64748b"; }
+    if (hasSpotlightToken) stroke = factionColors[spotlightFaction] || "#f5c542";
+
+    const poly = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+    poly.setAttribute("class", "hex-poly");
+    poly.setAttribute("points", hexPolygonPoints(x, y, HEX_SIZE - 2));
+    poly.setAttribute("fill", fill);
+    poly.setAttribute("stroke", stroke);
+    poly.setAttribute("stroke-width", sys.kind === "home" || sys.kind === "mecatol" ? "2.2" : "1.2");
+    grp.appendChild(poly);
+
+    // System ID label (top)
+    const idTxt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    idTxt.setAttribute("x", x);
+    idTxt.setAttribute("y", y - 34);
+    idTxt.setAttribute("text-anchor", "middle");
+    idTxt.setAttribute("fill", "#64748b");
+    idTxt.setAttribute("font-size", "8.5");
+    idTxt.setAttribute("font-weight", "700");
+    idTxt.textContent = sys.kind === "home" ? sys.home_faction.toUpperCase() : (sys.kind === "mecatol" ? "MECATOL" : sys.system_id);
+    grp.appendChild(idTxt);
+
+    // Wormhole badge
+    if (sys.wormhole) {
+      const wc = sys.wormhole === "alpha" ? "#fb923c" : "#22d3ee";
+      const wTxt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      wTxt.setAttribute("x", x - 31);
+      wTxt.setAttribute("y", y - 14);
+      wTxt.setAttribute("fill", wc);
+      wTxt.setAttribute("font-size", "12");
+      wTxt.setAttribute("font-weight", "800");
+      wTxt.textContent = sys.wormhole === "alpha" ? "α" : "β";
+      grp.appendChild(wTxt);
+    }
+
+    // Anomaly label
+    if (sys.anomaly) {
+      const aTxt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      aTxt.setAttribute("x", x);
+      aTxt.setAttribute("y", y + 4);
+      aTxt.setAttribute("text-anchor", "middle");
+      aTxt.setAttribute("fill", "#cbd5e1");
+      aTxt.setAttribute("font-size", "8.5");
+      aTxt.setAttribute("font-weight", "700");
+      aTxt.textContent = sys.anomaly.replace("_", " ").toUpperCase();
+      grp.appendChild(aTxt);
+    }
+
+    // Command / Tactic tokens (bold labeled TI4 triangles along top-right / top arc)
+    const tokens = sys.command_tokens || [];
+    tokens.forEach((f, idx) => {
+      const col = factionColors[f] || "#fff";
+      const abbr = FACTION_ABBR[f] || f.slice(0, 2).toUpperCase();
+      // Place neatly along the upper-right / upper-left hex rim
+      const cx = x + 27 - idx * 14;
+      const cy = y - 22;
+      const tGrp = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      const titleEl = document.createElementNS("http://www.w3.org/2000/svg", "title");
+      titleEl.textContent = `Ficha de táctica: ${f.toUpperCase()} en sistema [${sys.system_id}]`;
+      tGrp.appendChild(titleEl);
+
+      const chip = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+      chip.setAttribute("points", `${cx},${cy - 8} ${cx + 7.5},${cy + 5.5} ${cx - 7.5},${cy + 5.5}`);
+      chip.setAttribute("fill", col);
+      chip.setAttribute("stroke", "#020617");
+      chip.setAttribute("stroke-width", "1.4");
+      tGrp.appendChild(chip);
+
+      const lbl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      lbl.setAttribute("x", cx);
+      lbl.setAttribute("y", cy + 3.8);
+      lbl.setAttribute("text-anchor", "middle");
+      lbl.setAttribute("fill", "#020617");
+      lbl.setAttribute("font-size", "6.2");
+      lbl.setAttribute("font-weight", "900");
+      lbl.textContent = abbr;
+      tGrp.appendChild(lbl);
+
+      grp.appendChild(tGrp);
+    });
+
+    // Planets inside hex
+    const nPlanets = sys.planets.length;
+    sys.planets.forEach((pl, idx) => {
+      let px = x, py = y - 4;
+      if (nPlanets === 2) { px = x + (idx === 0 ? -18 : 18); py = y - 6; }
+      else if (nPlanets === 3) {
+        const offsets = [[-19, -12], [19, -12], [0, 8]];
+        px = x + offsets[idx][0]; py = y + offsets[idx][1];
+      }
+      const r = nPlanets === 1 ? (sys.kind === "mecatol" ? 19 : 15) : (nPlanets === 2 ? 12.5 : 10.5);
+      const ownerColor = pl.owner ? (factionColors[pl.owner] || "#94a3b8") : "#334155";
+
+      const circ = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      circ.setAttribute("cx", px); circ.setAttribute("cy", py); circ.setAttribute("r", r);
+      circ.setAttribute("fill", pl.exhausted ? "#1e293b" : ownerColor);
+      circ.setAttribute("fill-opacity", pl.owner ? (pl.exhausted ? "0.85" : "0.38") : "0.45");
+      circ.setAttribute("stroke", ownerColor);
+      circ.setAttribute("stroke-width", pl.owner ? "2" : "1.2");
+      if (pl.exhausted) circ.setAttribute("stroke-dasharray", "3,2");
+      grp.appendChild(circ);
+
+      // Res / Inf label
+      const ri = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      ri.setAttribute("x", px); ri.setAttribute("y", py + 3);
+      ri.setAttribute("text-anchor", "middle");
+      ri.setAttribute("fill", "#f8fafc");
+      ri.setAttribute("font-size", nPlanets === 3 ? "8" : "9");
+      ri.setAttribute("font-weight", "800");
+      ri.textContent = `${pl.resources}/${pl.influence}`;
+      grp.appendChild(ri);
+
+      // Ground units summary (infantry, PDS, SD)
+      const inf = pl.units?.infantry || 0;
+      const pds = pl.units?.pds || 0;
+      const sd = pl.units?.space_dock || 0;
+      const parts = [];
+      if (inf > 0) parts.push(`${inf}I`);
+      if (pds > 0) parts.push(`${pds}P`);
+      if (sd > 0) parts.push(`SD`);
+      if (parts.length > 0) {
+        const gt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        gt.setAttribute("x", px); gt.setAttribute("y", py + r + 8);
+        gt.setAttribute("text-anchor", "middle");
+        gt.setAttribute("fill", "#e2e8f0");
+        gt.setAttribute("font-size", "7.5");
+        gt.setAttribute("font-weight", "700");
+        gt.textContent = parts.join(" ");
+        grp.appendChild(gt);
+      }
+    });
+
+    // Custodians badge on Mecatol
+    if (sys.kind === "mecatol" && !state.custodians_claimed) {
+      const cb = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      cb.setAttribute("x", x); cb.setAttribute("y", y - 16);
+      cb.setAttribute("text-anchor", "middle");
+      cb.setAttribute("fill", "#f5c542");
+      cb.setAttribute("font-size", "7.5");
+      cb.setAttribute("font-weight", "800");
+      cb.textContent = "★ CUSTODIANS";
+      grp.appendChild(cb);
+    }
+
+    // Space Fleets (bottom area of hex)
+    const fleetEntries = Object.entries(sys.space_units || {}).filter(([, fl]) => Object.keys(fl.units || {}).length > 0);
+    fleetEntries.forEach(([fid, fl], idx) => {
+      const fy = y + 29 - idx * 12;
+      const col = factionColors[fid] || "#e2e8f0";
+      const summary = Object.entries(fl.units)
+        .filter(([, c]) => c > 0)
+        .map(([u, c]) => `${c}${UNIT_ABBR[u] || u}${(fl.damaged?.[u] || 0) > 0 ? "*" : ""}`)
+        .join(" ");
+
+      const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      const w = Math.min(82, Math.max(30, summary.length * 4.8 + 8));
+      rect.setAttribute("x", x - w / 2); rect.setAttribute("y", fy - 8);
+      rect.setAttribute("width", w); rect.setAttribute("height", 11);
+      rect.setAttribute("rx", "3");
+      rect.setAttribute("fill", "#070b14");
+      rect.setAttribute("fill-opacity", "0.88");
+      rect.setAttribute("stroke", col);
+      rect.setAttribute("stroke-width", "1.2");
+      grp.appendChild(rect);
+
+      const ft = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      ft.setAttribute("x", x); ft.setAttribute("y", fy);
+      ft.setAttribute("text-anchor", "middle");
+      ft.setAttribute("fill", col);
+      ft.setAttribute("font-size", "7.8");
+      ft.setAttribute("font-weight", "800");
+      ft.textContent = summary;
+      grp.appendChild(ft);
+    });
+
+    g.appendChild(grp);
+  }
+}
+
+function renderSidebar(state) {
+  document.getElementById("hdr-round").textContent = `${state.round} / ${state.max_rounds}`;
+  document.getElementById("hdr-phase").textContent = state.phase.toUpperCase();
+  document.getElementById("hdr-speaker").textContent = (state.speaker || "-").toUpperCase();
+  document.getElementById("hdr-custodians").textContent = state.custodians_claimed
+    ? `Reclamado (${state.custodians_claimed_by})`
+    : "Sin reclamar";
+
+  const activeFaction = state.phase === "action" && state.turn_order?.length
+    ? state.turn_order[state.active_player_idx]
+    : null;
+
+  const pList = document.getElementById("players-list");
+  pList.innerHTML = "";
+  const sortedPlayers = Object.values(state.players).sort((a, b) => b.vp - a.vp || a.seat - b.seat);
+  const vpGoal = state.vp_to_win || 10;
+
+  for (const pl of sortedPlayers) {
+    const col = factionColors[pl.faction] || "#94a3b8";
+    const card = document.createElement("div");
+    card.className = `player-card${pl.faction === activeFaction ? " active" : ""}${pl.passed ? " passed" : ""}`;
+    card.style.borderLeftColor = col;
+
+    const agentLabel = matchHeader?.agent_labels?.[pl.faction] || "";
+    const ls = llmStats[pl.faction];
+    let llmLine = "";
+    if (ls && ls.calls > 0) {
+      const compPct = (((ls.calls - ls.illegal) / ls.calls) * 100).toFixed(0);
+      const totIn = ls.input + ls.cacheRead + ls.cacheWrite;
+      const cachePct = totIn > 0 ? ((ls.cacheRead / totIn) * 100).toFixed(0) : "0";
+      llmLine = `<div style="font-size:10px;color:#38bdf8;margin-top:3px;">LLM: ${ls.calls} calls • ${compPct}% legal • ${cachePct}% cache • $${ls.cost.toFixed(4)}</div>`;
+    }
+    const scHtml = (pl.strategy_cards || []).map(c => {
+      const exh = (pl.exhausted_strategy_cards || []).includes(c);
+      return `<span class="sc-tag${exh ? " exhausted" : ""}">${c}</span>`;
+    }).join("");
+
+    // Systems currently holding this faction's command/tactic token on the board
+    const lockedSystems = Object.values(state.systems)
+      .filter(s => (s.command_tokens || []).includes(pl.faction))
+      .map(s => s.system_id)
+      .sort();
+    const isSpot = spotlightFaction === pl.faction;
+    const lockedChips = lockedSystems.length > 0
+      ? lockedSystems.map(sid => `<span class="token-chip" data-sys="${sid}" style="border-color:${col}">▲ ${sid}</span>`).join("")
+      : `<span style="font-size:10px;color:var(--muted);">ninguno</span>`;
+
+    card.innerHTML = `
+      <div class="player-head">
+        <div class="player-name">
+          <span class="faction-dot" style="background:${col}"></span>
+          <span>${pl.faction.toUpperCase()}</span>
+          ${state.speaker === pl.faction ? `<span title="Speaker" style="color:var(--gold)">👑</span>` : ""}
+          ${pl.passed ? `<span style="font-size:10px;color:var(--muted)">(PASS)</span>` : ""}
+          ${state.winner === pl.faction ? `<span style="font-size:10px;color:var(--gold)">🏆 WIN</span>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;">
+          <button class="spotlight-btn${isSpot ? " on" : ""}" data-spot="${pl.faction}" title="Resaltar sistemas con fichas de ${pl.faction.toUpperCase()}">▲ ${lockedSystems.length}</button>
+          <span class="vp-badge">${pl.vp} PV</span>
+        </div>
+      </div>
+      <div class="vp-bar"><div style="width:${Math.min(100, (pl.vp / vpGoal) * 100)}%;background:${col}"></div></div>
+      <div class="player-stats">
+        <span>Tokens: <strong>${pl.tactic_tokens}/${pl.fleet_tokens}/${pl.strategy_tokens}</strong></span>
+        <span>TG/Cm: <strong>${pl.trade_goods}/${pl.commodities}</strong></span>
+        <span>Tech/AC: <strong>${pl.technologies.length}/${pl.action_cards.length}</strong></span>
+      </div>
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:5px;">
+        <span style="font-size:10px;color:var(--muted);">En tablero (R${state.round}):</span>
+        ${lockedChips}
+      </div>
+      ${agentLabel ? `<div style="font-size:10px;color:var(--muted);margin-top:3px;">Agente: ${agentLabel}</div>` : ""}
+      ${llmLine}
+      ${scHtml ? `<div class="sc-row">${scHtml}</div>` : ""}
+    `;
+    card.querySelectorAll(".token-chip").forEach(el => {
+      el.onclick = () => {
+        selectedSystemId = el.dataset.sys;
+        renderInspector(state);
+        renderBoard(state, timeline[currentIdx]?.focusSystems || []);
+      };
+    });
+    const spotBtn = card.querySelector(".spotlight-btn");
+    if (spotBtn) {
+      spotBtn.onclick = () => {
+        spotlightFaction = spotlightFaction === pl.faction ? null : pl.faction;
+        renderSidebar(state);
+        renderBoard(state, timeline[currentIdx]?.focusSystems || []);
+        renderTokensTab(state);
+      };
+    }
+    pList.appendChild(card);
+  }
+
+  // Public objectives
+  const oList = document.getElementById("objectives-list");
+  oList.innerHTML = "";
+  for (const oid of state.revealed_public_objectives || []) {
+    const scorers = Object.values(state.players).filter(pl => pl.scored_objectives.includes(oid));
+    const dots = scorers.map(pl => `<span class="faction-dot" title="${pl.faction}" style="background:${factionColors[pl.faction]}"></span>`).join("");
+    const el = document.createElement("div");
+    el.className = "obj-item";
+    el.innerHTML = `
+      <div class="obj-head"><span>${oid.replace(/_/g, " ")}</span><span style="color:var(--gold);font-size:10.5px;">${scorers.length} anot.</span></div>
+      <div class="dot-row">${dots || '<span style="color:var(--muted);font-size:10px;">Sin anotar</span>'}</div>
+    `;
+    oList.appendChild(el);
+  }
+
+  // Active laws
+  const lList = document.getElementById("laws-list");
+  if (state.active_laws && state.active_laws.length > 0) {
+    lList.innerHTML = `<div style="font-size:10.5px;color:var(--muted);margin-bottom:4px;text-transform:uppercase;">Leyes Activas</div>` +
+      state.active_laws.map(law => `<div class="obj-item"><strong>${law.agenda_id.replace(/_/g, " ")}</strong> → ${law.elected_outcome}</div>`).join("");
+  } else {
+    lList.innerHTML = "";
+  }
+}
+
+function renderTokensTab(state) {
+  const pane = document.getElementById("tab-tokens");
+  if (!state) return;
+  const factions = Object.keys(state.players).sort();
+  const curSeq = timeline[currentIdx]?.event?.seq ?? 0;
+
+  // 1. Live active command tokens currently on the board at currentIdx
+  let liveRows = "";
+  for (const f of factions) {
+    const col = factionColors[f] || "#94a3b8";
+    const sids = Object.values(state.systems)
+      .filter(s => (s.command_tokens || []).includes(f))
+      .map(s => s.system_id)
+      .sort();
+    const chips = sids.length
+      ? sids.map(sid => `<span class="token-chip" data-sys="${sid}" style="border-color:${col}">▲ ${sid}</span>`).join(" ")
+      : `<span style="color:var(--muted)">—</span>`;
+    liveRows += `<tr><td><strong style="color:${col}">${f.toUpperCase()}</strong></td><td>${chips}</td></tr>`;
+  }
+
+  // 2. Historical tactic/command tokens placed per round (up to currentSeq)
+  const rounds = Object.keys(tokensByRoundHistory).map(Number).sort((a, b) => b - a);
+  let histHtml = "";
+  for (const r of rounds) {
+    const rMap = tokensByRoundHistory[r] || {};
+    let rRows = "";
+    let anyInRound = false;
+    for (const f of factions) {
+      const col = factionColors[f] || "#94a3b8";
+      const entries = (rMap[f] || []).filter(e => e.seq <= curSeq);
+      if (entries.length > 0) anyInRound = true;
+      const chips = entries.length
+        ? entries.map(e => `<span class="token-chip" data-sys="${e.system_id}" style="border-color:${col};${e.removed ? "opacity:0.5;text-decoration:line-through;" : ""}" title="Evento #${e.seq} (${e.kind})">▲ ${e.system_id}</span>`).join(" ")
+        : `<span style="color:var(--muted)">—</span>`;
+      rRows += `<tr><td><strong style="color:${col}">${f.toUpperCase()}</strong></td><td>${chips}</td></tr>`;
+    }
+    if (anyInRound) {
+      histHtml += `<div class="inspector-box">
+        <h4>Ronda ${r}${r === state.round ? " (Actual)" : ""}</h4>
+        <table class="token-matrix"><tbody>${rRows}</tbody></table>
+      </div>`;
+    }
+  }
+
+  pane.innerHTML = `
+    <div class="inspector-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <h4 style="margin:0;">Fichas en Tablero Ahora (R${state.round})</h4>
+        ${spotlightFaction ? `<button class="spotlight-btn on" id="clear-spot">Quitar filtro (${spotlightFaction.toUpperCase()})</button>` : ""}
+      </div>
+      <div style="font-size:10.5px;color:var(--muted);margin-bottom:4px;">Haz clic en cualquier sistema para inspeccionarlo, o usa el botón ▲ en una facción para resaltarla en el mapa.</div>
+      <table class="token-matrix"><tbody>${liveRows}</tbody></table>
+    </div>
+    <div style="font-size:10.5px;color:var(--muted);text-transform:uppercase;margin:8px 0 4px;">Historial de Activaciones por Ronda</div>
+    ${histHtml || '<div style="color:var(--muted);font-size:11.5px;">Aún no se han colocado fichas de táctica en el tablero.</div>'}
+  `;
+
+  pane.querySelectorAll(".token-chip").forEach(el => {
+    el.onclick = () => {
+      selectedSystemId = el.dataset.sys;
+      renderInspector(state);
+      renderBoard(state, timeline[currentIdx]?.focusSystems || []);
+    };
+  });
+  const clr = document.getElementById("clear-spot");
+  if (clr) {
+    clr.onclick = () => {
+      spotlightFaction = null;
+      renderSidebar(state);
+      renderBoard(state, timeline[currentIdx]?.focusSystems || []);
+      renderTokensTab(state);
+    };
+  }
+}
+
+function renderInspector(state) {
+  const pane = document.getElementById("tab-inspector");
+  if (!selectedSystemId || !state.systems[selectedSystemId]) {
+    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Haz clic en cualquier hexágono del mapa para inspeccionarlo.</div>`;
+    return;
+  }
+  const sys = state.systems[selectedSystemId];
+  let html = `<div class="inspector-box">
+    <h4>Sistema [${sys.system_id}] (${sys.kind.toUpperCase()})</h4>
+    <div class="kv"><span>Coords axiales</span><strong>(${sys.coords[0]}, ${sys.coords[1]})</strong></div>
+    <div class="kv"><span>Anillo</span><strong>${sys.ring}</strong></div>
+    <div class="kv"><span>Anomalía</span><strong>${sys.anomaly || "Ninguna"}</strong></div>
+    <div class="kv"><span>Wormhole</span><strong>${sys.wormhole || "Ninguno"}</strong></div>
+    <div class="kv"><span>Command Tokens</span><strong>${(sys.command_tokens || []).join(", ") || "Ninguno"}</strong></div>
+  </div>`;
+
+  if (sys.planets.length > 0) {
+    html += `<div class="inspector-box"><h4>Planetas</h4>`;
+    for (const p of sys.planets) {
+      const unitsStr = Object.entries(p.units || {}).map(([u,c]) => `${c}× ${u}`).join(", ") || "Sin unidades";
+      html += `<div style="padding:5px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+        <div style="display:flex;justify-content:space-between;">
+          <strong>${p.name}</strong>
+          <span style="color:${p.owner ? factionColors[p.owner] : 'var(--muted)'}">${p.owner ? p.owner.toUpperCase() : "NEUTRAL"} ${p.exhausted ? "(Agotado)" : ""}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);">Res: ${p.resources} | Inf: ${p.influence}${p.trait ? ` | ${p.trait}` : ""}${p.tech_specialty ? ` | Tech: ${p.tech_specialty}` : ""}</div>
+        <div style="font-size:11px;margin-top:2px;">Unidades: ${unitsStr}</div>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+
+  const fleets = Object.entries(sys.space_units || {});
+  html += `<div class="inspector-box"><h4>Flotas en Espacio</h4>`;
+  if (fleets.length === 0) {
+    html += `<div style="color:var(--muted);font-size:11.5px;">Espacio vacío</div>`;
+  } else {
+    for (const [fid, fl] of fleets) {
+      const uStr = Object.entries(fl.units || {}).map(([u,c]) => {
+        const d = fl.damaged?.[u] || 0;
+        return `${c}× ${u}${d > 0 ? ` (${d} dañ.)` : ""}`;
+      }).join(", ");
+      html += `<div style="margin-bottom:4px;"><strong style="color:${factionColors[fid]}">${fid.toUpperCase()}:</strong> ${uStr}</div>`;
+    }
+  }
+  html += `</div>`;
+  pane.innerHTML = html;
+}
+
+const HIDDEN_FEED_EVENTS = new Set([
+  "TACTICAL_STATE_UPDATED",
+  "TURN_ADVANCED",
+  "SECONDARY_QUEUE_SET",
+  "NEGOTIATION_QUEUE_UPDATED",
+  "STATUS_SCORE_STEP_DONE",
+  "REACTIVE_WINDOW_OPENED",
+  "REACTIVE_WINDOW_RESOLVED"
+]);
+
+function renderEventFeed() {
+  const pane = document.getElementById("tab-events");
+  // Show a window of meaningful events around currentIdx for crisp readability
+  const start = Math.max(0, currentIdx - 60);
+  const end = Math.min(timeline.length - 1, currentIdx + 60);
+  pane.innerHTML = "";
+  for (let i = end; i >= start; i--) {
+    const item = timeline[i];
+    const ev = item.event;
+    if (i !== currentIdx && HIDDEN_FEED_EVENTS.has(ev.event_type)) continue;
+    const isCombat = ["COMBAT_STARTED", "COMBAT_ROUND_RESOLVED", "COMBAT_ENDED", "SPACE_CANNON_FIRED", "SPACE_CANNON_DEFENSE_FIRED", "BOMBARDMENT_RESOLVED", "AFB_RESOLVED"].includes(ev.event_type);
+    const isVp = ["OBJECTIVE_SCORED", "VP_CHANGED", "CUSTODIANS_CLAIMED", "GAME_ENDED"].includes(ev.event_type);
+    const isDiplo = ["DIPLOMACY_MESSAGE_SENT", "TRANSACTION_PROPOSED", "TRANSACTION_COUNTERED", "TRANSACTION_RESOLVED"].includes(ev.event_type);
+    const isReactive = ["CEASEFIRE_TRIGGERED", "PARLEY_TRIGGERED", "ACTION_CARD_CANCELLED", "QUASH_TRIGGERED", "VETO_TRIGGERED", "AGENDA_BRIBERY_ADDED"].includes(ev.event_type);
+
+    const row = document.createElement("div");
+    row.className = `event-row${i === currentIdx ? " current" : ""}${isCombat ? " combat" : ""}${isVp ? " vp" : ""}${isDiplo ? " diplomacy" : ""}${isReactive ? " reactive" : ""}`;
+    row.onclick = () => goToFrame(i);
+
+    let diceHtml = "";
+    const p = ev.payload || {};
+    if (ev.event_type === "COMBAT_ROUND_RESOLVED") {
+      const mk = (rolls, label) => (rolls || []).length ? `<div><span style="color:var(--muted);font-size:10px;">${label}: </span>` +
+        rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${UNIT_ABBR[r.unit]||r.unit}:${r.roll}</span>`).join("") + `</div>` : "";
+      diceHtml = mk(p.attacker_rolls, "Atq") + mk(p.defender_rolls, "Def");
+    } else if (ev.event_type === "SPACE_CANNON_FIRED" || ev.event_type === "BOMBARDMENT_RESOLVED") {
+      diceHtml = `<div>` + (p.rolls || []).map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${r.roll}</span>`).join("") + `</div>`;
+    }
+
+    row.innerHTML = `
+      <div class="event-meta"><span>#${ev.seq} • R${ev.round} ${ev.phase}</span><span>${ev.event_type}</span></div>
+      <div>${formatEventText(ev)}</div>
+      ${diceHtml}
+    `;
+    pane.appendChild(row);
+  }
+}
+
+function renderMessages() {
+  const curSeq = timeline[currentIdx]?.event?.seq ?? Infinity;
+  const visible = messages.filter(m => (m.seq ?? 0) <= curSeq);
+  document.getElementById("msg-count").textContent = `${visible.length}`;
+  const pane = document.getElementById("tab-diplomacy");
+  if (visible.length === 0) {
+    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Sin mensajes ni transacciones diplomáticas hasta el evento #${curSeq === Infinity ? 0 : curSeq}.</div>`;
+    return;
+  }
+  pane.innerHTML = [...visible].reverse().map(m => {
+    if (m.kind === "message") {
+      const badgeCls = m.channel === "private" ? "private" : "public";
+      const recStr = m.channel === "private" && (m.recipients || []).length
+        ? m.recipients.map(r => r.toUpperCase()).join(", ")
+        : "TODOS";
+      return `
+        <div class="inspector-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:10.5px;color:var(--muted);margin-bottom:5px;">
+            <span><strong style="color:${factionColors[m.sender] || '#fff'}">${escapeHtml((m.sender || "").toUpperCase())}</strong> → ${escapeHtml(recStr)}</span>
+            <span>R${m.round} <span class="diplo-badge ${badgeCls}">${escapeHtml(m.channel)}</span></span>
+          </div>
+          <div style="font-size:12px;line-height:1.45;">${escapeHtml(m.content)}</div>
+        </div>`;
+    }
+    let badgeCls = "tx";
+    let badgeTxt = "PROPUESTA";
+    if (m.kind === "TRANSACTION_COUNTERED") { badgeCls = "counter"; badgeTxt = "CONTRAOFERTA"; }
+    else if (m.kind === "TRANSACTION_RESOLVED") {
+      badgeCls = m.accepted ? "accepted" : "declined";
+      badgeTxt = m.accepted ? "ACEPTADO" : "RECHAZADO";
+    }
+    const propCol = factionColors[m.proposer] || "#fff";
+    const targCol = factionColors[m.target] || "#fff";
+    const noteHtml = m.non_binding_note
+      ? `<div style="margin-top:5px;font-size:11px;color:var(--muted);font-style:italic;">Nota no vinculante: "${escapeHtml(m.non_binding_note)}"</div>`
+      : "";
+    return `
+      <div class="inspector-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:10.5px;color:var(--muted);margin-bottom:4px;">
+          <span><strong style="color:${propCol}">${escapeHtml((m.proposer || "").toUpperCase())}</strong> ⇄ <strong style="color:${targCol}">${escapeHtml((m.target || "").toUpperCase())}</strong></span>
+          <span>R${m.round} <span class="diplo-badge ${badgeCls}">${badgeTxt}</span></span>
+        </div>
+        ${m.offer || m.request ? `<div class="deal-grid">
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">OFRECE</div><strong>${escapeHtml(formatBundleText(m.offer))}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">PIDE</div><strong>${escapeHtml(formatBundleText(m.request))}</strong></div>
+        </div>` : ""}
+        ${noteHtml}
+      </div>`;
+  }).join("");
+}
+
+function goToFrame(idx) {
+  if (timeline.length === 0) return;
+  currentIdx = Math.max(0, Math.min(timeline.length - 1, idx));
+  const frame = timeline[currentIdx];
+  const state = frame.stateAfter;
+
+  document.getElementById("scrubber").value = currentIdx;
+  document.getElementById("frame-counter").textContent = `${currentIdx} / ${timeline.length - 1}`;
+  document.getElementById("current-event-banner").textContent = `#${frame.event.seq} — ${formatEventText(frame.event)}`;
+
+  document.querySelectorAll(".round-btn").forEach(btn => {
+    btn.classList.toggle("active", Number(btn.dataset.round) === state.round);
+  });
+
+  renderBoard(state, frame.focusSystems);
+  renderSidebar(state);
+  renderTokensTab(state);
+  renderInspector(state);
+  renderEventFeed();
+  renderMessages();
+}
+
+function stopPlayback() {
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  document.getElementById("btn-play").textContent = "▶ Play";
+}
+
+function togglePlayback() {
+  if (playTimer) { stopPlayback(); return; }
+  if (currentIdx >= timeline.length - 1) goToFrame(0);
+  const ms = Number(document.getElementById("speed-select").value);
+  document.getElementById("btn-play").textContent = "⏸ Pausa";
+  playTimer = setInterval(() => {
+    if (currentIdx >= timeline.length - 1) { stopPlayback(); return; }
+    goToFrame(currentIdx + 1);
+  }, ms);
+}
+
+// Event listeners
+document.getElementById("btn-prev").onclick = () => { stopPlayback(); goToFrame(currentIdx - 1); };
+document.getElementById("btn-next").onclick = () => { stopPlayback(); goToFrame(currentIdx + 1); };
+document.getElementById("btn-play").onclick = togglePlayback;
+document.getElementById("scrubber").oninput = (e) => { stopPlayback(); goToFrame(Number(e.target.value)); };
+document.getElementById("speed-select").onchange = () => { if (playTimer) { stopPlayback(); togglePlayback(); } };
+document.getElementById("btn-next-combat").onclick = () => {
+  stopPlayback();
+  for (let i = currentIdx + 1; i < timeline.length; i++) {
+    if (timeline[i].event.event_type === "COMBAT_STARTED") { goToFrame(i); return; }
+  }
+};
+document.getElementById("btn-reset-view").onclick = () => {
+  panX = 0; panY = 0; zoom = 1;
+  if (timeline[currentIdx]) renderBoard(timeline[currentIdx].stateAfter, timeline[currentIdx].focusSystems);
+};
+
+// Tabs
+document.querySelectorAll(".tab").forEach(tab => {
+  tab.onclick = () => {
+    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+    tab.classList.add("active");
+    document.getElementById(`tab-${tab.dataset.tab}`).classList.add("active");
+  };
+});
+
+// File upload & drag/drop
+document.getElementById("file-input").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  loadJsonlText(await file.text());
+};
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  const file = e.dataTransfer?.files?.[0];
+  if (file) loadJsonlText(await file.text());
+});
+
+// Keyboard shortcuts
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.key === "ArrowRight") { stopPlayback(); goToFrame(currentIdx + 1); }
+  else if (e.key === "ArrowLeft") { stopPlayback(); goToFrame(currentIdx - 1); }
+  else if (e.key === " ") { e.preventDefault(); togglePlayback(); }
+});
+
+// SVG Pan & Zoom
+const svgEl = document.getElementById("galaxy-svg");
+svgEl.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.12 : 0.89;
+  zoom = Math.max(0.45, Math.min(2.6, zoom * factor));
+  document.getElementById("viewport-g").setAttribute("transform", `translate(${panX}, ${panY}) scale(${zoom})`);
+});
+svgEl.addEventListener("mousedown", (e) => { isDragging = true; dragStart = { x: e.clientX - panX, y: e.clientY - panY }; });
+window.addEventListener("mouseup", () => { isDragging = false; });
+window.addEventListener("mousemove", (e) => {
+  if (!isDragging) return;
+  panX = e.clientX - dragStart.x;
+  panY = e.clientY - dragStart.y;
+  document.getElementById("viewport-g").setAttribute("transform", `translate(${panX}, ${panY}) scale(${zoom})`);
+});
+
+document.getElementById("btn-live").onclick = () => {
+  if (liveTimer) stopLiveMode();
+  else startLiveMode();
+};
+
+// Auto-load ?log=... query parameter if served via `tibench view` (supports &live=1)
+(async function initFromQuery() {
+  const params = new URLSearchParams(window.location.search);
+  const logUrl = params.get("log");
+  const wantLive = params.get("live") === "1" || params.get("live") === "true";
+  if (logUrl) {
+    activeLogUrl = logUrl;
+    if (wantLive) {
+      startLiveMode();
+    } else {
+      try {
+        const resp = await fetch(logUrl, { cache: "no-store" });
+        if (resp.ok) loadJsonlText(await resp.text());
+      } catch (err) {
+        console.error("Failed to autoload log:", err);
+      }
+    }
+  }
+})();
+</script>
+</body>
+</html>

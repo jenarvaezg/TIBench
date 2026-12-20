@@ -1,0 +1,462 @@
+"""Deterministic combat resolution helpers (Space Cannon, AFB, Bombardment, Space & Ground)."""
+
+from __future__ import annotations
+
+import random
+from typing import Any
+
+from tibench.engine.map_gen import get_adjacent_systems
+from tibench.engine.models import AuthoritativeState, HitAssignment, SpaceFleet
+from tibench.rules.types import NON_FIGHTER_SHIPS, SHIP_TYPES, AnomalyType, FactionId, UnitType
+from tibench.rules.units import get_unit_spec
+
+
+def combat_roll_modifier(
+    state: AuthoritativeState,
+    faction: FactionId,
+    system_id: str,
+    is_defender: bool,
+    morale_boost: bool = False,
+    is_space: bool = True,
+) -> int:
+    """Return additive modifier applied to d10 roll (positive helps attacker/defender hit)."""
+    mod = 0
+    if faction == FactionId.SARDAKK:
+        mod += 1
+        # Sardakk Flagship C'Morran N'orr gives +1 to other ships in space combat
+        if is_space:
+            fleet = state.systems[system_id].space_units.get(faction)
+            if fleet and fleet.count(UnitType.FLAGSHIP) > 0:
+                mod += 1
+    elif faction == FactionId.JOL_NAR:
+        mod -= 1
+    if is_space and is_defender and state.systems[system_id].anomaly == AnomalyType.NEBULA:
+        mod += 1
+    if morale_boost:
+        mod += 1
+    return mod
+
+
+def roll_space_combat_side(
+    rng: random.Random,
+    state: AuthoritativeState,
+    faction: FactionId,
+    system_id: str,
+    is_defender: bool,
+    morale_boost: bool = False,
+    barony_reroll: bool = False,
+    hacan_flagship_bonus: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Roll combat dice for all ships of `faction` in `system_id`."""
+    fleet = state.systems[system_id].space_units.get(faction)
+    if fleet is None:
+        return [], 0
+    techs = set(state.players[faction].technologies)
+    mod = combat_roll_modifier(state, faction, system_id, is_defender, morale_boost, is_space=True)
+    if hacan_flagship_bonus and faction == FactionId.HACAN and fleet.count(UnitType.FLAGSHIP) > 0:
+        mod += 1
+
+    rolls: list[dict[str, Any]] = []
+    hits = 0
+    for utype in sorted(fleet.units.keys(), key=lambda u: u.value):
+        if utype not in SHIP_TYPES:
+            continue
+        count = fleet.count(utype)
+        if count <= 0:
+            continue
+        spec = get_unit_spec(utype, faction, techs)
+        if spec.combat is None:
+            continue
+        for _ in range(count * spec.combat_dice):
+            r = rng.randint(1, 10)
+            hit = (r + mod) >= spec.combat
+            rerolled = False
+            if not hit and barony_reroll:
+                r = rng.randint(1, 10)
+                hit = (r + mod) >= spec.combat
+                rerolled = True
+            extra_hits = 0
+            # Jol-Nar Flagship J.N.S. Hylarim: natural 9 or 10 produces 2 additional hits
+            if faction == FactionId.JOL_NAR and utype == UnitType.FLAGSHIP and r >= 9:
+                extra_hits = 2
+            if hit:
+                hits += 1 + extra_hits
+            rolls.append(
+                {
+                    "unit": utype.value,
+                    "roll": r,
+                    "target": spec.combat,
+                    "mod": mod,
+                    "hit": hit,
+                    "extra_hits": extra_hits,
+                    "rerolled": rerolled,
+                }
+            )
+    return rolls, hits
+
+
+def roll_afb_side(
+    rng: random.Random,
+    state: AuthoritativeState,
+    faction: FactionId,
+    system_id: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Roll Anti-Fighter Barrage dice for Destroyers."""
+    fleet = state.systems[system_id].space_units.get(faction)
+    if fleet is None:
+        return [], 0
+    techs = set(state.players[faction].technologies)
+    rolls: list[dict[str, Any]] = []
+    hits = 0
+    for utype, count in sorted(fleet.units.items(), key=lambda kv: kv[0].value):
+        if count <= 0:
+            continue
+        spec = get_unit_spec(utype, faction, techs)
+        if spec.afb_value is None or spec.afb_dice <= 0:
+            continue
+        for _ in range(count * spec.afb_dice):
+            r = rng.randint(1, 10)
+            hit = r >= spec.afb_value
+            if hit:
+                hits += 1
+            rolls.append({"unit": utype.value, "roll": r, "target": spec.afb_value, "hit": hit})
+    return rolls, hits
+
+
+def roll_space_cannon_against(
+    rng: random.Random,
+    state: AuthoritativeState,
+    shooter: FactionId,
+    target_faction: FactionId,
+    target_system_id: str,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Roll Space Cannon Offense from `shooter` against `target_faction` in `target_system_id`.
+
+    Returns (rolls, hits, graviton_non_fighter_only).
+    """
+    shooter_techs = set(state.players[shooter].technologies)
+    target_techs = set(state.players[target_faction].technologies)
+    mod = -1 if "antimass_deflectors" in target_techs else 0
+
+    dice_specs: list[tuple[UnitType, int, int]] = []  # (unit, target_val, dice)
+    adj_systems = set(get_adjacent_systems(state, target_system_id, include_wormholes=True))
+
+    for sid, sys in state.systems.items():
+        in_target = sid == target_system_id
+        in_adj = sid in adj_systems
+        if not in_target and not in_adj:
+            continue
+        # PDS on planets
+        for p in sys.planets:
+            if p.owner == shooter and p.unit_count(UnitType.PDS) > 0:
+                spec = get_unit_spec(UnitType.PDS, shooter, shooter_techs)
+                if spec.space_cannon_value is not None and (in_target or spec.space_cannon_range >= 1):
+                    dice_specs.append(
+                        (UnitType.PDS, spec.space_cannon_value, p.unit_count(UnitType.PDS) * spec.space_cannon_dice)
+                    )
+        # Xxcha Flagship Space Cannon
+        fleet = sys.space_units.get(shooter)
+        if fleet and fleet.count(UnitType.FLAGSHIP) > 0:
+            spec = get_unit_spec(UnitType.FLAGSHIP, shooter, shooter_techs)
+            if spec.space_cannon_value is not None and (in_target or spec.space_cannon_range >= 1):
+                dice_specs.append(
+                    (UnitType.FLAGSHIP, spec.space_cannon_value, fleet.count(UnitType.FLAGSHIP) * spec.space_cannon_dice)
+                )
+
+    if not dice_specs:
+        return [], 0, False
+
+    # Plasma Scoring adds +1 die using best Space Cannon value
+    if "plasma_scoring" in shooter_techs:
+        best_val = min(v for _, v, _ in dice_specs)
+        dice_specs.append((UnitType.PDS, best_val, 1))
+
+    rolls: list[dict[str, Any]] = []
+    hits = 0
+    for utype, target_val, count in dice_specs:
+        for _ in range(count):
+            r = rng.randint(1, 10)
+            hit = (r + mod) >= target_val
+            if hit:
+                hits += 1
+            rolls.append({"unit": utype.value, "roll": r, "target": target_val, "mod": mod, "hit": hit})
+
+    non_fighter_only = "graviton_laser_system" in shooter_techs
+    return rolls, hits, non_fighter_only
+
+
+def roll_space_cannon_defense(
+    rng: random.Random,
+    state: AuthoritativeState,
+    defender: FactionId,
+    attacker: FactionId,
+    system_id: str,
+    planet_id: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Roll Space Cannon Defense from defending PDS on `planet_id` against invading infantry."""
+    planet = state.systems[system_id].get_planet(planet_id)
+    if planet is None or planet.owner != defender:
+        return [], 0
+    pds_cnt = planet.unit_count(UnitType.PDS)
+    if pds_cnt <= 0:
+        return [], 0
+
+    def_techs = set(state.players[defender].technologies)
+    att_techs = set(state.players[attacker].technologies)
+    spec = get_unit_spec(UnitType.PDS, defender, def_techs)
+    if spec.space_cannon_value is None or spec.space_cannon_dice <= 0:
+        return [], 0
+
+    mod = -1 if "antimass_deflectors" in att_techs else 0
+    total_dice = pds_cnt * spec.space_cannon_dice + (1 if "plasma_scoring" in def_techs else 0)
+    rolls: list[dict[str, Any]] = []
+    hits = 0
+    for _ in range(total_dice):
+        r = rng.randint(1, 10)
+        hit = (r + mod) >= spec.space_cannon_value
+        if hit:
+            hits += 1
+        rolls.append(
+            {"unit": UnitType.PDS.value, "roll": r, "target": spec.space_cannon_value, "mod": mod, "hit": hit}
+        )
+    return rolls, hits
+
+
+def roll_bombardment(
+    rng: random.Random,
+    state: AuthoritativeState,
+    attacker: FactionId,
+    system_id: str,
+    planet_id: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Roll Bombardment dice against `planet_id` if no Planetary Shield blocks it."""
+    sys = state.systems[system_id]
+    planet = sys.get_planet(planet_id)
+    if planet is None or planet.unit_count(UnitType.INFANTRY) <= 0:
+        return [], 0
+    # Planetary Shield (PDS) blocks Bombardment in v1 (no War Suns)
+    if planet.unit_count(UnitType.PDS) > 0:
+        return [], 0
+
+    fleet = sys.space_units.get(attacker)
+    if fleet is None:
+        return [], 0
+    techs = set(state.players[attacker].technologies)
+    dice_specs: list[tuple[UnitType, int, int]] = []
+    for utype, count in sorted(fleet.units.items(), key=lambda kv: kv[0].value):
+        if count <= 0:
+            continue
+        spec = get_unit_spec(utype, attacker, techs)
+        if spec.bombardment_value is not None and spec.bombardment_dice > 0:
+            dice_specs.append((utype, spec.bombardment_value, count * spec.bombardment_dice))
+
+    if not dice_specs:
+        return [], 0
+    if "plasma_scoring" in techs:
+        best_val = min(v for _, v, _ in dice_specs)
+        dice_specs.append((UnitType.DREADNOUGHT, best_val, 1))
+
+    rolls: list[dict[str, Any]] = []
+    hits = 0
+    for utype, target_val, count in dice_specs:
+        for _ in range(count):
+            r = rng.randint(1, 10)
+            hit = r >= target_val
+            if hit:
+                hits += 1
+            rolls.append({"unit": utype.value, "roll": r, "target": target_val, "hit": hit})
+    return rolls, hits
+
+
+def roll_ground_combat_side(
+    rng: random.Random,
+    state: AuthoritativeState,
+    faction: FactionId,
+    system_id: str,
+    infantry_count: int,
+    is_defender: bool,
+    morale_boost: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Roll ground combat dice for `infantry_count` Infantry."""
+    if infantry_count <= 0:
+        return [], 0
+    techs = set(state.players[faction].technologies)
+    spec = get_unit_spec(UnitType.INFANTRY, faction, techs)
+    assert spec.combat is not None
+    mod = combat_roll_modifier(state, faction, system_id, is_defender, morale_boost, is_space=False)
+
+    rolls: list[dict[str, Any]] = []
+    hits = 0
+    for _ in range(infantry_count):
+        r = rng.randint(1, 10)
+        hit = (r + mod) >= spec.combat
+        if hit:
+            hits += 1
+        rolls.append({"unit": UnitType.INFANTRY.value, "roll": r, "target": spec.combat, "mod": mod, "hit": hit})
+    return rolls, hits
+
+
+def fleet_total_hp(fleet: SpaceFleet, faction: FactionId, techs: set[str], non_fighter_only: bool = False) -> int:
+    """Compute total absorbable hits (ships + undamaged sustain damage capacity)."""
+    total = 0
+    for utype, count in fleet.units.items():
+        if utype not in SHIP_TYPES or count <= 0:
+            continue
+        if non_fighter_only and utype not in NON_FIGHTER_SHIPS:
+            continue
+        spec = get_unit_spec(utype, faction, techs)
+        total += count
+        if spec.sustain_damage:
+            undamaged = max(0, count - fleet.damaged.get(utype, 0))
+            total += undamaged
+    return total
+
+
+def is_hit_assignment_trivial(
+    fleet: SpaceFleet,
+    faction: FactionId,
+    techs: set[str],
+    hits: int,
+    non_fighter_only: bool = False,
+) -> bool:
+    """Return True if assigning `hits` has no meaningful strategic choice."""
+    if hits <= 0:
+        return True
+    eligible_types = [
+        u for u, c in fleet.units.items()
+        if u in SHIP_TYPES and c > 0 and (not non_fighter_only or u in NON_FIGHTER_SHIPS)
+    ]
+    if not eligible_types:
+        return True
+    hp = fleet_total_hp(fleet, faction, techs, non_fighter_only)
+    if hits >= hp:
+        return True
+    if len(eligible_types) == 1:
+        spec = get_unit_spec(eligible_types[0], faction, techs)
+        # Even with 1 sustain type, sustaining before destroying is strictly dominant
+        if not spec.sustain_damage or hits <= max(0, fleet.count(eligible_types[0]) - fleet.damaged.get(eligible_types[0], 0)):
+            return True
+    return False
+
+
+# Cheap-to-expensive destruction order for auto/heuristic hit assignment
+DESTROY_PRIORITY: tuple[UnitType, ...] = (
+    UnitType.FIGHTER,
+    UnitType.DESTROYER,
+    UnitType.CRUISER,
+    UnitType.CARRIER,
+    UnitType.DREADNOUGHT,
+    UnitType.FLAGSHIP,
+)
+
+
+def auto_assign_hits(
+    fleet: SpaceFleet,
+    faction: FactionId,
+    techs: set[str],
+    hits: int,
+    non_fighter_only: bool = False,
+) -> list[HitAssignment]:
+    """Deterministically generate optimal standard hit assignments (sustain first, then cheapest ship)."""
+    assignments: list[HitAssignment] = []
+    remaining = hits
+    sim_units = dict(fleet.units)
+    sim_damaged = dict(fleet.damaged)
+
+    # 1. Sustain damage first on undamaged sustain-capable ships
+    for utype in (UnitType.DREADNOUGHT, UnitType.FLAGSHIP):
+        if remaining <= 0:
+            break
+        if non_fighter_only and utype not in NON_FIGHTER_SHIPS:
+            continue
+        spec = get_unit_spec(utype, faction, techs)
+        if not spec.sustain_damage:
+            continue
+        avail = max(0, sim_units.get(utype, 0) - sim_damaged.get(utype, 0))
+        take = min(avail, remaining)
+        if take > 0:
+            assignments.append(HitAssignment(unit_type=utype, action="sustain", count=take))
+            sim_damaged[utype] = sim_damaged.get(utype, 0) + take
+            remaining -= take
+
+    # 2. Destroy cheapest eligible ships
+    for utype in DESTROY_PRIORITY:
+        if remaining <= 0:
+            break
+        if non_fighter_only and utype not in NON_FIGHTER_SHIPS:
+            continue
+        avail = sim_units.get(utype, 0)
+        take = min(avail, remaining)
+        if take > 0:
+            assignments.append(HitAssignment(unit_type=utype, action="destroy", count=take))
+            sim_units[utype] = avail - take
+            remaining -= take
+
+    return assignments
+
+
+def validate_hit_assignments(
+    fleet: SpaceFleet,
+    faction: FactionId,
+    techs: set[str],
+    hits: int,
+    assignments: list[HitAssignment],
+    non_fighter_only: bool = False,
+) -> tuple[bool, str]:
+    """Validate that `assignments` legally absorb min(hits, fleet_total_hp) hits."""
+    required = min(hits, fleet_total_hp(fleet, faction, techs, non_fighter_only))
+    sim_units = {u: c for u, c in fleet.units.items() if u in SHIP_TYPES and c > 0}
+    sim_damaged = dict(fleet.damaged)
+
+    absorbed = 0
+    for a in assignments:
+        if a.unit_type not in SHIP_TYPES:
+            return False, f"Cannot assign space combat hit to non-ship '{a.unit_type.value}'."
+        if non_fighter_only and a.unit_type not in NON_FIGHTER_SHIPS:
+            return False, "Graviton Laser System requires assigning Space Cannon hits to non-fighter ships."
+        spec = get_unit_spec(a.unit_type, faction, techs)
+        if a.action == "sustain":
+            if not spec.sustain_damage:
+                return False, f"Unit '{a.unit_type.value}' does not have Sustain Damage."
+            undamaged = max(0, sim_units.get(a.unit_type, 0) - sim_damaged.get(a.unit_type, 0))
+            if a.count > undamaged:
+                return False, f"Only {undamaged} undamaged {a.unit_type.value}(s) available to sustain."
+            sim_damaged[a.unit_type] = sim_damaged.get(a.unit_type, 0) + a.count
+            absorbed += a.count
+        else:
+            avail = sim_units.get(a.unit_type, 0)
+            if a.count > avail:
+                return False, f"Only {avail} {a.unit_type.value}(s) available to destroy."
+            sim_units[a.unit_type] = avail - a.count
+            sim_damaged[a.unit_type] = min(sim_damaged.get(a.unit_type, 0), sim_units[a.unit_type])
+            absorbed += a.count
+
+    if absorbed != required:
+        return False, f"Must assign exactly {required} hit(s), assigned {absorbed}."
+    return True, ""
+
+
+def get_valid_retreat_systems(
+    state: AuthoritativeState,
+    faction: FactionId,
+    system_id: str,
+) -> list[str]:
+    """Return adjacent systems containing friendly ships or controlled planets and no enemy ships."""
+    techs = set(state.players[faction].technologies)
+    valid: list[str] = []
+    for adj_id in get_adjacent_systems(state, system_id, include_wormholes=True):
+        sys = state.systems[adj_id]
+        if sys.anomaly == AnomalyType.SUPERNOVA:
+            continue
+        if sys.anomaly == AnomalyType.ASTEROID_FIELD and "antimass_deflectors" not in techs:
+            continue
+        has_enemy = any(
+            other != faction and fleet.total_ships() > 0
+            for other, fleet in sys.space_units.items()
+        )
+        if has_enemy:
+            continue
+        has_friendly_presence = sys.has_ships(faction) or any(p.owner == faction for p in sys.planets)
+        if has_friendly_presence:
+            valid.append(adj_id)
+    return valid

@@ -1,0 +1,269 @@
+"""Command-line interface for TI4-Bench (simulate, verify-replay, view)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import functools
+import http.server
+import json
+import os
+import sys
+import webbrowser
+from pathlib import Path
+
+from tibench.bots import AgentProtocol, HeuristicBot, RandomBot, run_match
+from tibench.engine import GameEngine, MatchLogger, replay_match
+from tibench.eval import analyze_match_diplomacy
+from tibench.harness import LLMAgent, create_adapter, run_harness_match
+from tibench.rules.types import FactionId
+from tibench.tournament import TournamentConfig, TournamentRunner
+
+
+def _load_dotenv(path: Path | None = None) -> None:
+    """Load KEY=VALUE pairs from a local .env file into os.environ (without overriding existing vars)."""
+    env_path = path or (Path.cwd() / ".env")
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val and key not in os.environ:
+            os.environ[key] = val
+
+
+def _build_agents(
+    factions: list[FactionId],
+    mode: str,
+    seed: int,
+) -> dict[FactionId, AgentProtocol]:
+    agents: dict[FactionId, AgentProtocol] = {}
+    for idx, fid in enumerate(factions):
+        sub_seed = seed * 31 + idx
+        if mode == "random":
+            agents[fid] = RandomBot(seed=sub_seed, name=f"RandomBot-{idx}")
+        elif mode == "heuristic":
+            agents[fid] = HeuristicBot(seed=sub_seed, name=f"HeuristicBot-{idx}")
+        elif mode == "mixed":
+            if idx % 2 == 0:
+                agents[fid] = HeuristicBot(seed=sub_seed, name="HeuristicBot")
+            else:
+                agents[fid] = RandomBot(seed=sub_seed, name="RandomBot")
+        else:
+            raise ValueError(f"Unknown bot mode: {mode}")
+    return agents
+
+
+def cmd_simulate(args: argparse.Namespace) -> int:
+    match_id = args.match_id or f"match_s{args.seed}_{args.players}p"
+    engine = GameEngine.create(
+        match_id=match_id,
+        seed=args.seed,
+        num_players=args.players,
+        max_rounds=args.max_rounds,
+    )
+    agents = _build_agents(list(engine.state.players.keys()), args.bots, args.seed)
+    out_path = Path(args.out) if args.out else Path("logs") / f"{match_id}.jsonl"
+
+    with MatchLogger(out_path) as logger:
+        summary = run_match(engine, agents, logger=logger)
+
+    print(
+        json.dumps(
+            {
+                "match_id": summary.match_id,
+                "seed": summary.seed,
+                "players": summary.num_players,
+                "rounds_played": summary.rounds_played,
+                "total_decisions": summary.total_decisions,
+                "total_events": summary.total_events,
+                "illegal_attempts": summary.illegal_attempts,
+                "fallbacks_used": summary.fallbacks_used,
+                "winner": summary.winner.value,
+                "vps": {f.value: v for f, v in summary.vps.items()},
+                "log_path": str(out_path),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _parse_seat_spec(
+    spec: str,
+    faction: FactionId,
+    engine: GameEngine,
+    seed: int,
+    max_retries: int,
+) -> LLMAgent | AgentProtocol:
+    s = spec.strip()
+    if s == "heuristic":
+        return HeuristicBot(seed=seed, name="HeuristicBot")
+    if s == "random":
+        return RandomBot(seed=seed, name="RandomBot")
+    adapter = create_adapter(s, seed=seed)
+    return LLMAgent(faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries)
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    match_id = args.match_id or f"bench_s{args.seed}_{args.players}p"
+    engine = GameEngine.create(
+        match_id=match_id,
+        seed=args.seed,
+        num_players=args.players,
+        max_rounds=args.max_rounds,
+    )
+    seat_overrides: dict[str, str] = {}
+    for item in args.seat or []:
+        if "=" not in item:
+            raise ValueError(f"--seat must be '<faction>=<provider:model|heuristic|random>', got '{item}'")
+        k, v = item.split("=", 1)
+        seat_overrides[k.strip().lower()] = v.strip()
+
+    participants: dict[FactionId, LLMAgent | AgentProtocol] = {}
+    for idx, fid in enumerate(engine.state.players):
+        spec = seat_overrides.get(fid.value, args.default)
+        participants[fid] = _parse_seat_spec(spec, fid, engine, args.seed * 37 + idx, args.max_retries)
+
+    out_path = Path(args.out) if args.out else Path("logs") / f"{match_id}.jsonl"
+
+    with MatchLogger(out_path) as logger:
+        report = asyncio.run(run_harness_match(engine, participants, logger=logger))
+
+    payload = report.to_dict()
+    payload["log_path"] = str(out_path)
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_verify_replay(args: argparse.Namespace) -> int:
+    state, count = replay_match(args.log, verify_hashes=True)
+    print(
+        f"OK: Replayed {count} events from {args.log} with 100% matching SHA-256 state hashes. "
+        f"Winner={state.winner.value if state.winner else None}, round={state.round}."
+    )
+    return 0
+
+
+def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
+    report = analyze_match_diplomacy(args.log)
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
+def cmd_tournament(args: argparse.Namespace) -> int:
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    cfg = TournamentConfig(
+        models=list(args.model),
+        seeds=seeds,
+        num_players=args.players,
+        max_rounds=args.max_rounds,
+        duplicate_bridge=not args.no_rotate,
+        max_retries=args.max_retries,
+        out_dir=Path(args.out_dir),
+    )
+    runner = TournamentRunner(cfg)
+    report = asyncio.run(runner.run())
+    print(report.to_markdown())
+    print(f"Saved JSON & Markdown reports to: {cfg.out_dir}")
+    return 0
+
+
+def cmd_view(args: argparse.Namespace) -> int:
+    root = Path(__file__).resolve().parents[2]
+    viewer_dir = root / "viewer"
+    if not viewer_dir.exists():
+        print(f"Error: viewer directory not found at {viewer_dir}", file=sys.stderr)
+        return 1
+
+    # Serve project root so both /viewer/index.html and /logs/*.jsonl are accessible
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+
+    query = ""
+    if args.log:
+        log_path = Path(args.log).resolve()
+        try:
+            rel = log_path.relative_to(root).as_posix()
+            query = f"?log=/{rel}"
+        except ValueError:
+            query = ""
+
+    url = f"http://127.0.0.1:{args.port}/viewer/index.html{query}"
+    print(f"TI4-Bench Replay Viewer running at: {url}")
+    print("Press Ctrl+C to stop.")
+    if not args.no_open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped viewer server.")
+    finally:
+        server.server_close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    _load_dotenv()
+    parser = argparse.ArgumentParser(prog="tibench", description="TI4-Bench CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sim = sub.add_parser("simulate", help="Run a deterministic TI4-Lite match and log to .jsonl")
+    p_sim.add_argument("--players", type=int, choices=(4, 6), default=6)
+    p_sim.add_argument("--seed", type=int, default=42)
+    p_sim.add_argument("--bots", choices=("heuristic", "random", "mixed"), default="heuristic")
+    p_sim.add_argument("--max-rounds", type=int, default=9)
+    p_sim.add_argument("--match-id", type=str, default=None)
+    p_sim.add_argument("--out", type=str, default=None)
+    p_sim.set_defaults(func=cmd_simulate)
+
+    p_bench = sub.add_parser("benchmark", help="Run a match via AgentHarness (OpenAI, Anthropic, Google, Mock, or Bots)")
+    p_bench.add_argument("--players", type=int, choices=(4, 6), default=6)
+    p_bench.add_argument("--seed", type=int, default=42)
+    p_bench.add_argument("--default", type=str, default="mock:heuristic", help="Default agent spec (e.g. mock:heuristic, heuristic, openai:gpt-4.1-mini, anthropic:claude-haiku-4-5, google:gemini-2.5-flash)")
+    p_bench.add_argument("--seat", action="append", default=[], help="Override seat, e.g. --seat sol=openai:gpt-4.1-mini")
+    p_bench.add_argument("--max-rounds", type=int, default=9)
+    p_bench.add_argument("--max-retries", type=int, default=3)
+    p_bench.add_argument("--match-id", type=str, default=None)
+    p_bench.add_argument("--out", type=str, default=None)
+    p_bench.set_defaults(func=cmd_benchmark)
+
+    p_ver = sub.add_parser("verify-replay", help="Replay a .jsonl log and verify every state_hash")
+    p_ver.add_argument("log", type=str, help="Path to .jsonl match log")
+    p_ver.set_defaults(func=cmd_verify_replay)
+
+    p_diplo = sub.add_parser("eval-diplomacy", help="Compute Diplomacy Initiative & Deal Reliability from a .jsonl log")
+    p_diplo.add_argument("log", type=str, help="Path to .jsonl match log")
+    p_diplo.set_defaults(func=cmd_eval_diplomacy)
+
+    p_tourn = sub.add_parser("tournament", help="Run a duplicate-bridge rotated tournament with Plackett-Luce ratings")
+    p_tourn.add_argument("--players", type=int, choices=(4, 6), default=4)
+    p_tourn.add_argument("--seeds", type=str, default="42", help="Comma-separated seeds, e.g. 42,7,101")
+    p_tourn.add_argument(
+        "--model",
+        action="append",
+        required=True,
+        help="Repeatable model spec (e.g. --model mock:heuristic --model mock:random --model heuristic --model random)",
+    )
+    p_tourn.add_argument("--max-rounds", type=int, default=9)
+    p_tourn.add_argument("--max-retries", type=int, default=3)
+    p_tourn.add_argument("--no-rotate", action="store_true", help="Disable duplicate-bridge Latin-square rotation")
+    p_tourn.add_argument("--out-dir", type=str, default="logs/tournament")
+    p_tourn.set_defaults(func=cmd_tournament)
+
+    p_view = sub.add_parser("view", help="Launch the interactive hex replay viewer")
+    p_view.add_argument("--port", type=int, default=8765)
+    p_view.add_argument("--log", type=str, default=None, help="Optional .jsonl log to autoload")
+    p_view.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
+    p_view.set_defaults(func=cmd_view)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

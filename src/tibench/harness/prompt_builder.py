@@ -1,0 +1,570 @@
+"""Variant B 3-Block Prompt Caching builder: shared cross-player Blocks 1+2, closed options, legal domains & diplomacy."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any
+
+from tibench.engine.legal_domain import compute_legal_domain
+from tibench.engine.map_gen import get_adjacent_systems, hex_distance
+from tibench.engine.models import (
+    AuthoritativeState,
+    EventEnvelope,
+    PendingDecision,
+    ValidationErrorDetail,
+)
+from tibench.engine.player_view import build_player_view
+from tibench.harness.options import ClosedOption, build_closed_options
+from tibench.harness.tools import (
+    ALLOWED_TOOLS_BY_DECISION,
+    AUXILIARY_TOOLS,
+    ToolSpec,
+    get_game_tool_specs,
+)
+from tibench.rules.cards import STRATEGY_CARDS
+from tibench.rules.factions import FACTIONS
+from tibench.rules.techs import TECHNOLOGIES
+from tibench.rules.types import FactionId
+from tibench.rules.units import BASE_UNIT_SPECS, FACTION_FLAGSHIP_SPECS
+
+UNIT_SHORT: dict[str, str] = {
+    "flagship": "FS",
+    "dreadnought": "DN",
+    "carrier": "CA",
+    "cruiser": "CR",
+    "destroyer": "DD",
+    "fighter": "FF",
+    "infantry": "IN",
+    "pds": "PDS",
+    "space_dock": "SD",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PromptBlocks:
+    """Three volatility-ordered prompt blocks optimized for provider & local KV prefix caching."""
+
+    static_system: str       # Block 1: Shared rules + Variant B protocol (identical across ALL players)
+    semi_static_context: str # Block 2: Shared public round summaries + compact board + append-only public log
+    dynamic_prompt: str      # Block 3: Faction dossier, private hand, closed options / legal domain, chat & budget
+    tools: list[ToolSpec]    # Static 15-tool catalog pinned alongside Block 1
+
+    def static_prefix_hash(self) -> str:
+        return hashlib.sha256(self.static_system.encode("utf-8")).hexdigest()[:16]
+
+    def cacheable_prefix_hash(self) -> str:
+        raw = self.static_system + "\n---\n" + self.semi_static_context
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def build_static_system_prompt(
+    faction: FactionId | None = None,
+    num_players: int = 6,
+    max_rounds: int = 9,
+    vp_to_win: int = 10,
+) -> str:
+    """Build Block 1 (Static): concise, shared byte-for-byte across ALL seats for maximum KV-cache reuse."""
+    del faction
+
+    unit_lines = [
+        f"{utype.value}:c={spec.cost},cb={spec.combat},mv={spec.move},cap={spec.capacity},lim={spec.plastic_limit or 'inf'}"
+        + (",sustain" if spec.sustain_damage else "")
+        + (f",afb={spec.afb_value}x{spec.afb_dice}" if spec.afb_value else "")
+        + (f",bomb={spec.bombardment_value}x{spec.bombardment_dice}" if spec.bombardment_value else "")
+        + (f",sc={spec.space_cannon_value}" if spec.space_cannon_value else "")
+        for utype, spec in BASE_UNIT_SPECS.items()
+    ]
+
+    sc_lines = [
+        f"{sc.initiative}.{sc.card_id.value}: {sc.primary_summary}"
+        for sc in sorted(STRATEGY_CARDS.values(), key=lambda x: x.initiative)
+    ]
+
+    tech_lines = [
+        f"{t.tech_id}({t.color.value[0].upper()},req={''.join(k.value[0].upper()*v for k,v in t.prerequisites.items()) or '0'}): {t.description}"
+        for t in TECHNOLOGIES.values()
+    ]
+
+    return "\n".join(
+        [
+            f"You are an expert TI4-Lite v1 strategic & diplomatic agent ({num_players}p, first to {vp_to_win} VP wins, max {max_rounds} rounds).",
+            "PHASES: Strategy->Action->Status->Agenda(after Mecatol Custodians: 6 Inf -> +1 VP).",
+            f"Strategy: {'2 cards/player (4p)' if num_players == 4 else '1 card/player'}; unpicked +1 TG. Must exhaust all Strategy Cards before pass_turn.",
+            "ATOMIC TACTICAL FLOW: 1) `activate_system(system_id)` (1 Tactic Token; triggers Ceasefire/Flank Speed) -> 2) `move_ships(moves)` from unlocked `reachable_sources` respecting capacity & fleet_supply -> 3) Space Cannon & Space Combat -> 4) `commit_ground_forces(landings)` (1-planet neutral auto-lands!) -> 5) `produce_units(builds)` at Space Dock (auto-pays planets).",
+            "DIPLOMACY & BUDGET: Each turn gives up to 4 auxiliary calls (`inspect_system`, `send_message` max 3/window, `propose_transaction` max 1 completed/pair/turn). Transactions are binding (`TradeBundle`); target may accept, decline, or make 1 `counter_offer`. Promises in `non_binding_note` are non-binding.",
+            "CLOSED OPTIONS: Whenever Block 3 displays an OPTIONS table (`OPT_0..OPT_K`), call `choose_option(option_id)` with an exact ID from that table.",
+            "ANOMALIES: Supernova=blocked; Asteroid=needs antimass_deflectors; Nebula=stops move/+1 def/exit mv 1; Rift=+1 mv (1-3 loss). Wormholes a/b connect same type. Scoring Public Objectives requires controlling all Home planets.",
+            "UNITS: " + " | ".join(unit_lines),
+            "STRATEGY CARDS: " + " | ".join(sc_lines),
+            "TECHS: " + " | ".join(tech_lines),
+            "WINNING STRATEGY: Expand early onto high-value planets, claim Mecatol Rex when you hold >=6 Influence, score Public & Secret Objectives every round, negotiate mutually beneficial trades/ceasefires, and guard your Home System.",
+        ]
+    )
+
+
+def _format_compact_board(state: AuthoritativeState) -> str:
+    """Ultra-compact, deterministic, privacy-safe public board & standings."""
+    standings = " ".join(
+        f"{fid.value}:{pl.vp}VP,{pl.trade_goods}TG,{pl.commodities}Cm,t{len(pl.technologies)},sc=[{','.join(c.value for c in pl.strategy_cards)}]"
+        for fid, pl in sorted(state.players.items(), key=lambda kv: kv[0].value)
+    )
+    header = (
+        f"R{state.round} spk={state.speaker.value} cust={'Y' if state.custodians_claimed else 'N'} "
+        f"pub=[{','.join(state.revealed_public_objectives)}]"
+        + (f" laws=[{','.join(law.agenda_id + ':' + law.elected_outcome for law in state.active_laws)}]" if state.active_laws else "")
+        + f"\nPLAYERS: {standings}"
+    )
+
+    lines = [header, "MAP:"]
+    for sid in sorted(state.systems.keys()):
+        sys = state.systems[sid]
+        adj = ",".join(get_adjacent_systems(state, sid, include_wormholes=True))
+        tags = f"d{hex_distance(sys.coords, (0, 0))}"
+        if sys.anomaly:
+            tags += f",{sys.anomaly.value}"
+        if sys.wormhole:
+            tags += f",wh:{sys.wormhole.value[0]}"
+        parts = [f"{sid}({tags}) adj:{adj}"]
+
+        if sys.planets:
+            p_strs = []
+            for p in sys.planets:
+                u_str = ",".join(
+                    f"{c}{UNIT_SHORT.get(u.value, u.value)}"
+                    for u, c in sorted(p.units.items(), key=lambda kv: kv[0].value)
+                    if c > 0
+                )
+                own = p.owner.value if p.owner else "-"
+                p_strs.append(f"{p.planet_id}({p.resources}R/{p.influence}I,{own}{',' + u_str if u_str else ''})")
+            parts.append("P:" + ";".join(p_strs))
+
+        ship_strs = []
+        for fid, fl in sorted(sys.space_units.items(), key=lambda kv: kv[0].value):
+            if fl.is_empty():
+                continue
+            u_str = ",".join(
+                f"{c}{UNIT_SHORT.get(u.value, u.value)}"
+                for u, c in sorted(fl.units.items(), key=lambda kv: kv[0].value)
+                if c > 0
+            )
+            ship_strs.append(f"{fid.value}[{u_str}]")
+        if ship_strs:
+            parts.append("S:" + " ".join(ship_strs))
+
+        lines.append(" | ".join(parts))
+
+    return "\n".join(lines)
+
+
+def _format_public_event_line(event: EventEnvelope) -> str | None:
+    """Format an event into a compact, 100% public line (identical across all seats for shared KV cache)."""
+    t = event.event_type
+    p = event.payload
+    if t in (
+        "TACTICAL_STATE_UPDATED",
+        "TURN_ADVANCED",
+        "SECONDARY_QUEUE_SET",
+        "NEGOTIATION_QUEUE_UPDATED",
+        "STATUS_SCORE_STEP_DONE",
+        "REACTIVE_WINDOW_PUSHED",
+        "REACTIVE_WINDOW_UPDATED",
+        "REACTIVE_WINDOW_POPPED",
+        "AGENDA_STATE_UPDATED",
+    ):
+        return None
+    if t == "ACTION_CARD_DRAWN":
+        return f"#{event.seq} {p['faction']} drew {len(p.get('card_ids', []))} action card(s)"
+    if t == "SECRET_OBJECTIVE_DRAWN":
+        return f"#{event.seq} {p['faction']} drew 1 secret objective"
+    if t == "DIPLOMACY_MESSAGE_SENT":
+        msg = p["message"]
+        if msg["channel"] == "private":
+            return None  # Private messages NEVER enter shared public Block 2!
+        return f"#{event.seq} [PUBLIC {msg['sender']}]: {msg['content'][:120]}"
+    if t == "TRANSACTION_RESOLVED":
+        if not p.get("accepted"):
+            return f"#{event.seq} deal {p['proposer']}<->{p['target']} declined"
+        return f"#{event.seq} DEAL {p['proposer']}<->{p['target']} ACCEPTED"
+    if t == "STRATEGY_CARD_PICKED":
+        return f"#{event.seq} {p['faction']} picked {p['card_id']}"
+    if t == "SYSTEM_ACTIVATED":
+        return f"#{event.seq} {p['faction']} act [{p['system_id']}]"
+    if t == "SHIPS_MOVED":
+        srcs = sorted({m.get("from_system", "?") for m in p.get("moves", [])})
+        src_note = f" from {','.join(srcs)}" if srcs else ""
+        return f"#{event.seq} {p['faction']} moved->[{p['to_system']}]{src_note}"
+    if t == "PLANET_CLAIMED":
+        return f"#{event.seq} {p['faction']} took {p['planet_id']}"
+    if t == "CUSTODIANS_CLAIMED":
+        return f"#{event.seq} {p['faction']} CUSTODIANS(+1VP)"
+    if t == "UNITS_PRODUCED":
+        return f"#{event.seq} {p['faction']} built {p['units']}@{p['planet_id']}"
+    if t == "COMBAT_ENDED":
+        return f"#{event.seq} combat[{p['system_id']}]->{p.get('winner')}"
+    if t == "TECH_RESEARCHED":
+        return f"#{event.seq} {p['faction']}+tech:{p['tech_id']}"
+    if t == "OBJECTIVE_SCORED":
+        return f"#{event.seq} {p['faction']} SCORED {p['objective_id']}(+{p['vp_gained']}VP)"
+    if t == "OBJECTIVE_REVEALED":
+        return f"#{event.seq} pub_obj:{p['objective_id']}({p['stage']})"
+    if t == "VP_CHANGED":
+        return f"#{event.seq} {p['faction']} VP{p['delta']:+d}({p['reason']})"
+    if t == "AGENDA_RESOLVED":
+        return f"#{event.seq} agenda:{p['agenda_id']}={p['winning_outcome']}"
+    if t == "PLAYER_PASSED":
+        return f"#{event.seq} {p['faction']} pass"
+    if t == "PHASE_CHANGED":
+        return f"#{event.seq} phase->{p['phase']}(R{p.get('round', event.round)})"
+    return f"#{event.seq} {event.actor or 'sys'}:{t}"
+
+
+HYBRID_OPTION_DECISIONS: frozenset[str] = frozenset(
+    {
+        "move_ships",
+        "commit_ground_forces",
+        "produce_units",
+        "combat_assign_hits",
+        "respond_transaction",
+        "negotiation_window",
+    }
+)
+
+
+def _decision_call_guide(
+    decision: PendingDecision,
+    legal_domain: dict[str, Any],
+    closed_options: list[ClosedOption] | None,
+    aux_budget_remaining: int,
+) -> str:
+    """Return a concise, exact Variant B tool guide for the current decision."""
+    k = decision.kind
+    if closed_options is not None:
+        opt_lines = [f"  {o.option_id}: {o.label}" for o in closed_options]
+        lines = [
+            'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({"option_id": "OPT_X"})):',
+            *opt_lines,
+        ]
+        if k == "respond_transaction":
+            tx = decision.context["transaction"]
+            if tx.get("counter_count", 0) < 1:
+                lines.append(
+                    'OR make 1 counter-offer via `respond_transaction({"decision": "counter_offer", "offer": {...}, "request": {...}, "non_binding_note": "..."})`.'
+                )
+        elif k == "move_ships":
+            lines.append(
+                f"Target [{legal_domain['target_system']}], fleet supply room: {legal_domain['remaining_fleet_supply_room']}. "
+                "Prefer `choose_option` above; or use custom `move_ships` strictly from `reachable_sources` respecting ship capacity."
+            )
+        elif k == "commit_ground_forces":
+            lines.append(
+                "Prefer `choose_option` above; or call custom `commit_ground_forces` using only planets inside `legal_domain.planets`."
+            )
+        elif k == "produce_units":
+            lines.append(
+                f"Budget {legal_domain['total_budget']} (+{legal_domain['sarween_tools_discount']} Sarween), fleet room {legal_domain['remaining_fleet_supply_room']}. "
+                "Prefer `choose_option` above; or call custom `produce_units` respecting plastic/production limits."
+            )
+        elif k == "combat_assign_hits":
+            lines.append(
+                f"Must assign {legal_domain['hits']} hit(s) across `your_ships`. Prefer `choose_option` above (guaranteed legal)."
+            )
+        elif k == "negotiation_window":
+            reason = legal_domain.get("reason", "diplomacy")
+            leader = legal_domain.get("vp_leader", {})
+            if reason == "trade_refresh":
+                lines.append(
+                    "TRADE NEGOTIATION: Fresh commodities are worthless until traded to convert into Trade Goods! "
+                    "Use `choose_option` (OPT_1+ for instant deal) or `send_message` (uses 1 budget) to negotiate, or OPT_0 to finish."
+                )
+            elif reason == "agenda_debate":
+                lines.append(
+                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}]: Rally allies via `send_message` (public/private), "
+                    "propose a vote deal (`propose_transaction` / OPT_1+), or call `choose_option` OPT_0 to proceed to voting."
+                )
+            else:
+                lines.append(
+                    f"DIPLOMACY WINDOW (VP leader: {leader.get('faction')} at {leader.get('vp')} VP): "
+                    "Coordinate against the leader or negotiate borders via `send_message`, propose a trade (`OPT_1+` / `propose_transaction`), or OPT_0 to pass silently."
+                )
+        return "\n".join(lines)
+
+    if k == "action_turn":
+        unex = legal_domain.get("unexhausted_strategy_cards", [])
+        raw_act = legal_domain.get("activatable_systems", [])
+        neutral_inv = [
+            s["system_id"] for s in raw_act if s.get("can_carry_infantry") and s.get("unowned_planets", 0) > 0
+        ]
+        inv_sys = [s["system_id"] for s in raw_act if s.get("can_carry_infantry")]
+        dock_sys = [s["system_id"] for s in raw_act if s.get("has_friendly_dock")]
+        act_sys = [s["system_id"] for s in raw_act]
+        comps = legal_domain.get("component_actions", [])
+        tx_partners = legal_domain.get("eligible_transaction_partners", [])
+        can_pass = legal_domain.get("can_pass", False)
+        lines = [
+            f"Unexhausted Strategy Cards: {unex} | Can pass_turn: {can_pass} | Auxiliary budget remaining: {aux_budget_remaining}",
+            f"Activatable systems (nearest first): {act_sys}",
+            f"  - Neutral-planet systems you can invade now: {neutral_inv} | All invasion-capable: {inv_sys} | Friendly Space Docks: {dock_sys}",
+        ]
+        if act_sys:
+            lines.append('  -> Expand/attack/produce: activate_system({"system_id": "<choose_from_above>"})')
+        if unex:
+            lines.append('  -> Play strategy card: play_strategy_card({"card_id": "<choose_from_unexhausted>"})')
+        if comps:
+            lines.append(f'  -> Playable components: {comps} via play_component({{"component_id": "<choose_component>"}})')
+        if tx_partners and aux_budget_remaining > 0:
+            lines.append(
+                f'  -> Optional Diplomacy (partners: {tx_partners}, 1 budget): send_message({{"channel": "public", "content": "..."}}) '
+                'or propose_transaction({"target_player": "<partner>", "offer": {"commodities": 1}, "request": {"trade_goods": 1}})'
+            )
+        if can_pass:
+            lines.append("  -> Or pass_turn({}) to end your Action Phase.")
+        return "\n".join(lines)
+
+    if k == "move_ships":
+        srcs = legal_domain.get("reachable_sources", [])
+        room = legal_domain.get("remaining_fleet_supply_room", 0)
+        lines = [
+            f"Moving into [{legal_domain['target_system']}]. Fleet supply room: {room} non-fighter ship(s).",
+            "RULE: Only ships with capacity>0 (e.g. carrier/dreadnought/flagship) can carry fighters or pickup_infantry; never exceed reachable_ships counts.",
+            'Format: move_ships({"moves": [{"from_system": "<src>", "units": {"carrier": 1, "fighter": 2}, "pickup_infantry": {"<own_planet>": 2}}]})',
+            'To skip movement (e.g. only producing here): move_ships({"moves": []})',
+        ]
+        if srcs:
+            s0 = srcs[0]
+            rships = s0.get("reachable_ships", {})
+            # Prefer a capacity-bearing ship so the concrete example is ALWAYS 100% legal!
+            cap_ships = [u for u, info in rships.items() if info.get("capacity", 0) > 0]
+            first_ship = cap_ships[0] if cap_ships else next(iter(rships.keys()), None)
+            if first_ship:
+                ship_cap = rships[first_ship].get("capacity", 0)
+                first_inf_p = next(iter(s0.get("pickable_infantry", {}).keys()), None)
+                pick_str = f', "pickup_infantry": {{"{first_inf_p}": 1}}' if (first_inf_p and ship_cap > 0) else ""
+                lines.append(
+                    f'Concrete legal example: move_ships({{"moves": [{{"from_system": "{s0["from_system"]}", "units": {{"{first_ship}": 1}}{pick_str}}}]}})'
+                )
+        return "\n".join(lines)
+
+    if k == "commit_ground_forces":
+        planets = legal_domain.get("planets", [])
+        inf = legal_domain.get("infantry_in_space", 0)
+        p_ids = [p["planet_id"] for p in planets]
+        sample_p = p_ids[0] if p_ids else "<planet_id>"
+        return (
+            f"Planets ONLY inside active system [{legal_domain['system_id']}]: {p_ids} | Infantry in space: {inf}.\n"
+            f'Example: commit_ground_forces({{"landings": [{{"planet_id": "{sample_p}", "infantry": {max(1, inf)}}}]}})'
+        )
+
+    if k == "produce_units":
+        docks = legal_domain.get("space_docks", [])
+        sample_p = docks[0]["planet_id"] if docks else "<planet_id>"
+        return (
+            f"Budget: {legal_domain['total_budget']} (+{legal_domain['sarween_tools_discount']} Sarween) | Fleet room: {legal_domain['remaining_fleet_supply_room']}.\n"
+            f'Example: produce_units({{"builds": [{{"planet_id": "{sample_p}", "units": {{"cruiser": 1, "infantry": 2}}}}]}})\n'
+            'Or skip building: produce_units({"builds": []})'
+        )
+
+    if k == "vote_agenda":
+        outs = legal_domain.get("valid_outcomes", ["for", "against"])
+        avail_inf = legal_domain.get("available_influence", 0)
+        return (
+            f"Valid outcomes: {outs} | Ready influence available: {avail_inf} | Has Imperial Rider: {legal_domain.get('has_imperial_rider', False)}.\n"
+            f'Example vote: vote_agenda({{"outcome": "{outs[0]}", "votes": {min(avail_inf, max(1, avail_inf // 2))}}}) (planets auto-exhausted)\n'
+            'Example abstain: vote_agenda({"outcome": null, "votes": 0})'
+        )
+
+    if k == "combat_assign_hits":
+        hits = legal_domain.get("hits", 1)
+        return (
+            f"Assign EXACTLY {hits} hit(s) across your ships in [{legal_domain['system_id']}].\n"
+            'Example: assign_combat_hits({"assign_hits": [{"unit_type": "fighter", "action": "destroy", "count": 1}]})'
+        )
+
+    if k == "redistribute_tokens":
+        tot = int(legal_domain.get("total_tokens", 8))
+        mf = int(legal_domain.get("max_fleet", 16))
+        ex_f = min(3, mf, tot)
+        ex_s = min(2, max(0, tot - ex_f))
+        ex_t = max(0, tot - ex_f - ex_s)
+        return (
+            f"CONSTRAINT: tactic + fleet + strategy MUST equal EXACTLY {tot}, and fleet <= {mf}.\n"
+            f'Example: redistribute_tokens({{"tactic": {ex_t}, "fleet": {ex_f}, "strategy": {ex_s}}})'
+        )
+
+    return ""
+
+
+class ThreeBlockPromptBuilder:
+    """Per-agent Variant B prompt builder with shared cross-player Blocks 1+2 and bounded context."""
+
+    def __init__(self, faction: FactionId, initial_state: AuthoritativeState) -> None:
+        self.faction = faction
+        self._static_system = build_static_system_prompt(
+            faction=None,
+            num_players=initial_state.num_players,
+            max_rounds=initial_state.max_rounds,
+            vp_to_win=initial_state.vp_to_win,
+        )
+        self._tools = get_game_tool_specs()
+        fdef = FACTIONS[faction]
+        fs = FACTION_FLAGSHIP_SPECS[faction]
+        self._faction_dossier = (
+            f"YOU ARE {fdef.name} (`{faction.value}`, home=`{fdef.home_system_id}`, comm_max={fdef.commodities}, "
+            f"flagship={fdef.flagship_name} cb={fs.combat}x{fs.combat_dice} cap={fs.capacity}). "
+            f"Abilities: {' '.join(fdef.abilities)}"
+        )
+        self._current_round = initial_state.round
+        self._completed_round_summaries: list[str] = []
+        self._round_start_snapshot = _format_compact_board(initial_state)
+        self._current_round_events: list[str] = []
+        self._round_highlights: list[str] = []
+
+    def observe_events(self, events: list[EventEnvelope], state_after: AuthoritativeState) -> None:
+        """Append public events to current round log; compact deterministically on round change."""
+        for ev in events:
+            if ev.event_type == "PHASE_CHANGED" and ev.payload.get("round", self._current_round) > self._current_round:
+                vp_line = ", ".join(
+                    f"{f.value}={pl.vp}VP"
+                    for f, pl in sorted(state_after.players.items(), key=lambda kv: kv[0].value)
+                )
+                highlights = "; ".join(self._round_highlights[:12]) if self._round_highlights else "no major events"
+                self._completed_round_summaries.append(f"R{self._current_round}: [{vp_line}] | {highlights}")
+                self._current_round = ev.payload["round"]
+                self._round_start_snapshot = _format_compact_board(state_after)
+                self._current_round_events = []
+                self._round_highlights = []
+                continue
+
+            line = _format_public_event_line(ev)
+            if line is not None:
+                self._current_round_events.append(line)
+
+            t = ev.event_type
+            p = ev.payload
+            if t == "OBJECTIVE_SCORED":
+                self._round_highlights.append(f"{p['faction']} scored {p['objective_id']}(+{p['vp_gained']}VP)")
+            elif t == "CUSTODIANS_CLAIMED":
+                self._round_highlights.append(f"{p['faction']} Custodians")
+            elif t == "COMBAT_ENDED":
+                self._round_highlights.append(f"combat[{p['system_id']}]->{p.get('winner')}")
+            elif t == "AGENDA_RESOLVED":
+                self._round_highlights.append(f"agenda:{p['agenda_id']}={p['winning_outcome']}")
+            elif t == "TECH_RESEARCHED":
+                self._round_highlights.append(f"{p['faction']}+tech:{p['tech_id']}")
+            elif t == "TRANSACTION_RESOLVED" and p.get("accepted"):
+                self._round_highlights.append(f"deal:{p['proposer']}<->{p['target']}")
+
+    def build_blocks(
+        self,
+        state: AuthoritativeState,
+        decision: PendingDecision,
+        retry_errors: list[ValidationErrorDetail] | None = None,
+        *,
+        aux_results: list[dict[str, Any]] | None = None,
+        aux_budget_remaining: int = 4,
+    ) -> PromptBlocks:
+        """Assemble the 3 volatility-ordered prompt blocks (Blocks 1 & 2 identical across all seats)."""
+        semi_parts: list[str] = []
+        if self._completed_round_summaries:
+            semi_parts.append("=== PREVIOUS ROUNDS ===")
+            semi_parts.extend(self._completed_round_summaries)
+        semi_parts.append(f"=== ROUND {self._current_round} START (PUBLIC) ===")
+        semi_parts.append(self._round_start_snapshot)
+        semi_parts.append(f"=== ROUND {self._current_round} EVENTS ===")
+        if self._current_round_events:
+            semi_parts.extend(self._current_round_events)
+        semi_static = "\n".join(semi_parts)
+
+        # Block 3: Dynamic (bounded context <= ~1,100 tokens!)
+        view = build_player_view(state, self.faction, decision)
+        closed_opts = build_closed_options(state, decision)
+        legal_dom = compute_legal_domain(state, decision)
+
+        # Rolling window of last 12 diplomacy messages visible to this faction (privacy-filtered!)
+        visible_msgs = [
+            {
+                "r": m.round,
+                "ch": m.channel,
+                "from": m.sender.value,
+                "to": [r.value for r in m.recipients] if m.channel == "private" else "all",
+                "text": m.content,
+            }
+            for m in state.diplomacy_messages
+            if m.channel == "public" or m.sender == self.faction or self.faction in m.recipients
+        ][-12:]
+
+        allowed_all = list(ALLOWED_TOOLS_BY_DECISION.get(decision.kind, ()))
+        if aux_budget_remaining <= 0:
+            allowed_tools = [t for t in allowed_all if t not in AUXILIARY_TOOLS]
+        else:
+            allowed_tools = allowed_all
+
+        compact_domain: dict[str, Any]
+        if closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS:
+            compact_domain = {"kind": decision.kind}
+        elif decision.kind == "action_turn":
+            # Strip duplicate planet details (already in Block 2 MAP) to keep Block 3 crisp & cache-friendly!
+            compact_domain = dict(legal_dom)
+            compact_domain["activatable_systems"] = [
+                {
+                    "id": s["system_id"],
+                    "d_home": s["distance_from_home"],
+                    "d_mec": s["distance_to_mecatol"],
+                    "unowned": s["unowned_planets"],
+                    "enemy_ships": s["enemy_ships"],
+                    "dock": s["has_friendly_dock"],
+                    "can_invade": s["can_carry_infantry"],
+                }
+                for s in legal_dom.get("activatable_systems", [])
+            ]
+        else:
+            compact_domain = legal_dom
+
+        dyn_payload: dict[str, Any] = {
+            "round": state.round,
+            "phase": state.phase.value,
+            "you": view["you"],
+            "public_objectives": [
+                {
+                    "id": o["id"],
+                    "vp": o["vp"],
+                    "desc": o["description"],
+                    "scorable_now": o["scorable_now_by_you"],
+                }
+                for o in view["public_objectives"]
+            ],
+            "legal_domain": compact_domain,
+        }
+        if visible_msgs:
+            dyn_payload["recent_diplomacy"] = visible_msgs
+        if aux_results:
+            dyn_payload["aux_tool_results_this_turn"] = aux_results
+
+        guide = _decision_call_guide(decision, legal_dom, closed_opts, aux_budget_remaining)
+        dyn_lines = [
+            f"=== YOUR FACTION & PRIVATE STATE ({self.faction.value}) ===",
+            self._faction_dossier,
+            _canonical_json(dyn_payload),
+            f"ACTION REQUIRED: `{decision.kind}`. Call EXACTLY ONE of: {allowed_tools}.",
+        ]
+        if guide:
+            dyn_lines.append(guide)
+        if retry_errors:
+            dyn_lines.append("=== VALIDATION ERROR FROM PREVIOUS ATTEMPT (MUST FIX) ===")
+            for idx, err in enumerate(retry_errors, start=1):
+                dyn_lines.append(
+                    f"Attempt {idx} rejected -> {err.error}: {err.detail}"
+                    + (f" | Hint: {err.hint}" if err.hint else "")
+                )
+
+        return PromptBlocks(
+            static_system=self._static_system,
+            semi_static_context=semi_static,
+            dynamic_prompt="\n".join(dyn_lines),
+            tools=self._tools,
+        )

@@ -1,0 +1,3780 @@
+"""Complete 100% deterministic GameEngine finite state machine for TI4-Lite v1.
+
+Covers:
+- Atomic Variant B Tactical Action (activate_system -> after_activation reactive -> move_ships
+  -> Space Cannon Offense -> Space Combat with AFB/Morale Boost/Skilled Retreat/Munitions Reserves/
+  Shields Holding/Sustain+Direct Hit/Duranium/Retreat -> Cripple Defenses -> commit_ground_forces
+  -> Parley -> Custodians -> Bombardment -> Space Cannon Defense -> Ground Combat -> produce_units)
+  plus backward-compatible `tactical_action` shortcut.
+- LIFO Reactive Timing Stack supporting ALL 18 Action Cards (incl. nested Sabotage),
+  ALL 4 Generic Promissory Notes (Support for the Throne, Ceasefire, Trade Agreement, Political Secret),
+  Xxcha Quash, Barony Munitions Reserves, Hacan Wrath of Kenara, and Minister of Peace.
+- Atomic Transactions (`propose_transaction` / `respond_transaction`) with TradeBundle validation
+  (neighbors + Hacan Guild Ships/Arbiters, max 1 tx/pair/turn, max 1 promissory note/side/tx).
+- Event-sourced Diplomacy messages (`send_message`, max 2/player/window, 400 chars).
+- Pure read-only `get_legal_domain(decision)` for Variant B harness & tools.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Any
+
+from tibench.engine.combat import (
+    auto_assign_hits,
+    get_valid_retreat_systems,
+    is_hit_assignment_trivial,
+    roll_afb_side,
+    roll_bombardment,
+    roll_ground_combat_side,
+    roll_space_cannon_against,
+    roll_space_cannon_defense,
+    roll_space_combat_side,
+    validate_hit_assignments,
+)
+from tibench.engine.events import apply_event
+from tibench.engine.legal_domain import (
+    compute_legal_domain,
+    compute_production_domain,
+    compute_reachable_sources,
+)
+from tibench.engine.map_gen import (
+    can_ship_reach,
+    count_player_plastic,
+    default_factions_for_count,
+    generate_galaxy,
+    get_adjacent_systems,
+    get_neighbors,
+)
+from tibench.engine.models import (
+    ActionCommand,
+    ActivateSystemAction,
+    AuthoritativeState,
+    CombatContext,
+    CombatDecisionAction,
+    CommitGroundForcesAction,
+    ComponentAction,
+    DiplomacyMessage,
+    EndNegotiationAction,
+    EventEnvelope,
+    HitAssignment,
+    MoveShipsAction,
+    PassTurnAction,
+    PendingDecision,
+    PendingTransaction,
+    PlayerState,
+    PlayReactiveAction,
+    ProduceUnitsAction,
+    ProposeTransactionAction,
+    ReactiveWindow,
+    RedistributeTokensAction,
+    ResolveSecondaryAction,
+    RespondTransactionAction,
+    ScoreObjectiveAction,
+    SelectStrategyCardAction,
+    SendMessageAction,
+    StepResult,
+    StrategicAction,
+    TacticalAction,
+    TacticalContext,
+    TradeBundle,
+    UnitBuild,
+    UnitMove,
+    ValidationErrorDetail,
+    VoteAgendaAction,
+)
+from tibench.engine.objectives import (
+    available_tech_specialties,
+    can_score_objective,
+    controlled_planets,
+    ready_influence,
+    ready_resources,
+    select_planets_for_spend,
+    validate_spend,
+)
+from tibench.engine.player_view import build_player_view
+from tibench.rules.cards import (
+    ACTION_CARDS,
+    AGENDAS,
+    OBJECTIVES,
+    PROMISSORY_NOTES,
+    build_action_card_deck,
+)
+from tibench.rules.factions import FACTIONS
+from tibench.rules.techs import TECHNOLOGIES, can_research_tech
+from tibench.rules.types import (
+    NON_FIGHTER_SHIPS,
+    SHIP_TYPES,
+    AgendaKind,
+    AgendaOutcomeType,
+    FactionId,
+    ObjectiveStage,
+    Phase,
+    PromissoryNoteType,
+    StrategyCardId,
+    TimingWindow,
+    UnitType,
+)
+from tibench.rules.units import get_unit_spec, production_cost
+
+
+class GameEngine:
+    """Authoritative, deterministic TI4-Lite v1 game engine with pure Event Sourcing."""
+
+    def __init__(self, state: AuthoritativeState, rng: random.Random, hash_events: bool = True) -> None:
+        self.state = state
+        self._rng = rng
+        self._hash_events = hash_events
+        self._pending_events: list[EventEnvelope] = []
+
+    @classmethod
+    def create(
+        cls,
+        match_id: str,
+        seed: int,
+        num_players: int = 6,
+        factions: list[FactionId] | None = None,
+        max_rounds: int = 9,
+        vp_to_win: int = 10,
+        hash_events: bool = True,
+    ) -> GameEngine:
+        """Create and initialize a new deterministic TI4-Lite v1 match."""
+        chosen_factions = list(factions) if factions is not None else default_factions_for_count(num_players)
+        if len(chosen_factions) not in (4, 6):
+            raise ValueError(f"TI4-Lite v1 requires 4 or 6 players, got {len(chosen_factions)}.")
+
+        rng = random.Random(seed)
+        systems = generate_galaxy(seed, chosen_factions)
+
+        stage_i_deck = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_I]
+        stage_ii_deck = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_II]
+        secret_deck = [
+            oid
+            for oid, o in OBJECTIVES.items()
+            if o.stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
+        ]
+        action_deck = build_action_card_deck()
+        agenda_deck = list(AGENDAS.keys())
+
+        rng.shuffle(stage_i_deck)
+        rng.shuffle(stage_ii_deck)
+        rng.shuffle(secret_deck)
+        rng.shuffle(action_deck)
+        rng.shuffle(agenda_deck)
+
+        revealed_public = [stage_i_deck.pop(0), stage_i_deck.pop(0)]
+
+        players: dict[FactionId, PlayerState] = {}
+        for seat, fid in enumerate(chosen_factions):
+            fdef = FACTIONS[fid]
+            secret = [secret_deck.pop(0)] if secret_deck else []
+            notes = [f"{fid.value}:{nt.value}" for nt in PROMISSORY_NOTES]
+            players[fid] = PlayerState(
+                faction=fid,
+                seat=seat,
+                vp=0,
+                tactic_tokens=3,
+                fleet_tokens=3,
+                strategy_tokens=2,
+                trade_goods=0,
+                commodities=0,
+                technologies=list(fdef.starting_techs),
+                secret_objectives=secret,
+                promissory_notes_held=notes,
+            )
+
+        speaker = chosen_factions[0]
+        pick_queue = cls._build_strategy_pick_queue(chosen_factions, speaker)
+
+        state = AuthoritativeState(
+            match_id=match_id,
+            seed=seed,
+            num_players=len(chosen_factions),
+            max_rounds=max_rounds,
+            vp_to_win=vp_to_win,
+            round=1,
+            phase=Phase.STRATEGY,
+            speaker=speaker,
+            turn_order=list(chosen_factions),
+            systems=systems,
+            players=players,
+            strategy_card_trade_goods={sc: 0 for sc in StrategyCardId},
+            revealed_public_objectives=revealed_public,
+            stage_i_deck=stage_i_deck,
+            stage_ii_deck=stage_ii_deck,
+            secret_objective_deck=secret_deck,
+            action_card_deck=action_deck,
+            agenda_deck=agenda_deck,
+            strategy_pick_queue=pick_queue,
+        )
+        return cls(state, rng, hash_events=hash_events)
+
+    @staticmethod
+    def _clockwise_from(factions_by_seat: list[FactionId], start: FactionId) -> list[FactionId]:
+        idx = factions_by_seat.index(start)
+        return factions_by_seat[idx:] + factions_by_seat[:idx]
+
+    def _factions_by_seat(self) -> list[FactionId]:
+        return [p.faction for p in sorted(self.state.players.values(), key=lambda pl: pl.seat)]
+
+    @classmethod
+    def _build_strategy_pick_queue(cls, factions_by_seat: list[FactionId], speaker: FactionId) -> list[FactionId]:
+        order = cls._clockwise_from(factions_by_seat, speaker)
+        if len(factions_by_seat) == 4:
+            return order + order
+        return order
+
+    # ------------------------------------------------------------------
+    # Pure Event Emission
+    # ------------------------------------------------------------------
+
+    def _emit(self, event_type: str, actor: FactionId | str | None, payload: dict[str, Any]) -> EventEnvelope:
+        seq = self.state.event_seq + 1
+        actor_str = actor.value if isinstance(actor, FactionId) else actor
+        draft = EventEnvelope(
+            seq=seq,
+            match_id=self.state.match_id,
+            round=self.state.round,
+            phase=self.state.phase,
+            event_type=event_type,
+            actor=actor_str,
+            payload=payload,
+            state_hash="",
+        )
+        apply_event(self.state, draft)
+        final = EventEnvelope(
+            seq=seq,
+            match_id=self.state.match_id,
+            round=self.state.round,
+            phase=self.state.phase,
+            event_type=event_type,
+            actor=actor_str,
+            payload=payload,
+            state_hash=self.state.compute_state_hash() if self._hash_events else "",
+        )
+        self._pending_events.append(final)
+        return final
+
+    def _fail(self, code: str, detail: str, hint: str | None = None) -> StepResult:
+        return StepResult(
+            ok=False,
+            events=[],
+            error=ValidationErrorDetail(error=code, detail=detail, hint=hint),
+            next_decision=self.get_pending_decision(),
+        )
+
+    def _ok(self) -> StepResult:
+        events = list(self._pending_events)
+        self._pending_events.clear()
+        return StepResult(
+            ok=True,
+            events=events,
+            error=None,
+            next_decision=self.get_pending_decision(),
+        )
+
+    # ------------------------------------------------------------------
+    # Read-Only Inspection API
+    # ------------------------------------------------------------------
+
+    def get_player_view(self, faction: FactionId) -> dict[str, Any]:
+        dec = self.get_pending_decision()
+        return build_player_view(self.state, faction, dec if dec and dec.player_id == faction else None)
+
+    def get_legal_domain(self, decision: PendingDecision | None = None) -> dict[str, Any] | None:
+        dec = decision or self.get_pending_decision()
+        if dec is None:
+            return None
+        return compute_legal_domain(self.state, dec)
+
+    def inspect_system(self, viewer: FactionId, system_id: str) -> dict[str, Any]:
+        """Pure read-only deep inspection of a single hex system for the auxiliary `inspect_system` tool."""
+        if system_id not in self.state.systems:
+            return {"error": "INVALID_SYSTEM", "detail": f"Unknown system '{system_id}'."}
+        sys = self.state.systems[system_id]
+        reach = compute_reachable_sources(
+            self.state,
+            viewer,
+            system_id,
+            flank_speed=("flank_speed" in self.state.players[viewer].action_cards),
+        )
+        return {
+            "system_id": sys.system_id,
+            "coords": list(sys.coords),
+            "ring": sys.ring,
+            "kind": sys.kind,
+            "anomaly": sys.anomaly.value if sys.anomaly else None,
+            "wormhole": sys.wormhole.value if sys.wormhole else None,
+            "adjacent": get_adjacent_systems(self.state, system_id, include_wormholes=True),
+            "command_tokens": [f.value for f in sys.command_tokens],
+            "locked_for_you": viewer in sys.command_tokens,
+            "planets": [
+                {
+                    "planet_id": p.planet_id,
+                    "name": p.name,
+                    "resources": p.resources,
+                    "influence": p.influence,
+                    "trait": p.trait.value if p.trait else None,
+                    "tech_specialty": p.tech_specialty.value if p.tech_specialty else None,
+                    "owner": p.owner.value if p.owner else None,
+                    "exhausted": p.exhausted,
+                    "units": {u.value: c for u, c in p.units.items() if c > 0},
+                }
+                for p in sys.planets
+            ],
+            "space_units": {
+                fid.value: {
+                    "units": {u.value: c for u, c in fl.units.items() if c > 0},
+                    "damaged": {u.value: c for u, c in fl.damaged.items() if c > 0},
+                }
+                for fid, fl in sys.space_units.items()
+                if not fl.is_empty()
+            },
+            "your_reachable_sources": reach["reachable_sources"],
+            "your_fleet_supply_room": reach["remaining_fleet_supply_room"],
+        }
+
+    def get_pending_decision(self) -> PendingDecision | None:
+        st = self.state
+        if st.phase == Phase.GAME_OVER:
+            return None
+
+        # 1. Pending transaction response takes top priority
+        if st.pending_transaction is not None:
+            tx = st.pending_transaction
+            return PendingDecision(
+                decision_id=f"d_{st.event_seq}_respond_transaction_{tx.target.value}",
+                kind="respond_transaction",
+                player_id=tx.target,
+                context={"transaction": tx.model_dump(mode="json")},
+            )
+
+        # 2. Top of LIFO reactive stack takes next priority
+        if st.reactive_stack:
+            win = st.reactive_stack[-1]
+            if win.queue:
+                entry = win.queue[0]
+                pid = FactionId(entry["player_id"])
+                return PendingDecision(
+                    decision_id=f"d_{st.event_seq}_play_reactive_{pid.value}",
+                    kind="play_reactive",
+                    player_id=pid,
+                    context={
+                        "window_id": win.window_id,
+                        "window_type": win.window_type,
+                        "options": list(entry["options"]),
+                        "window_context": dict(win.context),
+                    },
+                )
+
+        # 2b. Active Diplomacy Negotiation Window (Trade refresh, Agenda debate, Round 2+ diplomacy)
+        if st.negotiation_queue:
+            pid = st.negotiation_queue[0]
+            return PendingDecision(
+                decision_id=f"d_{st.event_seq}_negotiation_window_{pid.value}",
+                kind="negotiation_window",
+                player_id=pid,
+                context=dict(st.negotiation_context),
+            )
+
+        # 3. Strategy Phase
+        if st.phase == Phase.STRATEGY and st.strategy_pick_queue:
+            pid = st.strategy_pick_queue[0]
+            taken = {c for pl in st.players.values() for c in pl.strategy_cards}
+            disgraced = st.strategy_disgraced_card.get(pid)
+            avail = [c.value for c in StrategyCardId if c not in taken and c != disgraced]
+            return PendingDecision(
+                decision_id=f"d_{st.event_seq}_select_strategy_card_{pid.value}",
+                kind="select_strategy_card",
+                player_id=pid,
+                context={
+                    "available_cards": avail,
+                    "disgraced_card": disgraced.value if disgraced else None,
+                    "trade_goods_on_cards": {
+                        c.value: st.strategy_card_trade_goods.get(c, 0)
+                        for c in StrategyCardId
+                        if c not in taken and c != disgraced
+                    },
+                },
+            )
+
+        # 4. Action Phase
+        if st.phase == Phase.ACTION:
+            if st.tactical is not None:
+                tac = st.tactical
+                if tac.awaiting_move:
+                    reach = compute_reachable_sources(
+                        st, tac.active_player, tac.target_system, flank_speed=tac.flank_speed_active
+                    )
+                    return PendingDecision(
+                        decision_id=f"d_{st.event_seq}_move_ships_{tac.active_player.value}",
+                        kind="move_ships",
+                        player_id=tac.active_player,
+                        context=reach,
+                    )
+                if tac.space_cannon_pending:
+                    target_f = next(iter(tac.space_cannon_pending.keys()))
+                    hits, nf_only = tac.space_cannon_pending[target_f]
+                    return PendingDecision(
+                        decision_id=f"d_{st.event_seq}_combat_assign_hits_{target_f.value}",
+                        kind="combat_assign_hits",
+                        player_id=target_f,
+                        context={
+                            "source": "space_cannon",
+                            "system_id": tac.target_system,
+                            "hits": hits,
+                            "non_fighter_only": nf_only,
+                        },
+                    )
+                if tac.combat is not None:
+                    cb = tac.combat
+                    if cb.pending_hits:
+                        for side in (cb.attacker, cb.defender):
+                            if cb.pending_hits.get(side, 0) > 0:
+                                return PendingDecision(
+                                    decision_id=f"d_{st.event_seq}_combat_assign_hits_{side.value}",
+                                    kind="combat_assign_hits",
+                                    player_id=side,
+                                    context={
+                                        "source": "space_combat",
+                                        "system_id": cb.system_id,
+                                        "hits": cb.pending_hits[side],
+                                        "non_fighter_only": False,
+                                        "can_shields_holding": "shields_holding" in st.players[side].action_cards,
+                                    },
+                                )
+                    if cb.round_rolled and cb.retreat_checked_round < cb.round_num:
+                        for side in (cb.defender, cb.attacker):
+                            valid_ret = get_valid_retreat_systems(st, side, cb.system_id)
+                            if valid_ret:
+                                return PendingDecision(
+                                    decision_id=f"d_{st.event_seq}_combat_retreat_{side.value}",
+                                    kind="combat_retreat",
+                                    player_id=side,
+                                    context={
+                                        "system_id": cb.system_id,
+                                        "valid_retreat_systems": valid_ret,
+                                        "round_num": cb.round_num,
+                                    },
+                                )
+                if tac.awaiting_landings:
+                    sys = st.systems[tac.target_system]
+                    fleet = sys.space_units.get(tac.active_player)
+                    inf_in_space = fleet.count(UnitType.INFANTRY) if fleet else 0
+                    return PendingDecision(
+                        decision_id=f"d_{st.event_seq}_commit_ground_forces_{tac.active_player.value}",
+                        kind="commit_ground_forces",
+                        player_id=tac.active_player,
+                        context={
+                            "system_id": tac.target_system,
+                            "infantry_in_space": inf_in_space,
+                            "planets": [p.planet_id for p in sys.planets],
+                        },
+                    )
+                if tac.awaiting_production:
+                    prod = compute_production_domain(st, tac.active_player, tac.target_system)
+                    return PendingDecision(
+                        decision_id=f"d_{st.event_seq}_produce_units_{tac.active_player.value}",
+                        kind="produce_units",
+                        player_id=tac.active_player,
+                        context=prod,
+                    )
+
+            if st.secondary_queue:
+                entry = st.secondary_queue[0]
+                pid = FactionId(entry["player_id"])
+                return PendingDecision(
+                    decision_id=f"d_{st.event_seq}_resolve_secondary_{pid.value}",
+                    kind="resolve_secondary",
+                    player_id=pid,
+                    context=dict(entry),
+                )
+
+            if st.turn_order:
+                pid = st.turn_order[st.active_player_idx]
+                pl = st.players[pid]
+                return PendingDecision(
+                    decision_id=f"d_{st.event_seq}_action_turn_{pid.value}",
+                    kind="action_turn",
+                    player_id=pid,
+                    context={
+                        "can_pass": not pl.has_unexhausted_strategy_card(),
+                        "unexhausted_strategy_cards": [
+                            c.value for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards
+                        ],
+                        "tactic_tokens": pl.tactic_tokens,
+                    },
+                )
+
+        # 5. Status Phase
+        if st.phase == Phase.STATUS:
+            if st.status_score_queue:
+                pid = st.status_score_queue[0]
+                pl = st.players[pid]
+                scorable_pub = [oid for oid in st.revealed_public_objectives if can_score_objective(st, pid, oid)]
+                scorable_sec = [
+                    oid
+                    for oid in pl.secret_objectives
+                    if OBJECTIVES[oid].stage == ObjectiveStage.SECRET_STATUS and can_score_objective(st, pid, oid)
+                ]
+                return PendingDecision(
+                    decision_id=f"d_{st.event_seq}_score_objective_{pid.value}",
+                    kind="score_objective",
+                    player_id=pid,
+                    context={"scorable_public": scorable_pub, "scorable_secret": scorable_sec},
+                )
+            if st.status_redistribute_queue:
+                pid = st.status_redistribute_queue[0]
+                pl = st.players[pid]
+                gain = self._status_token_gain(pid)
+                total = pl.tactic_tokens + pl.fleet_tokens + pl.strategy_tokens + gain
+                max_fleet = 4 if any(law.agenda_id == "fleet_regulations" for law in st.active_laws) else 16
+                return PendingDecision(
+                    decision_id=f"d_{st.event_seq}_redistribute_tokens_{pid.value}",
+                    kind="redistribute_tokens",
+                    player_id=pid,
+                    context={"total_tokens": total, "tokens_gained": gain, "max_fleet": max_fleet},
+                )
+
+        # 6. Agenda Phase
+        if st.phase == Phase.AGENDA and st.current_agenda_id and st.agenda_vote_queue:
+            pid = st.agenda_vote_queue[0]
+            adef = AGENDAS[st.current_agenda_id]
+            return PendingDecision(
+                decision_id=f"d_{st.event_seq}_vote_agenda_{pid.value}",
+                kind="vote_agenda",
+                player_id=pid,
+                context={
+                    "agenda_id": st.current_agenda_id,
+                    "agenda_name": adef.name,
+                    "outcome_type": adef.outcome_type.value,
+                    "valid_outcomes": self._valid_agenda_outcomes(st.current_agenda_id),
+                    "current_tallies": dict(st.agenda_votes),
+                    "available_influence": ready_influence(st, pid),
+                    "has_imperial_rider": "imperial_rider" in st.players[pid].action_cards
+                    and pid not in st.agenda_political_secrets,
+                },
+            )
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Step Entrypoint
+    # ------------------------------------------------------------------
+
+    def step(self, player_id: FactionId, action: ActionCommand) -> StepResult:
+        """Validate and apply `action` for `player_id`, advancing the FSM."""
+        self._pending_events.clear()
+        dec = self.get_pending_decision()
+        if dec is None:
+            return self._fail("GAME_OVER", "The match has already ended.")
+
+        # Non-terminal diplomacy actions allowed during Action Turn, Agenda Voting, or Negotiation Window
+        if isinstance(action, SendMessageAction):
+            if dec.kind not in ("action_turn", "vote_agenda", "select_strategy_card", "negotiation_window"):
+                return self._fail("WRONG_PHASE", "Messages may only be sent during Strategy, Action, Agenda, or Negotiation windows.")
+            if dec.player_id != player_id:
+                return self._fail("NOT_YOUR_TURN", f"Only the active decision player ({dec.player_id.value}) may initiate messages now.")
+            return self._handle_send_message(player_id, action)
+
+        if isinstance(action, ProposeTransactionAction):
+            if dec.kind not in ("action_turn", "vote_agenda", "negotiation_window"):
+                return self._fail("WRONG_PHASE", "Transactions may only be proposed during Action Turn, Agenda Vote, or Negotiation.")
+            if dec.player_id != player_id:
+                return self._fail("NOT_YOUR_TURN", f"Expected turn from {dec.player_id.value}, got {player_id.value}.")
+            res = self._handle_propose_transaction(player_id, action)
+            if res.ok and dec.kind == "negotiation_window":
+                self._pop_negotiation_player(player_id)
+                res.events.extend(self._pending_events)
+                self._pending_events.clear()
+                res.next_decision = self.get_pending_decision()
+            return res
+
+        if dec.player_id != player_id:
+            return self._fail(
+                "NOT_YOUR_TURN",
+                f"Expected decision '{dec.kind}' from {dec.player_id.value}, got {player_id.value}.",
+            )
+
+        kind = dec.kind
+        if kind == "negotiation_window":
+            if not isinstance(action, EndNegotiationAction):
+                return self._fail("WRONG_PHASE", "Expected send_message, propose_transaction, or end_negotiation during negotiation_window.")
+            self._pop_negotiation_player(player_id)
+            return self._ok()
+        if kind == "respond_transaction":
+            if not isinstance(action, RespondTransactionAction):
+                return self._fail("WRONG_PHASE", "Expected respond_transaction.")
+            return self._handle_respond_transaction(player_id, action)
+
+        if kind == "play_reactive":
+            if not isinstance(action, PlayReactiveAction):
+                return self._fail("WRONG_PHASE", "Expected play_reactive for open reactive timing window.")
+            return self._handle_play_reactive(player_id, action)
+
+        if kind == "select_strategy_card":
+            if not isinstance(action, SelectStrategyCardAction):
+                return self._fail("WRONG_PHASE", "Must use select_strategy_card during Strategy Phase.")
+            return self._handle_select_strategy_card(player_id, action)
+
+        if kind == "action_turn":
+            if isinstance(action, PassTurnAction):
+                return self._handle_pass_turn(player_id)
+            if isinstance(action, ActivateSystemAction):
+                return self._handle_activate_system(player_id, action)
+            if isinstance(action, TacticalAction):
+                return self._handle_tactical_action(player_id, action)
+            if isinstance(action, StrategicAction):
+                return self._handle_strategic_action(player_id, action)
+            if isinstance(action, ComponentAction):
+                return self._handle_component_action(player_id, action)
+            return self._fail(
+                "WRONG_PHASE",
+                "Expected activate_system, tactical_action, strategic_action, component_action, propose_transaction, send_message, or pass_turn.",
+            )
+
+        if kind == "move_ships":
+            if not isinstance(action, MoveShipsAction):
+                return self._fail("WRONG_PHASE", "Expected move_ships after system activation.")
+            return self._handle_move_ships(player_id, action)
+
+        if kind == "combat_assign_hits":
+            if not isinstance(action, CombatDecisionAction):
+                return self._fail("WRONG_PHASE", "Expected combat_decision to assign hits.")
+            return self._handle_combat_assign_hits(player_id, action)
+
+        if kind == "combat_retreat":
+            if not isinstance(action, CombatDecisionAction):
+                return self._fail("WRONG_PHASE", "Expected combat_decision for retreat choice.")
+            return self._handle_combat_retreat(player_id, action)
+
+        if kind == "commit_ground_forces":
+            if not isinstance(action, CommitGroundForcesAction):
+                return self._fail("WRONG_PHASE", "Expected commit_ground_forces.")
+            return self._handle_commit_ground_forces(player_id, action)
+
+        if kind == "produce_units":
+            if not isinstance(action, ProduceUnitsAction):
+                return self._fail("WRONG_PHASE", "Expected produce_units.")
+            return self._handle_produce_units(player_id, action)
+
+        if kind == "resolve_secondary":
+            if not isinstance(action, ResolveSecondaryAction):
+                return self._fail("WRONG_PHASE", "Expected resolve_secondary.")
+            return self._handle_resolve_secondary(player_id, action)
+
+        if kind == "score_objective":
+            if not isinstance(action, ScoreObjectiveAction):
+                return self._fail("WRONG_PHASE", "Expected score_objective during Status Phase.")
+            return self._handle_score_objective(player_id, action)
+
+        if kind == "redistribute_tokens":
+            if not isinstance(action, RedistributeTokensAction):
+                return self._fail("WRONG_PHASE", "Expected redistribute_tokens during Status Phase.")
+            return self._handle_redistribute_tokens(player_id, action)
+
+        if kind == "vote_agenda":
+            if not isinstance(action, VoteAgendaAction):
+                return self._fail("WRONG_PHASE", "Expected vote_agenda during Agenda Phase.")
+            return self._handle_vote_agenda(player_id, action)
+
+        return self._fail("INTERNAL_ERROR", f"Unknown decision kind: {kind}")
+
+    # ------------------------------------------------------------------
+    # Diplomacy & Atomic Transactions (100% Event Sourced)
+    # ------------------------------------------------------------------
+
+    def _open_negotiation_window(
+        self,
+        reason: str,
+        factions: list[FactionId],
+        extra_ctx: dict[str, Any] | None = None,
+    ) -> None:
+        if not factions:
+            return
+        ctx: dict[str, Any] = {"reason": reason}
+        if extra_ctx:
+            ctx.update(extra_ctx)
+        self._emit(
+            "NEGOTIATION_QUEUE_UPDATED",
+            None,
+            {
+                "queue": [f.value for f in factions],
+                "context": ctx,
+                "reset_window_id": f"r{self.state.round}_{reason}_{self.state.event_seq + 1}",
+            },
+        )
+
+    def _pop_negotiation_player(self, player_id: FactionId) -> None:
+        if self.state.negotiation_queue and self.state.negotiation_queue[0] == player_id:
+            rem = [f.value for f in self.state.negotiation_queue[1:]]
+            self._emit(
+                "NEGOTIATION_QUEUE_UPDATED",
+                player_id,
+                {"queue": rem, "context": dict(self.state.negotiation_context) if rem else {}},
+            )
+
+    def _maybe_open_trade_negotiation(self) -> None:
+        if self.state.phase != Phase.ACTION:
+            return
+        done_pairs = {tuple(sorted((a.value, b.value))) for a, b in self.state.transactions_this_turn}
+        eligible: list[FactionId] = []
+        for f in self.state.turn_order:
+            if self.state.players[f].commodities <= 0:
+                continue
+            partners = [o for o in self.state.players if o != f] if f == FactionId.HACAN else get_neighbors(self.state, f)
+            if any(tuple(sorted((f.value, o.value))) not in done_pairs for o in partners):
+                eligible.append(f)
+        if eligible:
+            self._open_negotiation_window("trade_refresh", eligible)
+
+    def _handle_send_message(self, player_id: FactionId, action: SendMessageAction) -> StepResult:
+        used = self.state.message_counts_window.get(player_id, 0)
+        if used >= 3:
+            return self._fail("MESSAGE_BUDGET_EXCEEDED", "Maximum 3 messages per player per negotiation window.")
+        if action.channel == "private":
+            valid_recips = [f for f in action.recipients if f != player_id and f in self.state.players]
+            if not valid_recips:
+                return self._fail("INVALID_RECIPIENTS", "Private messages require at least one other valid recipient.")
+        else:
+            valid_recips = [f for f in self.state.players if f != player_id]
+
+        msg = DiplomacyMessage(
+            seq=self.state.event_seq + 1,
+            round=self.state.round,
+            phase=self.state.phase,
+            window_id=self.state.diplomacy_window_id,
+            channel=action.channel,
+            sender=player_id,
+            recipients=valid_recips,
+            content=action.content.strip(),
+        )
+        self._emit("DIPLOMACY_MESSAGE_SENT", player_id, {"message": msg.model_dump(mode="json")})
+        return self._ok()
+
+    def _validate_bundle(
+        self, sender: FactionId, receiver: FactionId, bundle: TradeBundle, allow_action_cards: bool
+    ) -> tuple[bool, str, str]:
+        pl = self.state.players[sender]
+        if bundle.trade_goods > pl.trade_goods:
+            return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.trade_goods} trade goods."
+        if bundle.commodities > pl.commodities:
+            return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.commodities} commodities."
+        if len(bundle.promissory_notes) > 1:
+            return False, "PROMISSORY_LIMIT_EXCEEDED", "Official TI4 rule: max 1 promissory note per side per transaction."
+        for note in bundle.promissory_notes:
+            if note not in pl.promissory_notes_held:
+                return False, "INVALID_PROMISSORY_NOTE", f"{sender.value} does not hold promissory note '{note}'."
+            # Cannot trade away a Support for the Throne that is already face-up in your play area
+            issuer_str, ntype = note.split(":", 1)
+            if ntype == PromissoryNoteType.SUPPORT_FOR_THE_THRONE.value and FactionId(issuer_str) in pl.support_from:
+                return False, "INVALID_PROMISSORY_NOTE", "Cannot trade a face-up Support for the Throne received from another player."
+        if bundle.action_cards:
+            if not allow_action_cards:
+                return False, "ARBITERS_REQUIRED", "Only transactions involving Hacan (Arbiters) may include action cards."
+            # Check multiset ownership
+            hand_copy = list(pl.action_cards)
+            for cid in bundle.action_cards:
+                if cid not in hand_copy:
+                    return False, "CARD_NOT_IN_HAND", f"{sender.value} does not hold action card '{cid}'."
+                hand_copy.remove(cid)
+        return True, "", ""
+
+    def _handle_propose_transaction(
+        self, player_id: FactionId, action: ProposeTransactionAction
+    ) -> StepResult:
+        target = action.target_player
+        if target == player_id or target not in self.state.players:
+            return self._fail("INVALID_TARGET", f"Invalid transaction target '{target.value}'.")
+
+        # Neighbor check (unless Hacan Guild Ships!)
+        if FactionId.HACAN not in (player_id, target):
+            if target not in get_neighbors(self.state, player_id):
+                return self._fail(
+                    "NOT_NEIGHBORS",
+                    f"{player_id.value} and {target.value} are not neighbors (only Hacan may transact globally).",
+                )
+
+        # Max 1 transaction per pair per turn
+        pair = tuple(sorted((player_id, target), key=lambda f: f.value))
+        if (pair[0], pair[1]) in self.state.transactions_this_turn:
+            return self._fail(
+                "TRANSACTION_LIMIT_REACHED",
+                f"Already completed a transaction with {target.value} this turn.",
+            )
+
+        allow_ac = FactionId.HACAN in (player_id, target)
+        ok_o, code_o, msg_o = self._validate_bundle(player_id, target, action.offer, allow_ac)
+        if not ok_o:
+            return self._fail(code_o, msg_o)
+        ok_r, code_r, msg_r = self._validate_bundle(target, player_id, action.request, allow_ac)
+        if not ok_r:
+            return self._fail(code_r, msg_r)
+
+        tx = PendingTransaction(
+            transaction_id=f"tx_{self.state.event_seq + 1}_{player_id.value}_{target.value}",
+            proposer=player_id,
+            target=target,
+            offer=action.offer,
+            request=action.request,
+            non_binding_note=action.non_binding_note,
+        )
+        self._emit("TRANSACTION_PROPOSED", player_id, {"transaction": tx.model_dump(mode="json")})
+        return self._ok()
+
+    def _handle_respond_transaction(
+        self, player_id: FactionId, action: RespondTransactionAction
+    ) -> StepResult:
+        tx = self.state.pending_transaction
+        assert tx is not None
+        if action.transaction_id != tx.transaction_id:
+            return self._fail(
+                "INVALID_TRANSACTION_ID",
+                f"Expected transaction_id '{tx.transaction_id}', got '{action.transaction_id}'.",
+            )
+        if action.counter_offer:
+            if tx.counter_count >= 1:
+                return self._fail(
+                    "COUNTER_OFFER_LIMIT_REACHED",
+                    "Maximum 1 counter-offer per negotiation. You must either accept or decline.",
+                )
+            offer_b = action.offer or TradeBundle()
+            req_b = action.request or TradeBundle()
+            allow_ac = FactionId.HACAN in (player_id, tx.proposer)
+            ok_o, code_o, msg_o = self._validate_bundle(player_id, tx.proposer, offer_b, allow_ac)
+            if not ok_o:
+                return self._fail(code_o, msg_o)
+            ok_r, code_r, msg_r = self._validate_bundle(tx.proposer, player_id, req_b, allow_ac)
+            if not ok_r:
+                return self._fail(code_r, msg_r)
+            counter_tx = PendingTransaction(
+                transaction_id=f"tx_{self.state.event_seq + 1}_{player_id.value}_{tx.proposer.value}",
+                proposer=player_id,
+                target=tx.proposer,
+                offer=offer_b,
+                request=req_b,
+                non_binding_note=action.non_binding_note,
+                counter_count=tx.counter_count + 1,
+            )
+            self._emit("TRANSACTION_COUNTERED", player_id, {"transaction": counter_tx.model_dump(mode="json")})
+            return self._ok()
+
+        self._emit(
+            "TRANSACTION_RESOLVED",
+            player_id,
+            {
+                "transaction_id": tx.transaction_id,
+                "proposer": tx.proposer.value,
+                "target": tx.target.value,
+                "accepted": action.accept,
+                "offer": tx.offer.model_dump(mode="json"),
+                "request": tx.request.model_dump(mode="json"),
+                "non_binding_note": tx.non_binding_note,
+            },
+        )
+        self._check_victory()
+        return self._ok()
+
+    # ------------------------------------------------------------------
+    # LIFO Reactive Timing Stack (ALL 18 Action Cards, 4 Notes, Quash, etc.)
+    # ------------------------------------------------------------------
+
+    def _push_reactive_window(
+        self,
+        window_type: str,
+        candidates: list[dict[str, Any]],
+        context: dict[str, Any],
+    ) -> bool:
+        if not candidates:
+            return False
+        win = ReactiveWindow(
+            window_id=f"rw_{self.state.event_seq + 1}_{window_type}",
+            window_type=window_type,
+            queue=candidates,
+            context=context,
+        )
+        self._emit("REACTIVE_WINDOW_PUSHED", None, {"window": win.model_dump(mode="json")})
+        return True
+
+    def _open_sabotage_window(
+        self,
+        caster: FactionId,
+        card_id: str,
+        params: dict[str, Any],
+        resume_tag: str,
+        resume_payload: dict[str, Any],
+        depth: int = 0,
+    ) -> bool:
+        """Open a pre-filtered LIFO Sabotage window; if nobody holds Sabotage, resolve card immediately."""
+        order = self._clockwise_from(self._factions_by_seat(), caster)[1:]
+        candidates: list[dict[str, Any]] = []
+        for other in order:
+            if self.state.phase == Phase.AGENDA and other in self.state.agenda_political_secrets:
+                continue
+            if "sabotage" in self.state.players[other].action_cards:
+                candidates.append({"player_id": other.value, "options": ["sabotage"]})
+
+        if not candidates or depth >= 4:
+            self._resolve_card_effect(caster, card_id, params, resume_tag, resume_payload)
+            return False
+
+        self._push_reactive_window(
+            TimingWindow.ON_ACTION_CARD_PLAYED.value,
+            candidates,
+            {
+                "caster": caster.value,
+                "card_id": card_id,
+                "params": params,
+                "resume_tag": resume_tag,
+                "resume_payload": resume_payload,
+                "depth": depth,
+            },
+        )
+        return True
+
+    def _handle_play_reactive(self, player_id: FactionId, action: PlayReactiveAction) -> StepResult:
+        win = self.state.reactive_stack[-1].model_copy(deep=True)
+        entry = win.queue[0]
+        allowed_opts: list[str] = list(entry["options"])
+
+        if not action.play:
+            win.queue.pop(0)
+            if win.queue:
+                self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+            else:
+                self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+                self._close_top_reactive_window()
+            return self._ok()
+
+        opt = action.option_id
+        if opt is None or opt not in allowed_opts:
+            return self._fail(
+                "INVALID_REACTIVE_OPTION",
+                f"Option '{opt}' is not valid in window '{win.window_type}'.",
+                hint=f"Allowed options: {allowed_opts}",
+            )
+
+        wtype = win.window_type
+
+        # 1. Sabotage window (LIFO stackable)
+        if wtype == TimingWindow.ON_ACTION_CARD_PLAYED.value and opt == "sabotage":
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "sabotage", "params": {"target_card": win.context["card_id"]}})
+            win.cancelled = True
+            win.queue = []
+            self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+            # Check if anyone else can counter-sabotage this Sabotage!
+            depth = int(win.context.get("depth", 0))
+            pushed_counter = self._open_sabotage_window(
+                caster=player_id,
+                card_id="sabotage",
+                params={},
+                resume_tag="counter_sabotage",
+                resume_payload={},
+                depth=depth + 1,
+            )
+            if not pushed_counter:
+                # Counter-sabotage resolved immediately (nobody countered) -> parent window stays cancelled & closes
+                self._close_top_reactive_window()
+            return self._ok()
+
+        # 2. On Strategy Card Picked (Public Disgrace)
+        if wtype == TimingWindow.ON_STRATEGY_CARD_PICKED.value and opt == "public_disgrace":
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "public_disgrace", "params": dict(win.context)})
+            win.queue = []
+            self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+            self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+            self._open_sabotage_window(
+                caster=player_id,
+                card_id="public_disgrace",
+                params={},
+                resume_tag="public_disgrace",
+                resume_payload=dict(win.context),
+            )
+            return self._ok()
+
+        # 3. After System Activation (Flank Speed, Ceasefire, Minister of Peace)
+        if wtype == TimingWindow.AFTER_SYSTEM_ACTIVATION.value:
+            win.queue.pop(0)
+            if opt == "flank_speed":
+                self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "flank_speed", "params": {}})
+                self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+                if not win.queue:
+                    self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._open_sabotage_window(
+                    caster=player_id,
+                    card_id="flank_speed",
+                    params={},
+                    resume_tag="flank_speed",
+                    resume_payload={},
+                )
+                return self._ok()
+
+            if opt == "ceasefire":
+                active_f = FactionId(win.context["active_player"])
+                note = f"{active_f.value}:{PromissoryNoteType.CEASEFIRE.value}"
+                self._emit("CEASEFIRE_TRIGGERED", player_id, {"holder": player_id.value, "issuer": active_f.value, "system_id": win.context["system_id"]})
+                self._emit("PROMISSORY_NOTE_RETURNED", player_id, {"note": note, "holder": player_id.value, "issuer": active_f.value})
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._cancel_tactical_movement()
+                return self._ok()
+
+            if opt == "minister_of_peace":
+                self._emit("MINISTER_OF_PEACE_TRIGGERED", player_id, {"minister": player_id.value, "system_id": win.context["system_id"]})
+                self._emit("LAW_DISCARDED", player_id, {"agenda_id": "minister_of_peace"})
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._cancel_tactical_movement()
+                return self._ok()
+
+        # 4. Start of Combat Round (Morale Boost, Skilled Retreat, Munitions Reserves, Wrath of Kenara)
+        if wtype == TimingWindow.START_OF_COMBAT_ROUND.value:
+            win.queue.pop(0)
+            self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+            if opt == "munitions_reserves":
+                self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": -2})
+                self._set_combat_flag(player_id, "barony_reroll", True)
+                if not win.queue:
+                    self._close_top_reactive_window()
+                return self._ok()
+
+            if opt == "wrath_of_kenara":
+                self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": -1})
+                self._set_combat_flag(player_id, "hacan_flagship_bonus", True)
+                if not win.queue:
+                    self._close_top_reactive_window()
+                return self._ok()
+
+            if opt == "morale_boost":
+                self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "morale_boost", "params": {}})
+                if not win.queue:
+                    self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._open_sabotage_window(
+                    caster=player_id,
+                    card_id="morale_boost",
+                    params={},
+                    resume_tag="morale_boost",
+                    resume_payload={},
+                )
+                return self._ok()
+
+            if opt == "skilled_retreat":
+                assert self.state.tactical is not None and self.state.tactical.combat is not None
+                valid_ret = get_valid_retreat_systems(self.state, player_id, self.state.tactical.combat.system_id)
+                dest = action.params.get("retreat_to")
+                if dest not in valid_ret:
+                    dest = valid_ret[0] if valid_ret else None
+                if dest is None:
+                    return self._fail("INVALID_RETREAT", "No valid adjacent retreat system for Skilled Retreat.")
+                self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "skilled_retreat", "params": {"retreat_to": dest}})
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._open_sabotage_window(
+                    caster=player_id,
+                    card_id="skilled_retreat",
+                    params={"retreat_to": dest},
+                    resume_tag="skilled_retreat",
+                    resume_payload={"retreat_to": dest},
+                )
+                return self._ok()
+
+        # 5. On Sustain Damage (Direct Hit)
+        if wtype == TimingWindow.ON_SUSTAIN_DAMAGE.value and opt == "direct_hit":
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "direct_hit", "params": dict(win.context)})
+            self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+            self._open_sabotage_window(
+                caster=player_id,
+                card_id="direct_hit",
+                params={},
+                resume_tag="direct_hit",
+                resume_payload=dict(win.context),
+            )
+            return self._ok()
+
+        # 6. Start of Invasion (Cripple Defenses)
+        if wtype == TimingWindow.START_OF_INVASION.value and opt == "cripple_defenses":
+            pds_planets: list[str] = list(win.context.get("pds_planets", []))
+            target_pid = action.params.get("planet_id") if action.params.get("planet_id") in pds_planets else pds_planets[0]
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "cripple_defenses", "params": {"planet_id": target_pid}})
+            self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+            self._open_sabotage_window(
+                caster=player_id,
+                card_id="cripple_defenses",
+                params={"planet_id": target_pid},
+                resume_tag="cripple_defenses",
+                resume_payload={"system_id": win.context["system_id"], "planet_id": target_pid},
+            )
+            return self._ok()
+
+        # 7. On Commit Ground Forces (Parley)
+        if wtype == TimingWindow.ON_COMMIT_GROUND_FORCES.value and opt == "parley":
+            win.queue.pop(0)
+            target_pid = win.context["planet_id"]
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "parley", "params": {"planet_id": target_pid}})
+            self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+            if not win.queue:
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+            self._open_sabotage_window(
+                caster=player_id,
+                card_id="parley",
+                params={"planet_id": target_pid},
+                resume_tag="parley",
+                resume_payload={"planet_id": target_pid},
+            )
+            return self._ok()
+
+        # 8. When Agenda Revealed (Veto, Xxcha Quash, Political Secret)
+        if wtype == TimingWindow.WHEN_AGENDA_REVEALED.value:
+            win.queue.pop(0)
+            if opt == "veto":
+                self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "veto", "params": {"agenda_id": win.context["agenda_id"]}})
+                self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+                if not win.queue:
+                    self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._open_sabotage_window(
+                    caster=player_id,
+                    card_id="veto",
+                    params={},
+                    resume_tag="veto",
+                    resume_payload={"agenda_id": win.context["agenda_id"]},
+                )
+                return self._ok()
+
+            if opt == "quash":
+                pl = self.state.players[player_id]
+                self._emit(
+                    "TOKENS_UPDATED",
+                    player_id,
+                    {"faction": player_id.value, "tactic": pl.tactic_tokens, "fleet": pl.fleet_tokens, "strategy": pl.strategy_tokens - 1},
+                )
+                self._emit("QUASH_TRIGGERED", player_id, {"faction": player_id.value, "agenda_id": win.context["agenda_id"]})
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+                self._discard_and_replace_agenda()
+                return self._ok()
+
+            if opt.startswith("political_secret:"):
+                issuer = FactionId(opt.split(":", 1)[1])
+                note = f"{issuer.value}:{PromissoryNoteType.POLITICAL_SECRET.value}"
+                self._emit("PROMISSORY_NOTE_RETURNED", player_id, {"note": note, "holder": player_id.value, "issuer": issuer.value})
+                self._emit("AGENDA_STATE_UPDATED", player_id, {"political_secret_target": issuer.value})
+                # Remove silenced issuer from remaining queue if they held veto/quash
+                win.queue = [q for q in win.queue if q["player_id"] != issuer.value]
+                if win.queue:
+                    self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+                else:
+                    self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+                    self._close_top_reactive_window()
+                return self._ok()
+
+        # 9. After Speaker Votes (Bribery)
+        if wtype == TimingWindow.AFTER_SPEAKER_VOTES.value and opt == "bribery":
+            pl = self.state.players[player_id]
+            tg_spend = int(action.params.get("trade_goods", min(pl.trade_goods, 1)))
+            if tg_spend <= 0 or tg_spend > pl.trade_goods:
+                return self._fail("INSUFFICIENT_RESOURCES", f"Bribery requires 1..{pl.trade_goods} trade goods, got {tg_spend}.")
+            voted_out = self.state.agenda_player_votes[player_id][0]
+            win.queue.pop(0)
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "bribery", "params": {"trade_goods": tg_spend, "outcome": voted_out}})
+            self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
+            if not win.queue:
+                self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
+            self._open_sabotage_window(
+                caster=player_id,
+                card_id="bribery",
+                params={"trade_goods": tg_spend, "outcome": voted_out},
+                resume_tag="bribery",
+                resume_payload={"trade_goods": tg_spend, "outcome": voted_out},
+            )
+            return self._ok()
+
+        return self._fail("INTERNAL_ERROR", f"Unhandled reactive option '{opt}' in '{wtype}'.")
+
+    def _close_top_reactive_window(self) -> None:
+        if not self.state.reactive_stack:
+            return
+        win = self.state.reactive_stack[-1].model_copy(deep=True)
+        self._emit("REACTIVE_WINDOW_POPPED", None, {})
+
+        wtype = win.window_type
+        if wtype == TimingWindow.ON_ACTION_CARD_PLAYED.value:
+            caster = FactionId(win.context["caster"])
+            card_id = win.context["card_id"]
+            params = win.context.get("params", {})
+            resume_tag = win.context["resume_tag"]
+            resume_payload = win.context.get("resume_payload", {})
+
+            if win.cancelled:
+                self._emit("ACTION_CARD_CANCELLED", caster, {"caster": caster.value, "card_id": card_id, "resume_tag": resume_tag})
+                if resume_tag == "counter_sabotage":
+                    # The Sabotage was itself sabotaged! Flip parent window's cancelled back to False and close it!
+                    if self.state.reactive_stack:
+                        parent = self.state.reactive_stack[-1].model_copy(deep=True)
+                        parent.cancelled = False
+                        self._emit("REACTIVE_WINDOW_UPDATED", None, {"window": parent.model_dump(mode="json")})
+                        self._close_top_reactive_window()
+                    return
+                self._after_card_cancelled(resume_tag)
+            else:
+                if resume_tag == "counter_sabotage":
+                    # Sabotage succeeded un-countered -> parent stays cancelled -> close parent!
+                    self._close_top_reactive_window()
+                    return
+                self._resolve_card_effect(caster, card_id, params, resume_tag, resume_payload)
+            return
+
+        if wtype == TimingWindow.ON_STRATEGY_CARD_PICKED.value:
+            self._after_strategy_card_pick_finalized()
+            return
+
+        if wtype == TimingWindow.AFTER_SYSTEM_ACTIVATION.value:
+            self._mark_tactical_flag("after_activation_checked", True)
+            self._advance_tactical()
+            return
+
+        if wtype == TimingWindow.START_OF_COMBAT_ROUND.value:
+            if self.state.tactical and self.state.tactical.combat:
+                tac = self.state.tactical.model_copy(deep=True)
+                assert tac.combat is not None
+                tac.combat.start_of_round_checked = tac.combat.round_num
+                self._emit("TACTICAL_STATE_UPDATED", None, {"tactical": tac.model_dump(mode="json")})
+                self._advance_tactical()
+            return
+
+        if wtype == TimingWindow.ON_SUSTAIN_DAMAGE.value:
+            self._advance_tactical()
+            return
+
+        if wtype == TimingWindow.START_OF_INVASION.value:
+            self._mark_tactical_flag("start_of_invasion_checked", True)
+            self._advance_tactical()
+            return
+
+        if wtype == TimingWindow.ON_COMMIT_GROUND_FORCES.value:
+            self._mark_tactical_flag("parley_checked", True)
+            self._advance_tactical()
+            return
+
+        if wtype == TimingWindow.WHEN_AGENDA_REVEALED.value:
+            self._emit("AGENDA_STATE_UPDATED", None, {"when_revealed_checked": True})
+            if self.state.phase == Phase.AGENDA and not self.state.agenda_vote_queue:
+                self._after_agenda_votes_cast()
+            elif self.state.phase == Phase.AGENDA and len(self.state.agenda_vote_queue) >= 2:
+                self._open_negotiation_window(
+                    "agenda_debate",
+                    list(self.state.agenda_vote_queue),
+                    {"agenda_id": self.state.current_agenda_id},
+                )
+            return
+
+        if wtype == TimingWindow.AFTER_SPEAKER_VOTES.value:
+            self._emit("AGENDA_STATE_UPDATED", None, {"bribery_checked": True})
+            self._finalize_agenda_after_bribery()
+            return
+
+    def _after_card_cancelled(self, resume_tag: str) -> None:
+        if resume_tag == "component_action":
+            self._advance_to_next_action_player()
+        elif resume_tag == "public_disgrace":
+            self._after_strategy_card_pick_finalized()
+        elif resume_tag in ("flank_speed", "morale_boost", "skilled_retreat", "direct_hit", "cripple_defenses", "parley"):
+            if self.state.reactive_stack:
+                return
+            if resume_tag == "flank_speed":
+                self._mark_tactical_flag("after_activation_checked", True)
+            elif resume_tag == "cripple_defenses":
+                self._mark_tactical_flag("start_of_invasion_checked", True)
+            elif resume_tag == "parley":
+                self._mark_tactical_flag("parley_checked", True)
+            elif resume_tag in ("morale_boost", "skilled_retreat") and self.state.tactical and self.state.tactical.combat:
+                tac = self.state.tactical.model_copy(deep=True)
+                assert tac.combat is not None
+                tac.combat.start_of_round_checked = tac.combat.round_num
+                self._emit("TACTICAL_STATE_UPDATED", None, {"tactical": tac.model_dump(mode="json")})
+            self._advance_tactical()
+        elif resume_tag == "veto":
+            if not self.state.reactive_stack:
+                self._emit("AGENDA_STATE_UPDATED", None, {"when_revealed_checked": True})
+                if self.state.phase == Phase.AGENDA and not self.state.agenda_vote_queue:
+                    self._after_agenda_votes_cast()
+        elif resume_tag == "bribery":
+            if not self.state.reactive_stack:
+                self._emit("AGENDA_STATE_UPDATED", None, {"bribery_checked": True})
+                self._finalize_agenda_after_bribery()
+
+    def _resolve_card_effect(
+        self,
+        caster: FactionId,
+        card_id: str,
+        params: dict[str, Any],
+        resume_tag: str,
+        resume_payload: dict[str, Any],
+    ) -> None:
+        if resume_tag == "component_action":
+            self._execute_component_card_body(caster, card_id, params)
+            self._advance_to_next_action_player()
+            return
+
+        if resume_tag == "public_disgrace":
+            self._emit(
+                "STRATEGY_CARD_DISGRACED",
+                caster,
+                {
+                    "faction": resume_payload["victim"],
+                    "card_id": resume_payload["card_id"],
+                    "trade_goods_refunded": resume_payload.get("trade_goods_gained", 0),
+                },
+            )
+            return
+
+        if resume_tag == "flank_speed":
+            self._mark_tactical_flag("flank_speed_active", True)
+            if not self.state.reactive_stack:
+                self._mark_tactical_flag("after_activation_checked", True)
+                self._advance_tactical()
+            return
+
+        if resume_tag == "morale_boost":
+            self._set_combat_flag(caster, "morale_boost", True)
+            if not self.state.reactive_stack:
+                if self.state.tactical and self.state.tactical.combat:
+                    tac = self.state.tactical.model_copy(deep=True)
+                    assert tac.combat is not None
+                    tac.combat.start_of_round_checked = tac.combat.round_num
+                    self._emit("TACTICAL_STATE_UPDATED", None, {"tactical": tac.model_dump(mode="json")})
+                self._advance_tactical()
+            return
+
+        if resume_tag == "skilled_retreat":
+            dest = resume_payload["retreat_to"]
+            assert self.state.tactical is not None and self.state.tactical.combat is not None
+            tac = self.state.tactical.model_copy(deep=True)
+            cb = tac.combat
+            assert cb is not None
+            self._emit(
+                "SHIPS_RETREATED",
+                caster,
+                {"faction": caster.value, "from_system": cb.system_id, "to_system": dest, "place_token": True},
+            )
+            winner = cb.defender if caster == cb.attacker else cb.attacker
+            self._finish_space_combat(tac, cb, winner)
+            self._advance_tactical()
+            return
+
+        if resume_tag == "direct_hit":
+            target_f = FactionId(resume_payload["target_faction"])
+            sid = resume_payload["system_id"]
+            utype = UnitType(resume_payload["unit_type"])
+            fl = self.state.systems[sid].space_units.get(target_f)
+            if fl and fl.count(utype) > 0:
+                self._emit("UNITS_DESTROYED", target_f, {"faction": target_f.value, "system_id": sid, "units": {utype.value: 1}})
+                self._enforce_capacity(sid, target_f)
+            if not self.state.reactive_stack:
+                self._advance_tactical()
+            return
+
+        if resume_tag == "cripple_defenses":
+            sid = resume_payload["system_id"]
+            pid = resume_payload["planet_id"]
+            planet = self.state.systems[sid].get_planet(pid)
+            if planet and planet.owner is not None and planet.unit_count(UnitType.PDS) > 0:
+                self._emit(
+                    "UNITS_DESTROYED",
+                    planet.owner,
+                    {
+                        "faction": planet.owner.value,
+                        "system_id": sid,
+                        "planet_id": pid,
+                        "units": {UnitType.PDS.value: planet.unit_count(UnitType.PDS)},
+                    },
+                )
+            self._mark_tactical_flag("start_of_invasion_checked", True)
+            self._advance_tactical()
+            return
+
+        if resume_tag == "parley":
+            pid = resume_payload["planet_id"]
+            self._emit("PARLEY_TRIGGERED", caster, {"faction": caster.value, "planet_id": pid})
+            if self.state.tactical is not None:
+                tac = self.state.tactical.model_copy(deep=True)
+                if pid not in tac.parleyed_planets:
+                    tac.parleyed_planets.append(pid)
+                if not self.state.reactive_stack:
+                    tac.parley_checked = True
+                self._emit("TACTICAL_STATE_UPDATED", caster, {"tactical": tac.model_dump(mode="json")})
+            if not self.state.reactive_stack:
+                self._advance_tactical()
+            return
+
+        if resume_tag == "veto":
+            self._emit("VETO_TRIGGERED", caster, {"faction": caster.value, "agenda_id": resume_payload["agenda_id"]})
+            # Clear any remaining when_agenda_revealed window before replacing agenda
+            if self.state.reactive_stack and self.state.reactive_stack[-1].window_type == TimingWindow.WHEN_AGENDA_REVEALED.value:
+                self._emit("REACTIVE_WINDOW_POPPED", None, {})
+            self._discard_and_replace_agenda()
+            return
+
+        if resume_tag == "bribery":
+            self._emit(
+                "AGENDA_BRIBERY_ADDED",
+                caster,
+                {
+                    "faction": caster.value,
+                    "trade_goods": resume_payload["trade_goods"],
+                    "outcome": resume_payload["outcome"],
+                },
+            )
+            if not self.state.reactive_stack:
+                self._emit("AGENDA_STATE_UPDATED", None, {"bribery_checked": True})
+                self._finalize_agenda_after_bribery()
+            return
+
+    def _mark_tactical_flag(self, attr: str, value: Any) -> None:
+        if self.state.tactical is None:
+            return
+        tac = self.state.tactical.model_copy(deep=True)
+        setattr(tac, attr, value)
+        self._emit("TACTICAL_STATE_UPDATED", None, {"tactical": tac.model_dump(mode="json")})
+
+    def _cancel_tactical_movement(self) -> None:
+        if self.state.tactical is None:
+            return
+        tac = self.state.tactical.model_copy(deep=True)
+        tac.movement_cancelled = True
+        tac.after_activation_checked = True
+        tac.planned_moves = []
+        tac.stage = "production"
+        self._emit("TACTICAL_STATE_UPDATED", None, {"tactical": tac.model_dump(mode="json")})
+        self._advance_tactical()
+
+    def _set_combat_flag(self, faction: FactionId, suffix: str, value: bool) -> None:
+        if self.state.tactical is None or self.state.tactical.combat is None:
+            return
+        tac = self.state.tactical.model_copy(deep=True)
+        cb = tac.combat
+        assert cb is not None
+        prefix = "attacker_" if faction == cb.attacker else "defender_"
+        setattr(cb, prefix + suffix, value)
+        self._emit("TACTICAL_STATE_UPDATED", faction, {"tactical": tac.model_dump(mode="json")})
+
+    # ------------------------------------------------------------------
+    # Strategy Phase
+    # ------------------------------------------------------------------
+
+    def _handle_select_strategy_card(
+        self, player_id: FactionId, action: SelectStrategyCardAction
+    ) -> StepResult:
+        taken = {c for pl in self.state.players.values() for c in pl.strategy_cards}
+        disgraced = self.state.strategy_disgraced_card.get(player_id)
+        if action.card_id == disgraced:
+            return self._fail(
+                "CARD_DISGRACED",
+                f"Public Disgrace prevents you from choosing '{action.card_id.value}' right now.",
+            )
+        if action.card_id in taken:
+            avail = [c.value for c in StrategyCardId if c not in taken and c != disgraced]
+            return self._fail(
+                "CARD_ALREADY_TAKEN",
+                f"Strategy card '{action.card_id.value}' was already selected.",
+                hint=f"Available: {avail}",
+            )
+
+        tg = self.state.strategy_card_trade_goods.get(action.card_id, 0)
+        self._emit(
+            "STRATEGY_CARD_PICKED",
+            player_id,
+            {"faction": player_id.value, "card_id": action.card_id.value, "trade_goods_gained": tg},
+        )
+
+        # Open ON_STRATEGY_CARD_PICKED (Public Disgrace) window only if another player holds it and >=1 other card remains
+        rem_avail = [c for c in StrategyCardId if c not in (taken | {action.card_id})]
+        if rem_avail:
+            order = self._clockwise_from(self._factions_by_seat(), player_id)[1:]
+            cands = [
+                {"player_id": f.value, "options": ["public_disgrace"]}
+                for f in order
+                if "public_disgrace" in self.state.players[f].action_cards
+            ]
+            if cands:
+                self._push_reactive_window(
+                    TimingWindow.ON_STRATEGY_CARD_PICKED.value,
+                    cands,
+                    {"victim": player_id.value, "card_id": action.card_id.value, "trade_goods_gained": tg},
+                )
+                return self._ok()
+
+        self._after_strategy_card_pick_finalized()
+        return self._ok()
+
+    def _after_strategy_card_pick_finalized(self) -> None:
+        if not self.state.strategy_pick_queue:
+            all_taken = {c for pl in self.state.players.values() for c in pl.strategy_cards}
+            unpicked = [c.value for c in StrategyCardId if c not in all_taken]
+            if unpicked:
+                self._emit("STRATEGY_CARD_TRADE_GOODS_ADDED", None, {"card_ids": unpicked})
+
+            turn_order = sorted(
+                self.state.players.keys(),
+                key=lambda f: (self.state.players[f].lowest_initiative(), self.state.players[f].seat),
+            )
+            self._emit(
+                "PHASE_CHANGED",
+                None,
+                {
+                    "phase": Phase.ACTION.value,
+                    "turn_order": [f.value for f in turn_order],
+                    "active_player_idx": 0,
+                    "reset_passed": True,
+                },
+            )
+            self._auto_advance_action_turn()
+            if self.state.phase == Phase.ACTION and self.state.round >= 2:
+                diplo_order = [
+                    f for f in turn_order if f == FactionId.HACAN or bool(get_neighbors(self.state, f))
+                ]
+                if diplo_order:
+                    self._open_negotiation_window("round_diplomacy", diplo_order)
+
+    # ------------------------------------------------------------------
+    # Action Phase: Pass & Turn Advancement
+    # ------------------------------------------------------------------
+
+    def _handle_pass_turn(self, player_id: FactionId) -> StepResult:
+        pl = self.state.players[player_id]
+        if pl.has_unexhausted_strategy_card():
+            return self._fail(
+                "MUST_USE_STRATEGY_CARD_BEFORE_PASS",
+                "You must play all of your strategy cards before passing.",
+            )
+        self._emit("PLAYER_PASSED", player_id, {"faction": player_id.value, "auto": False})
+        self._advance_to_next_action_player()
+        return self._ok()
+
+    def _advance_to_next_action_player(self) -> None:
+        if self._check_victory():
+            return
+        st = self.state
+        n = len(st.turn_order)
+        for offset in range(1, n + 1):
+            idx = (st.active_player_idx + offset) % n
+            if not st.players[st.turn_order[idx]].passed:
+                self._emit("TURN_ADVANCED", None, {"active_player_idx": idx})
+                self._auto_advance_action_turn()
+                return
+        self._enter_status_phase()
+
+    def _auto_advance_action_turn(self) -> None:
+        while self.state.phase == Phase.ACTION:
+            st = self.state
+            if all(pl.passed for pl in st.players.values()):
+                self._enter_status_phase()
+                return
+            pid = st.turn_order[st.active_player_idx]
+            pl = st.players[pid]
+            if pl.passed:
+                self._advance_to_next_action_player()
+                return
+            has_component = self._has_playable_component_action(pid)
+            has_unactivated_sys = any(pid not in s.command_tokens for s in st.systems.values())
+            can_tactical = pl.tactic_tokens > 0 and has_unactivated_sys
+            if not pl.has_unexhausted_strategy_card() and not can_tactical and not has_component:
+                self._emit("PLAYER_PASSED", pid, {"faction": pid.value, "auto": True})
+                n = len(st.turn_order)
+                nxt_idx = None
+                for offset in range(1, n + 1):
+                    idx = (st.active_player_idx + offset) % n
+                    if not st.players[st.turn_order[idx]].passed:
+                        nxt_idx = idx
+                        break
+                if nxt_idx is None:
+                    self._enter_status_phase()
+                    return
+                self._emit("TURN_ADVANCED", None, {"active_player_idx": nxt_idx})
+            else:
+                return
+
+    def _has_playable_component_action(self, faction: FactionId) -> bool:
+        pl = self.state.players[faction]
+        if faction == FactionId.SOL and pl.strategy_tokens >= 1 and controlled_planets(self.state, faction):
+            return True
+        for cid in pl.action_cards:
+            cdef = ACTION_CARDS.get(cid)
+            if cdef is None or cdef.timing != TimingWindow.COMPONENT_ACTION:
+                continue
+            if cid == "unexpected_action" and any(faction in s.command_tokens for s in self.state.systems.values()):
+                return True
+            if cid == "mining_initiative" and controlled_planets(self.state, faction):
+                return True
+            if cid == "focused_research" and pl.trade_goods >= 4 and self._eligible_techs(faction):
+                return True
+            if cid == "rise_of_a_messiah" and controlled_planets(self.state, faction):
+                return True
+            if cid == "uprising":
+                if any(
+                    s.kind != "home" and any(p.owner not in (None, faction) and not p.exhausted for p in s.planets)
+                    for s in self.state.systems.values()
+                ):
+                    return True
+            if cid == "signal_jamming":
+                if any(s.kind != "home" for s in self.state.systems.values()):
+                    return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Action Phase: Atomic Tactical Action (Variant B) + Macro Shortcut
+    # ------------------------------------------------------------------
+
+    def _fleet_supply_limit(self, faction: FactionId) -> int:
+        pl = self.state.players[faction]
+        return pl.fleet_tokens + (2 if faction == FactionId.BARONY else 0)
+
+    def _check_support_for_the_throne_revocation(self, active: FactionId, target_system: str) -> None:
+        pl = self.state.players[active]
+        sys = self.state.systems[target_system]
+        for issuer in list(pl.support_from):
+            has_issuer_units = sys.has_ships(issuer) or any(
+                p.owner == issuer and any(c > 0 for c in p.units.values()) for p in sys.planets
+            )
+            if has_issuer_units:
+                note = f"{issuer.value}:{PromissoryNoteType.SUPPORT_FOR_THE_THRONE.value}"
+                self._emit(
+                    "PROMISSORY_NOTE_RETURNED",
+                    active,
+                    {"note": note, "holder": active.value, "issuer": issuer.value, "revoke_support": True},
+                )
+
+    def _handle_activate_system(self, player_id: FactionId, action: ActivateSystemAction) -> StepResult:
+        st = self.state
+        pl = st.players[player_id]
+        if pl.tactic_tokens < 1:
+            return self._fail("INSUFFICIENT_TOKENS", "No tactic tokens available to activate a system.")
+        if action.target_system not in st.systems:
+            return self._fail("INVALID_SYSTEM", f"Unknown system '{action.target_system}'.")
+        target_sys = st.systems[action.target_system]
+        if player_id in target_sys.command_tokens:
+            return self._fail(
+                "SYSTEM_ALREADY_ACTIVATED",
+                f"You already have a command token in system '{action.target_system}'.",
+            )
+
+        self._emit(
+            "SYSTEM_ACTIVATED",
+            player_id,
+            {"faction": player_id.value, "system_id": action.target_system, "spend_tactic_token": True},
+        )
+        self._check_support_for_the_throne_revocation(player_id, action.target_system)
+
+        tac = TacticalContext(
+            active_player=player_id,
+            target_system=action.target_system,
+            stage="after_activation",
+            atomic_mode=True,
+        )
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _validate_moves(
+        self,
+        player_id: FactionId,
+        target_system: str,
+        moves: list[UnitMove],
+        flank_speed_active: bool,
+    ) -> tuple[bool, ValidationErrorDetail | None, list[dict[str, Any]], list[tuple[UnitType, int]], int]:
+        st = self.state
+        pl = st.players[player_id]
+        techs = set(pl.technologies)
+        target_sys = st.systems[target_system]
+
+        move_bonus_all = 1 if flank_speed_active else 0
+        gravity_drive_available = "gravity_drive" in techs
+        gravity_drive_used = False
+
+        arriving_non_fighters = 0
+        arriving_infantry = 0
+        rift_checks: list[tuple[UnitType, int]] = []
+        used_from_space: dict[tuple[str, UnitType], int] = {}
+        used_from_planet: dict[str, int] = {}
+        serialized_moves: list[dict[str, Any]] = []
+
+        for mv in moves:
+            if mv.from_system not in st.systems:
+                return False, ValidationErrorDetail(error="INVALID_SYSTEM", detail=f"Unknown origin system '{mv.from_system}'."), [], [], 0
+            if mv.from_system == target_system:
+                return False, ValidationErrorDetail(error="INVALID_MOVEMENT_PATH", detail="Cannot move ships from target_system to itself."), [], [], 0
+            src_sys = st.systems[mv.from_system]
+            if player_id in src_sys.command_tokens:
+                return False, ValidationErrorDetail(error="SYSTEM_LOCKED", detail=f"Cannot move ships out of '{mv.from_system}' because your command token is there."), [], [], 0
+            src_fleet = src_sys.space_units.get(player_id)
+
+            mv_cap = 0
+            mv_carried = 0
+            for utype, cnt in mv.units.items():
+                if cnt <= 0:
+                    continue
+                if utype not in SHIP_TYPES and utype != UnitType.INFANTRY:
+                    return False, ValidationErrorDetail(error="INVALID_UNIT", detail=f"Unit '{utype.value}' cannot move."), [], [], 0
+                avail = src_fleet.count(utype) if src_fleet else 0
+                already = used_from_space.get((mv.from_system, utype), 0)
+                if already + cnt > avail:
+                    return False, ValidationErrorDetail(error="INSUFFICIENT_UNITS", detail=f"Only {avail - already} {utype.value}(s) available in '{mv.from_system}'."), [], [], 0
+                used_from_space[(mv.from_system, utype)] = already + cnt
+
+                spec = get_unit_spec(utype, player_id, techs)
+                if utype in NON_FIGHTER_SHIPS:
+                    base_move = spec.move + move_bonus_all
+                    reachable, rifts = can_ship_reach(st, player_id, mv.from_system, target_system, base_move)
+                    if not reachable and gravity_drive_available and not gravity_drive_used and cnt == 1:
+                        reachable, rifts = can_ship_reach(st, player_id, mv.from_system, target_system, base_move + 1)
+                        if reachable:
+                            gravity_drive_used = True
+                    elif not reachable and gravity_drive_available and not gravity_drive_used and cnt > 1:
+                        return False, ValidationErrorDetail(
+                            error="INVALID_MOVEMENT_PATH",
+                            detail=f"{cnt}x {utype.value} cannot reach '{target_system}' from '{mv.from_system}' (Gravity Drive only boosts 1 ship).",
+                        ), [], [], 0
+                    if not reachable:
+                        return False, ValidationErrorDetail(
+                            error="INVALID_MOVEMENT_PATH",
+                            detail=f"{utype.value} (move {base_move}) cannot reach '{target_system}' from '{mv.from_system}'.",
+                        ), [], [], 0
+                    arriving_non_fighters += cnt
+                    mv_cap += spec.capacity * cnt
+                    if rifts > 0:
+                        for _ in range(cnt):
+                            rift_checks.append((utype, rifts))
+                elif utype == UnitType.FIGHTER:
+                    mv_carried += cnt
+                elif utype == UnitType.INFANTRY:
+                    mv_carried += cnt
+                    arriving_infantry += cnt
+
+            for pid, inf_cnt in mv.pickup_infantry.items():
+                if inf_cnt <= 0:
+                    continue
+                planet = src_sys.get_planet(pid)
+                if planet is None or planet.owner != player_id:
+                    own_pids = [p.planet_id for p in src_sys.planets if p.owner == player_id]
+                    return False, ValidationErrorDetail(
+                        error="INVALID_PLANET",
+                        detail=f"Cannot pick up infantry from '{pid}' in '{mv.from_system}'.",
+                        hint=f"Your planets in '{mv.from_system}': {own_pids}",
+                    ), [], [], 0
+                avail_inf = planet.unit_count(UnitType.INFANTRY) - used_from_planet.get(pid, 0)
+                if inf_cnt > avail_inf:
+                    return False, ValidationErrorDetail(error="INSUFFICIENT_UNITS", detail=f"Only {avail_inf} infantry on '{pid}'."), [], [], 0
+                used_from_planet[pid] = used_from_planet.get(pid, 0) + inf_cnt
+                mv_carried += inf_cnt
+                arriving_infantry += inf_cnt
+
+            if mv_carried > mv_cap:
+                return False, ValidationErrorDetail(
+                    error="INSUFFICIENT_CAPACITY",
+                    detail=f"Ships moving from '{mv.from_system}' have capacity {mv_cap}, tried to carry {mv_carried} units.",
+                ), [], [], 0
+
+            serialized_moves.append(
+                {
+                    "from_system": mv.from_system,
+                    "units": {u.value: c for u, c in mv.units.items() if c > 0},
+                    "pickup_infantry": {pid: c for pid, c in mv.pickup_infantry.items() if c > 0},
+                }
+            )
+
+        existing_fleet = target_sys.space_units.get(player_id)
+        existing_nf = existing_fleet.total_non_fighter_ships() if existing_fleet else 0
+        fleet_limit = self._fleet_supply_limit(player_id)
+        if arriving_non_fighters > 0 and existing_nf + arriving_non_fighters > fleet_limit:
+            return False, ValidationErrorDetail(
+                error="EXCEEDS_FLEET_SUPPLY",
+                detail=f"Target system would have {existing_nf + arriving_non_fighters} non-fighter ships (limit {fleet_limit}).",
+            ), [], [], 0
+
+        return True, None, serialized_moves, rift_checks, arriving_infantry
+
+    def _execute_serialized_moves(
+        self,
+        player_id: FactionId,
+        target_system: str,
+        serialized_moves: list[dict[str, Any]],
+        rift_checks: list[tuple[UnitType, int]],
+    ) -> None:
+        if not serialized_moves:
+            return
+        rift_losses_payload: list[dict[str, Any]] = []
+        for utype, rifts in rift_checks:
+            for _ in range(rifts):
+                roll = self._rng.randint(1, 10)
+                if roll <= 3:
+                    rift_losses_payload.append({"unit_type": utype.value, "count": 1, "roll": roll})
+                    break
+        self._emit(
+            "SHIPS_MOVED",
+            player_id,
+            {
+                "faction": player_id.value,
+                "to_system": target_system,
+                "moves": serialized_moves,
+                "rift_losses": rift_losses_payload,
+            },
+        )
+        self._enforce_capacity(target_system, player_id)
+
+    def _handle_move_ships(self, player_id: FactionId, action: MoveShipsAction) -> StepResult:
+        tac = self.state.tactical
+        assert tac is not None and tac.awaiting_move
+        ok, err, ser_moves, rift_checks, _ = self._validate_moves(
+            player_id, tac.target_system, action.moves, tac.flank_speed_active
+        )
+        if not ok:
+            assert err is not None
+            return self._fail(err.error, err.detail, err.hint)
+
+        self._execute_serialized_moves(player_id, tac.target_system, ser_moves, rift_checks)
+        tac_copy = tac.model_copy(deep=True)
+        tac_copy.awaiting_move = False
+        tac_copy.stage = "space_cannon_offense"
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _handle_tactical_action(self, player_id: FactionId, action: TacticalAction) -> StepResult:
+        """Backward-compatible macro-shortcut: validates upfront, activates, and enters the exact same FSM."""
+        st = self.state
+        pl = st.players[player_id]
+
+        if pl.tactic_tokens < 1:
+            return self._fail("INSUFFICIENT_TOKENS", "No tactic tokens available to activate a system.")
+        if action.target_system not in st.systems:
+            return self._fail("INVALID_SYSTEM", f"Unknown system '{action.target_system}'.")
+        target_sys = st.systems[action.target_system]
+        if player_id in target_sys.command_tokens:
+            return self._fail(
+                "SYSTEM_ALREADY_ACTIVATED",
+                f"You already have a command token in system '{action.target_system}'.",
+            )
+        if action.use_flank_speed and "flank_speed" not in pl.action_cards:
+            return self._fail("CARD_NOT_IN_HAND", "You do not have 'flank_speed' in hand.")
+
+        ok, err, ser_moves, _rift_checks, arriving_inf = self._validate_moves(
+            player_id, action.target_system, action.moves, action.use_flank_speed
+        )
+        if not ok:
+            assert err is not None
+            return self._fail(err.error, err.detail, err.hint)
+
+        existing_fleet = target_sys.space_units.get(player_id)
+        existing_inf_space = existing_fleet.count(UnitType.INFANTRY) if existing_fleet else 0
+        total_inf_space_after = existing_inf_space + arriving_inf
+        planned_land_total = sum(land.infantry for land in action.land_ground_forces)
+        if planned_land_total > total_inf_space_after:
+            return self._fail(
+                "INSUFFICIENT_UNITS",
+                f"Tried to land {planned_land_total} infantry, only {total_inf_space_after} will be in space.",
+            )
+        for land in action.land_ground_forces:
+            if target_sys.get_planet(land.planet_id) is None:
+                target_pids = [p.planet_id for p in target_sys.planets]
+                return self._fail(
+                    "INVALID_PLANET",
+                    f"Planet '{land.planet_id}' is not in target system '{action.target_system}'.",
+                    hint=f"Planets inside target system '{action.target_system}': {target_pids}",
+                )
+
+        if action.use_flank_speed:
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "flank_speed", "params": {}})
+        self._emit(
+            "SYSTEM_ACTIVATED",
+            player_id,
+            {"faction": player_id.value, "system_id": action.target_system, "spend_tactic_token": True},
+        )
+        self._check_support_for_the_throne_revocation(player_id, action.target_system)
+
+        tac = TacticalContext(
+            active_player=player_id,
+            target_system=action.target_system,
+            stage="after_activation",
+            atomic_mode=False,
+            flank_speed_active=action.use_flank_speed,
+            planned_moves=ser_moves,
+            planned_landings=[land.model_dump(mode="json") for land in action.land_ground_forces],
+            planned_builds=[b.model_dump(mode="json") for b in action.produce],
+            planned_spend_planets=list(action.spend_planets),
+            planned_spend_tg=action.spend_trade_goods,
+        )
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _enforce_capacity(self, system_id: str, faction: FactionId) -> None:
+        sys = self.state.systems[system_id]
+        fleet = sys.space_units.get(faction)
+        if fleet is None:
+            return
+        techs = set(self.state.players[faction].technologies)
+        cap = 0
+        for utype, cnt in fleet.units.items():
+            if utype in SHIP_TYPES and cnt > 0:
+                cap += get_unit_spec(utype, faction, techs).capacity * cnt
+        dock_fighter_support = sum(
+            3 for p in sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0
+        )
+        fighters = fleet.count(UnitType.FIGHTER)
+        infantry = fleet.count(UnitType.INFANTRY)
+        uncovered_fighters = max(0, fighters - dock_fighter_support)
+        overflow = (uncovered_fighters + infantry) - cap
+        if overflow <= 0:
+            return
+        rm_inf = min(infantry, overflow)
+        rm_ftr = min(fighters, overflow - rm_inf)
+        destroyed: dict[str, int] = {}
+        if rm_inf > 0:
+            destroyed[UnitType.INFANTRY.value] = rm_inf
+        if rm_ftr > 0:
+            destroyed[UnitType.FIGHTER.value] = rm_ftr
+        if destroyed:
+            self._emit("UNITS_DESTROYED", faction, {"faction": faction.value, "system_id": system_id, "units": destroyed})
+
+    def _apply_hit_assignments_events(
+        self,
+        faction: FactionId,
+        system_id: str,
+        assignments: list[HitAssignment],
+        direct_hit_opponent: FactionId | None = None,
+    ) -> list[UnitType]:
+        """Emit UNIT_DAMAGED / UNITS_DESTROYED and open ON_SUSTAIN_DAMAGE Direct Hit window if applicable."""
+        sustained: list[UnitType] = []
+        destroyed: dict[str, int] = {}
+        for a in assignments:
+            if a.action == "sustain":
+                self._emit(
+                    "UNIT_DAMAGED",
+                    faction,
+                    {"faction": faction.value, "system_id": system_id, "unit_type": a.unit_type.value, "count": a.count},
+                )
+                sustained.extend([a.unit_type] * a.count)
+            else:
+                destroyed[a.unit_type.value] = destroyed.get(a.unit_type.value, 0) + a.count
+        if destroyed:
+            self._emit("UNITS_DESTROYED", faction, {"faction": faction.value, "system_id": system_id, "units": destroyed})
+
+        self._enforce_capacity(system_id, faction)
+
+        # Open genuine ON_SUSTAIN_DAMAGE reactive window for opponent holding Direct Hit!
+        if direct_hit_opponent is not None and sustained:
+            opp = self.state.players[direct_hit_opponent]
+            techs = set(self.state.players[faction].technologies)
+            if "direct_hit" in opp.action_cards:
+                for utype in sustained:
+                    spec = get_unit_spec(utype, faction, techs)
+                    if spec.direct_hit_immune:
+                        continue
+                    self._push_reactive_window(
+                        TimingWindow.ON_SUSTAIN_DAMAGE.value,
+                        [{"player_id": direct_hit_opponent.value, "options": ["direct_hit"]}],
+                        {"target_faction": faction.value, "system_id": system_id, "unit_type": utype.value},
+                    )
+                    break
+        return sustained
+
+    def _advance_tactical(self) -> None:
+        """Advance the tactical action FSM until a player decision is required or the action ends."""
+        while self.state.tactical is not None and self.state.phase == Phase.ACTION and not self.state.reactive_stack:
+            tac = self.state.tactical.model_copy(deep=True)
+            sys = self.state.systems[tac.target_system]
+            active = tac.active_player
+
+            # --- Stage 0: After System Activation (Flank Speed, Ceasefire, Minister of Peace) ---
+            if tac.stage == "after_activation":
+                if not tac.after_activation_checked:
+                    cands: list[dict[str, Any]] = []
+                    # Active player Flank Speed (only in atomic mode when not already played)
+                    if tac.atomic_mode and not tac.flank_speed_active and "flank_speed" in self.state.players[active].action_cards:
+                        cands.append({"player_id": active.value, "options": ["flank_speed"]})
+                    # Defenders in target_system: Ceasefire promissory note or Minister of Peace law
+                    order = self._clockwise_from(self._factions_by_seat(), active)[1:]
+                    minister_law = next((law for law in self.state.active_laws if law.agenda_id == "minister_of_peace"), None)
+                    for other in order:
+                        has_units_there = sys.has_ships(other) or any(
+                            p.owner == other and any(c > 0 for c in p.units.values()) for p in sys.planets
+                        )
+                        if not has_units_there:
+                            continue
+                        opts: list[str] = []
+                        ceasefire_note = f"{active.value}:{PromissoryNoteType.CEASEFIRE.value}"
+                        if ceasefire_note in self.state.players[other].promissory_notes_held:
+                            opts.append("ceasefire")
+                        if minister_law and minister_law.elected_outcome == other.value:
+                            opts.append("minister_of_peace")
+                        if opts:
+                            cands.append({"player_id": other.value, "options": opts})
+
+                    if cands:
+                        self._push_reactive_window(
+                            TimingWindow.AFTER_SYSTEM_ACTIVATION.value,
+                            cands,
+                            {"active_player": active.value, "system_id": tac.target_system},
+                        )
+                        return
+
+                    tac.after_activation_checked = True
+                tac.stage = "production" if tac.movement_cancelled else "movement"
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 1: Movement ---
+            if tac.stage == "movement":
+                if tac.awaiting_move:
+                    return
+                if tac.atomic_mode:
+                    reach = compute_reachable_sources(
+                        self.state, active, tac.target_system, flank_speed=tac.flank_speed_active
+                    )
+                    if reach["reachable_sources"] and reach["remaining_fleet_supply_room"] >= 0:
+                        tac.awaiting_move = True
+                        self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                        return
+                elif tac.planned_moves:
+                    # Execute validated macro-shortcut moves now (with Gravity Rift rolls)
+                    parsed_moves = [UnitMove.model_validate(m) for m in tac.planned_moves]
+                    ok, _, ser_moves, rift_checks, _ = self._validate_moves(
+                        active, tac.target_system, parsed_moves, tac.flank_speed_active
+                    )
+                    if ok and ser_moves:
+                        self._execute_serialized_moves(active, tac.target_system, ser_moves, rift_checks)
+                    tac.planned_moves = []
+
+                tac.stage = "space_cannon_offense"
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 2: Space Cannon Offense ---
+            if tac.stage == "space_cannon_offense":
+                if tac.space_cannon_pending:
+                    return
+                if not tac.space_cannon_done and sys.has_ships(active):
+                    tac.space_cannon_done = True
+                    total_sc_hits = 0
+                    any_non_fighter_only = False
+                    last_shooter: FactionId | None = None
+                    for other in sorted(self.state.players.keys(), key=lambda f: f.value):
+                        if other == active:
+                            continue
+                        rolls, hits, nf_only = roll_space_cannon_against(
+                            self._rng, self.state, other, active, tac.target_system
+                        )
+                        if rolls:
+                            self._emit(
+                                "SPACE_CANNON_FIRED",
+                                other,
+                                {
+                                    "shooter": other.value,
+                                    "target": active.value,
+                                    "system_id": tac.target_system,
+                                    "rolls": rolls,
+                                    "hits": hits,
+                                    "non_fighter_only": nf_only,
+                                },
+                            )
+                        if hits > 0:
+                            total_sc_hits += hits
+                            any_non_fighter_only = any_non_fighter_only or nf_only
+                            last_shooter = other
+
+                    if total_sc_hits > 0:
+                        fleet = sys.space_units.get(active)
+                        techs = set(self.state.players[active].technologies)
+                        if fleet and is_hit_assignment_trivial(fleet, active, techs, total_sc_hits, any_non_fighter_only):
+                            auto_a = auto_assign_hits(fleet, active, techs, total_sc_hits, any_non_fighter_only)
+                            self._apply_hit_assignments_events(active, tac.target_system, auto_a, direct_hit_opponent=last_shooter)
+                            if last_shooter and not self.state.systems[tac.target_system].has_ships(active):
+                                self._try_score_action_secret(last_shooter, "turn_their_fleets_to_dust")
+                            if self.state.reactive_stack:
+                                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                                return
+                        elif fleet:
+                            tac.space_cannon_pending[active] = (total_sc_hits, any_non_fighter_only)
+                            self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                            return
+
+                tac.stage = "space_combat"
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 3: Space Combat ---
+            if tac.stage == "space_combat":
+                if tac.combat is None:
+                    enemies = [f for f, fl in sys.space_units.items() if f != active and fl.total_ships() > 0]
+                    if not sys.has_ships(active) or not enemies:
+                        tac.stage = "start_of_invasion"
+                        self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                        continue
+                    defender = enemies[0]
+                    att_fl = sys.space_units[active]
+                    def_fl = sys.space_units[defender]
+                    tac.combat_occurred = True
+                    tac.combat = CombatContext(
+                        system_id=tac.target_system,
+                        attacker=active,
+                        defender=defender,
+                        combat_type="space",
+                        round_num=1,
+                        attacker_had_flagship=att_fl.count(UnitType.FLAGSHIP) > 0,
+                        defender_had_flagship=def_fl.count(UnitType.FLAGSHIP) > 0,
+                    )
+                    self._emit(
+                        "COMBAT_STARTED",
+                        active,
+                        {"system_id": tac.target_system, "attacker": active.value, "defender": defender.value, "combat_type": "space"},
+                    )
+                    self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                    continue
+
+                cb = tac.combat
+                if cb.pending_hits:
+                    return
+
+                # 3a. Anti-Fighter Barrage once before round 1
+                if not cb.afb_done:
+                    att_afb_rolls, att_afb_hits = roll_afb_side(self._rng, self.state, cb.attacker, cb.system_id)
+                    def_afb_rolls, def_afb_hits = roll_afb_side(self._rng, self.state, cb.defender, cb.system_id)
+                    if att_afb_rolls or def_afb_rolls:
+                        self._emit(
+                            "AFB_RESOLVED",
+                            cb.attacker,
+                            {
+                                "attacker": cb.attacker.value,
+                                "defender": cb.defender.value,
+                                "system_id": cb.system_id,
+                                "attacker_rolls": att_afb_rolls,
+                                "defender_rolls": def_afb_rolls,
+                                "attacker_hits": att_afb_hits,
+                                "defender_hits": def_afb_hits,
+                            },
+                        )
+                        def_fl = self.state.systems[cb.system_id].space_units.get(cb.defender)
+                        if att_afb_hits > 0 and def_fl and def_fl.count(UnitType.FIGHTER) > 0:
+                            rm = min(att_afb_hits, def_fl.count(UnitType.FIGHTER))
+                            self._emit("UNITS_DESTROYED", cb.defender, {"faction": cb.defender.value, "system_id": cb.system_id, "units": {UnitType.FIGHTER.value: rm}})
+                        att_fl = self.state.systems[cb.system_id].space_units.get(cb.attacker)
+                        if def_afb_hits > 0 and att_fl and att_fl.count(UnitType.FIGHTER) > 0:
+                            rm = min(def_afb_hits, att_fl.count(UnitType.FIGHTER))
+                            self._emit("UNITS_DESTROYED", cb.attacker, {"faction": cb.attacker.value, "system_id": cb.system_id, "units": {UnitType.FIGHTER.value: rm}})
+                    cb.afb_done = True
+                    self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                    continue
+
+                # Check if combat ended
+                att_alive = self.state.systems[cb.system_id].has_ships(cb.attacker)
+                def_alive = self.state.systems[cb.system_id].has_ships(cb.defender)
+                if not att_alive or not def_alive or cb.round_num > 30:
+                    if cb.round_num > 30 and att_alive and def_alive:
+                        att_fl = self.state.systems[cb.system_id].space_units[cb.attacker]
+                        self._emit(
+                            "UNITS_DESTROYED",
+                            cb.attacker,
+                            {"faction": cb.attacker.value, "system_id": cb.system_id, "units": {u.value: c for u, c in att_fl.units.items()}},
+                        )
+                        att_alive = False
+                    winner = cb.attacker if att_alive and not def_alive else (cb.defender if def_alive and not att_alive else None)
+                    self._finish_space_combat(tac, cb, winner)
+                    continue
+
+                # 3b. START_OF_COMBAT_ROUND reactive window (Morale Boost, Skilled Retreat, Munitions Reserves, Wrath of Kenara)
+                if cb.start_of_round_checked < cb.round_num:
+                    cands: list[dict[str, Any]] = []
+                    for side in (cb.attacker, cb.defender):
+                        pl_s = self.state.players[side]
+                        opts: list[str] = []
+                        if "morale_boost" in pl_s.action_cards:
+                            opts.append("morale_boost")
+                        if "skilled_retreat" in pl_s.action_cards and get_valid_retreat_systems(self.state, side, cb.system_id):
+                            opts.append("skilled_retreat")
+                        if side == FactionId.BARONY and pl_s.trade_goods >= 2:
+                            opts.append("munitions_reserves")
+                        fl_s = self.state.systems[cb.system_id].space_units.get(side)
+                        if side == FactionId.HACAN and pl_s.trade_goods >= 1 and fl_s and fl_s.count(UnitType.FLAGSHIP) > 0:
+                            opts.append("wrath_of_kenara")
+                        if opts:
+                            cands.append({"player_id": side.value, "options": opts})
+
+                    if cands:
+                        self._push_reactive_window(
+                            TimingWindow.START_OF_COMBAT_ROUND.value,
+                            cands,
+                            {"system_id": cb.system_id, "round_num": cb.round_num},
+                        )
+                        return
+                    cb.start_of_round_checked = cb.round_num
+                    self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                    continue
+
+                # 3c. Roll combat round
+                if not cb.round_rolled:
+                    att_rolls, att_hits = roll_space_combat_side(
+                        self._rng,
+                        self.state,
+                        cb.attacker,
+                        cb.system_id,
+                        False,
+                        cb.attacker_morale_boost,
+                        cb.attacker_barony_reroll,
+                        cb.attacker_hacan_flagship_bonus,
+                    )
+                    def_rolls, def_hits = roll_space_combat_side(
+                        self._rng,
+                        self.state,
+                        cb.defender,
+                        cb.system_id,
+                        True,
+                        cb.defender_morale_boost,
+                        cb.defender_barony_reroll,
+                        cb.defender_hacan_flagship_bonus,
+                    )
+                    self._emit(
+                        "COMBAT_ROUND_RESOLVED",
+                        cb.attacker,
+                        {
+                            "system_id": cb.system_id,
+                            "combat_type": "space",
+                            "round_num": cb.round_num,
+                            "attacker_rolls": att_rolls,
+                            "defender_rolls": def_rolls,
+                            "attacker_hits": att_hits,
+                            "defender_hits": def_hits,
+                        },
+                    )
+                    cb.round_rolled = True
+                    cb.sustained_this_round = {}
+                    # Reset per-round combat flags
+                    cb.attacker_morale_boost = False
+                    cb.defender_morale_boost = False
+                    cb.attacker_barony_reroll = False
+                    cb.defender_barony_reroll = False
+                    cb.attacker_hacan_flagship_bonus = False
+                    cb.defender_hacan_flagship_bonus = False
+
+                    for target_side, opp_side, incoming_hits in (
+                        (cb.defender, cb.attacker, att_hits),
+                        (cb.attacker, cb.defender, def_hits),
+                    ):
+                        if incoming_hits <= 0:
+                            continue
+                        fl = self.state.systems[cb.system_id].space_units.get(target_side)
+                        techs = set(self.state.players[target_side].technologies)
+                        if fl is None:
+                            continue
+                        if is_hit_assignment_trivial(fl, target_side, techs, incoming_hits) and "shields_holding" not in self.state.players[target_side].action_cards:
+                            auto_a = auto_assign_hits(fl, target_side, techs, incoming_hits)
+                            sust = self._apply_hit_assignments_events(target_side, cb.system_id, auto_a, direct_hit_opponent=opp_side)
+                            cb.sustained_this_round[target_side] = sust
+                        else:
+                            cb.pending_hits[target_side] = incoming_hits
+
+                    self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                    if cb.pending_hits or self.state.reactive_stack:
+                        return
+                    continue
+
+                # 3d. End-of-round repairs (Duranium Armor, Barony Flagship)
+                for side in (cb.attacker, cb.defender):
+                    fl = self.state.systems[cb.system_id].space_units.get(side)
+                    if fl is None:
+                        continue
+                    if side == FactionId.BARONY and fl.damaged.get(UnitType.FLAGSHIP, 0) > 0:
+                        self._emit("UNITS_REPAIRED", side, {"faction": side.value, "system_id": cb.system_id, "unit_type": UnitType.FLAGSHIP.value, "count": 1})
+                    if "duranium_armor" in self.state.players[side].technologies:
+                        sust_set = set(cb.sustained_this_round.get(side, []))
+                        for utype, dcnt in list(fl.damaged.items()):
+                            if dcnt > 0 and utype not in sust_set:
+                                self._emit("UNITS_REPAIRED", side, {"faction": side.value, "system_id": cb.system_id, "unit_type": utype.value, "count": 1})
+                                break
+
+                # 3e. Retreat check
+                if cb.retreat_checked_round < cb.round_num:
+                    def_ret = get_valid_retreat_systems(self.state, cb.defender, cb.system_id)
+                    att_ret = get_valid_retreat_systems(self.state, cb.attacker, cb.system_id)
+                    if def_ret or att_ret:
+                        self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                        return
+
+                cb.round_num += 1
+                cb.round_rolled = False
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 4: Start of Invasion (Cripple Defenses) ---
+            if tac.stage == "start_of_invasion":
+                if not tac.start_of_invasion_checked:
+                    fleet = sys.space_units.get(active)
+                    inf_in_space = fleet.count(UnitType.INFANTRY) if fleet else 0
+                    pds_planets = [
+                        p.planet_id for p in sys.planets if p.owner not in (None, active) and p.unit_count(UnitType.PDS) > 0
+                    ]
+                    if inf_in_space > 0 and pds_planets and "cripple_defenses" in self.state.players[active].action_cards:
+                        self._push_reactive_window(
+                            TimingWindow.START_OF_INVASION.value,
+                            [{"player_id": active.value, "options": ["cripple_defenses"]}],
+                            {"system_id": tac.target_system, "pds_planets": pds_planets},
+                        )
+                        return
+                    tac.start_of_invasion_checked = True
+                tac.stage = "invasion"
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 5: Invasion (Commit Ground Forces -> Parley -> Custodians -> Bombardment -> SC Defense -> Ground Combat) ---
+            if tac.stage == "invasion":
+                if tac.awaiting_landings:
+                    return
+                fleet = sys.space_units.get(active)
+                inf_in_space = fleet.count(UnitType.INFANTRY) if fleet else 0
+
+                # Auto-land in 0 LLM calls when there is a single unowned non-Mecatol planet
+                if (
+                    (tac.atomic_mode or tac.combat_occurred)
+                    and inf_in_space > 0
+                    and len(sys.planets) == 1
+                    and sys.planets[0].owner is None
+                    and sys.planets[0].planet_id != "mecatol_rex"
+                    and not tac.planned_landings
+                    and not tac.parley_checked
+                ):
+                    tac.planned_landings = [{"planet_id": sys.planets[0].planet_id, "infantry": inf_in_space}]
+                    tac.parley_checked = True
+                # Otherwise ask for commit_ground_forces in atomic mode OR after combat if infantry remain
+                elif (tac.atomic_mode or tac.combat_occurred) and inf_in_space > 0 and sys.planets and not tac.planned_landings and not tac.parley_checked:
+                    tac.awaiting_landings = True
+                    self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                    return
+
+                # Check ON_COMMIT_GROUND_FORCES (Parley) for contested/enemy planets before resolving landings
+                if tac.planned_landings and not tac.parley_checked:
+                    parley_cands: list[dict[str, Any]] = []
+                    parley_planet: str | None = None
+                    for land in tac.planned_landings:
+                        pid = land["planet_id"]
+                        pl_obj = sys.get_planet(pid)
+                        if pl_obj and pl_obj.owner not in (None, active):
+                            def_f = pl_obj.owner
+                            if "parley" in self.state.players[def_f].action_cards:
+                                parley_cands.append({"player_id": def_f.value, "options": ["parley"]})
+                                parley_planet = pid
+                                break
+                    if parley_cands and parley_planet is not None:
+                        self._push_reactive_window(
+                            TimingWindow.ON_COMMIT_GROUND_FORCES.value,
+                            parley_cands,
+                            {"system_id": tac.target_system, "planet_id": parley_planet, "attacker": active.value},
+                        )
+                        return
+                    tac.parley_checked = True
+
+                if tac.planned_landings and sys.has_ships(active):
+                    filtered_landings = [
+                        land for land in tac.planned_landings if land["planet_id"] not in tac.parleyed_planets
+                    ]
+                    if filtered_landings:
+                        self._execute_landings(active, tac.target_system, filtered_landings)
+                tac.planned_landings = []
+                tac.stage = "production"
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 6: Production ---
+            if tac.stage == "production":
+                if tac.awaiting_production:
+                    return
+                has_dock = any(p.owner == active and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets)
+                budget = ready_resources(self.state, active) + self.state.players[active].trade_goods
+                sarween = 1 if "sarween_tools" in self.state.players[active].technologies else 0
+                if has_dock and (tac.atomic_mode or tac.combat_occurred) and not tac.planned_builds and (budget + sarween) >= 1:
+                    tac.awaiting_production = True
+                    self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                    return
+
+                if has_dock and tac.planned_builds:
+                    builds = [UnitBuild.model_validate(b) for b in tac.planned_builds]
+                    self._validate_and_execute_production(
+                        active, tac.target_system, builds, tac.planned_spend_planets, tac.planned_spend_tg
+                    )
+                tac.planned_builds = []
+                tac.stage = "done"
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
+                continue
+
+            # --- Stage 7: Done ---
+            if tac.stage == "done":
+                self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": None})
+                self._advance_to_next_action_player()
+                return
+
+    def _finish_space_combat(
+        self, tac: TacticalContext, cb: CombatContext, winner: FactionId | None
+    ) -> None:
+        self._emit(
+            "COMBAT_ENDED",
+            winner,
+            {"system_id": cb.system_id, "combat_type": "space", "winner": winner.value if winner else None},
+        )
+        sys = self.state.systems[cb.system_id]
+        if cb.defender_had_flagship and (
+            cb.defender not in sys.space_units or sys.space_units[cb.defender].count(UnitType.FLAGSHIP) == 0
+        ):
+            self._try_score_action_secret(cb.attacker, "destroy_their_greatest_ship")
+        if cb.attacker_had_flagship and (
+            cb.attacker not in sys.space_units or sys.space_units[cb.attacker].count(UnitType.FLAGSHIP) == 0
+        ):
+            self._try_score_action_secret(cb.defender, "destroy_their_greatest_ship")
+
+        if winner is not None:
+            loser = cb.defender if winner == cb.attacker else cb.attacker
+            max_vp = max(pl.vp for pl in self.state.players.values())
+            if self.state.players[loser].vp == max_vp and max_vp > 0:
+                self._try_score_action_secret(winner, "spark_a_rebellion")
+            win_fl = sys.space_units.get(winner)
+            if win_fl and win_fl.count(UnitType.FLAGSHIP) > 0:
+                self._try_score_action_secret(winner, "unveil_flagship")
+
+        tac.combat = None
+        tac.planned_landings = []
+        tac.planned_builds = []
+        tac.stage = "start_of_invasion" if winner == tac.active_player else "done"
+        self._emit("TACTICAL_STATE_UPDATED", tac.active_player, {"tactical": tac.model_dump(mode="json")})
+
+    def _handle_combat_assign_hits(self, player_id: FactionId, action: CombatDecisionAction) -> StepResult:
+        tac = self.state.tactical
+        assert tac is not None
+        tac_copy = tac.model_copy(deep=True)
+        sys = self.state.systems[tac.target_system]
+        fleet = sys.space_units.get(player_id)
+        techs = set(self.state.players[player_id].technologies)
+
+        if player_id in tac_copy.space_cannon_pending:
+            hits, nf_only = tac_copy.space_cannon_pending[player_id]
+            if fleet is not None:
+                ok, msg = validate_hit_assignments(fleet, player_id, techs, hits, action.assign_hits, nf_only)
+                if not ok:
+                    return self._fail("INVALID_HIT_ASSIGNMENT", msg)
+                self._apply_hit_assignments_events(player_id, tac.target_system, action.assign_hits)
+            del tac_copy.space_cannon_pending[player_id]
+            self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
+            self._advance_tactical()
+            return self._ok()
+
+        cb = tac_copy.combat
+        assert cb is not None and player_id in cb.pending_hits
+        hits = cb.pending_hits[player_id]
+        if action.use_shields_holding:
+            if "shields_holding" not in self.state.players[player_id].action_cards:
+                return self._fail("CARD_NOT_IN_HAND", "You do not have 'shields_holding'.")
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "shields_holding", "params": {}})
+            hits = max(0, hits - 2)
+
+        if fleet is not None and hits > 0:
+            ok, msg = validate_hit_assignments(fleet, player_id, techs, hits, action.assign_hits, False)
+            if not ok:
+                return self._fail("INVALID_HIT_ASSIGNMENT", msg)
+            opp = cb.defender if player_id == cb.attacker else cb.attacker
+            sust = self._apply_hit_assignments_events(player_id, cb.system_id, action.assign_hits, direct_hit_opponent=opp)
+            cb.sustained_this_round[player_id] = sust
+
+        del cb.pending_hits[player_id]
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _handle_combat_retreat(self, player_id: FactionId, action: CombatDecisionAction) -> StepResult:
+        tac = self.state.tactical
+        assert tac is not None and tac.combat is not None
+        tac_copy = tac.model_copy(deep=True)
+        cb = tac_copy.combat
+        assert cb is not None
+
+        if action.retreat_to is not None:
+            valid = get_valid_retreat_systems(self.state, player_id, cb.system_id)
+            if action.retreat_to not in valid:
+                return self._fail("INVALID_RETREAT", f"Cannot retreat to '{action.retreat_to}'.", hint=f"Valid: {valid}")
+            self._emit(
+                "SHIPS_RETREATED",
+                player_id,
+                {"faction": player_id.value, "from_system": cb.system_id, "to_system": action.retreat_to, "place_token": True},
+            )
+            winner = cb.defender if player_id == cb.attacker else cb.attacker
+            self._finish_space_combat(tac_copy, cb, winner)
+            self._advance_tactical()
+            return self._ok()
+
+        cb.retreat_checked_round = cb.round_num
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _handle_commit_ground_forces(
+        self, player_id: FactionId, action: CommitGroundForcesAction
+    ) -> StepResult:
+        tac = self.state.tactical
+        assert tac is not None
+        sys = self.state.systems[tac.target_system]
+        fleet = sys.space_units.get(player_id)
+        avail_inf = fleet.count(UnitType.INFANTRY) if fleet else 0
+        req_inf = sum(land.infantry for land in action.landings)
+        if req_inf > avail_inf:
+            return self._fail("INSUFFICIENT_UNITS", f"Only {avail_inf} infantry in space, tried to land {req_inf}.")
+        for land in action.landings:
+            if sys.get_planet(land.planet_id) is None:
+                return self._fail(
+                    "INVALID_PLANET",
+                    f"Planet '{land.planet_id}' not in system '{tac.target_system}'.",
+                    hint=f"Planets in '{tac.target_system}': {[p.planet_id for p in sys.planets]}",
+                )
+
+        tac_copy = tac.model_copy(deep=True)
+        tac_copy.awaiting_landings = False
+        tac_copy.planned_landings = [land.model_dump(mode="json") for land in action.landings]
+        if not action.landings:
+            tac_copy.parley_checked = True
+            tac_copy.stage = "production"
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _execute_landings(
+        self, attacker: FactionId, system_id: str, landings: list[dict[str, Any]]
+    ) -> None:
+        sys = self.state.systems[system_id]
+        for land in landings:
+            pid = land["planet_id"]
+            cnt = int(land["infantry"])
+            planet = sys.get_planet(pid)
+            fleet = sys.space_units.get(attacker)
+            if planet is None or fleet is None or cnt <= 0:
+                continue
+            actual_cnt = min(cnt, fleet.count(UnitType.INFANTRY))
+            if actual_cnt <= 0:
+                continue
+
+            # Mecatol Rex Custodians check (6 Influence)
+            if pid == "mecatol_rex" and not self.state.custodians_claimed:
+                pay = select_planets_for_spend(self.state, attacker, 6, "influence")
+                if pay is None:
+                    continue
+                self._emit("CUSTODIANS_CLAIMED", attacker, {"faction": attacker.value, "spent_planets": pay[0], "spent_tg": pay[1]})
+                if self._check_victory():
+                    return
+
+            defender = planet.owner
+            def_inf = planet.unit_count(UnitType.INFANTRY) if defender not in (None, attacker) else 0
+            def_pds = planet.unit_count(UnitType.PDS) if defender not in (None, attacker) else 0
+
+            # Uncontested or friendly reinforcement (no enemy infantry and no enemy PDS)
+            if defender in (None, attacker) or (def_inf <= 0 and def_pds <= 0):
+                self._emit(
+                    "UNITS_LANDED",
+                    attacker,
+                    {"faction": attacker.value, "system_id": system_id, "landings": [{"planet_id": pid, "infantry": actual_cnt}]},
+                )
+                if defender != attacker:
+                    self._emit(
+                        "PLANET_CLAIMED",
+                        attacker,
+                        {"faction": attacker.value, "planet_id": pid, "previous_owner": defender.value if defender else None},
+                    )
+                    if self._check_victory():
+                        return
+                continue
+
+            # Contested planet! Remove attacking infantry from space into invasion force
+            assert defender is not None
+            self._emit(
+                "UNITS_LANDED",
+                attacker,
+                {"faction": attacker.value, "system_id": system_id, "landings": [{"planet_id": pid, "infantry": actual_cnt, "contested": True}]},
+            )
+            att_inf = actual_cnt
+
+            # 1. Bombardment (blocked by Planetary Shield / PDS)
+            if def_inf > 0:
+                b_rolls, b_hits = roll_bombardment(self._rng, self.state, attacker, system_id, pid)
+                if b_rolls:
+                    self._emit(
+                        "BOMBARDMENT_RESOLVED",
+                        attacker,
+                        {"attacker": attacker.value, "defender": defender.value, "system_id": system_id, "planet_id": pid, "rolls": b_rolls, "hits": b_hits},
+                    )
+                    if b_hits > 0:
+                        killed = min(b_hits, def_inf)
+                        self._emit("UNITS_DESTROYED", defender, {"faction": defender.value, "system_id": system_id, "planet_id": pid, "units": {UnitType.INFANTRY.value: killed}})
+                        def_inf -= killed
+                        if def_inf == 0:
+                            self._try_score_action_secret(attacker, "make_an_example_of_their_world")
+
+            # 2. Space Cannon Defense (defending PDS on target planet fire at invading infantry!)
+            if def_pds > 0 and att_inf > 0:
+                scd_rolls, scd_hits = roll_space_cannon_defense(self._rng, self.state, defender, attacker, system_id, pid)
+                if scd_rolls:
+                    self._emit(
+                        "SPACE_CANNON_DEFENSE_FIRED",
+                        defender,
+                        {"defender": defender.value, "attacker": attacker.value, "system_id": system_id, "planet_id": pid, "rolls": scd_rolls, "hits": scd_hits},
+                    )
+                    att_inf = max(0, att_inf - scd_hits)
+
+            # 3. Ground Combat
+            if att_inf > 0 and def_inf > 0:
+                self._emit(
+                    "COMBAT_STARTED",
+                    attacker,
+                    {"system_id": system_id, "attacker": attacker.value, "defender": defender.value, "combat_type": "ground", "planet_id": pid},
+                )
+                rnum = 1
+                while att_inf > 0 and def_inf > 0 and rnum <= 30:
+                    arolls, ahits = roll_ground_combat_side(self._rng, self.state, attacker, system_id, att_inf, False)
+                    drolls, dhits = roll_ground_combat_side(self._rng, self.state, defender, system_id, def_inf, True)
+                    self._emit(
+                        "COMBAT_ROUND_RESOLVED",
+                        attacker,
+                        {
+                            "system_id": system_id,
+                            "combat_type": "ground",
+                            "planet_id": pid,
+                            "round_num": rnum,
+                            "attacker_rolls": arolls,
+                            "defender_rolls": drolls,
+                            "attacker_hits": ahits,
+                            "defender_hits": dhits,
+                        },
+                    )
+                    def_killed = min(ahits, def_inf)
+                    att_killed = min(dhits, att_inf)
+                    if def_killed > 0:
+                        self._emit("UNITS_DESTROYED", defender, {"faction": defender.value, "system_id": system_id, "planet_id": pid, "units": {UnitType.INFANTRY.value: def_killed}})
+                    def_inf -= def_killed
+                    att_inf -= att_killed
+                    rnum += 1
+
+                winner = attacker if att_inf > 0 and def_inf == 0 else (defender if def_inf > 0 else None)
+                self._emit("COMBAT_ENDED", winner, {"system_id": system_id, "combat_type": "ground", "planet_id": pid, "winner": winner.value if winner else None})
+                if winner is not None:
+                    loser = defender if winner == attacker else attacker
+                    max_vp = max(pl.vp for pl in self.state.players.values())
+                    if self.state.players[loser].vp == max_vp and max_vp > 0:
+                        self._try_score_action_secret(winner, "spark_a_rebellion")
+
+            if att_inf > 0 and def_inf == 0:
+                self._emit(
+                    "PLANET_CLAIMED",
+                    attacker,
+                    {"faction": attacker.value, "planet_id": pid, "previous_owner": defender.value, "set_infantry": att_inf},
+                )
+                if self._check_victory():
+                    return
+
+    def _handle_produce_units(self, player_id: FactionId, action: ProduceUnitsAction) -> StepResult:
+        tac = self.state.tactical
+        assert tac is not None
+        ok, err = self._validate_and_execute_production(
+            player_id, tac.target_system, action.builds, action.spend_planets, action.spend_trade_goods
+        )
+        if not ok:
+            assert err is not None
+            return self._fail(err[0], err[1])
+
+        tac_copy = tac.model_copy(deep=True)
+        tac_copy.awaiting_production = False
+        tac_copy.stage = "done"
+        self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
+        self._advance_tactical()
+        return self._ok()
+
+    def _validate_and_execute_production(
+        self,
+        faction: FactionId,
+        system_id: str,
+        builds: list[UnitBuild],
+        spend_planets: list[str],
+        spend_tg: int,
+    ) -> tuple[bool, tuple[str, str] | None]:
+        if not builds:
+            return True, None
+        sys = self.state.systems[system_id]
+        techs = set(self.state.players[faction].technologies)
+
+        total_units_all: dict[UnitType, int] = {}
+        new_nf_ships = 0
+        for b in builds:
+            planet = sys.get_planet(b.planet_id)
+            if planet is None or planet.owner != faction or planet.unit_count(UnitType.SPACE_DOCK) <= 0:
+                return False, ("NO_SPACE_DOCK", f"Planet '{b.planet_id}' has no friendly Space Dock in '{system_id}'.")
+            prod_cap = planet.resources + 2
+            built_here = sum(c for c in b.units.values() if c > 0)
+            if built_here > prod_cap:
+                return False, ("PRODUCTION_LIMIT_EXCEEDED", f"Space Dock on '{b.planet_id}' max production is {prod_cap}, tried {built_here}.")
+            for utype, cnt in b.units.items():
+                if cnt <= 0:
+                    continue
+                if utype in (UnitType.PDS, UnitType.SPACE_DOCK):
+                    return False, ("INVALID_UNIT", f"Cannot produce structure '{utype.value}' at Space Dock (use Construction).")
+                total_units_all[utype] = total_units_all.get(utype, 0) + cnt
+                if utype in NON_FIGHTER_SHIPS:
+                    new_nf_ships += cnt
+
+        for utype, cnt in total_units_all.items():
+            spec = get_unit_spec(utype, faction, techs)
+            if spec.plastic_limit is not None:
+                on_board = count_player_plastic(self.state, faction, utype)
+                if on_board + cnt > spec.plastic_limit:
+                    return False, (
+                        "PLASTIC_LIMIT_EXCEEDED",
+                        f"Plastic limit for {utype.value} is {spec.plastic_limit} (have {on_board}, tried +{cnt}).",
+                    )
+
+        existing_fl = sys.space_units.get(faction)
+        existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+        if new_nf_ships > 0 and existing_nf + new_nf_ships > self._fleet_supply_limit(faction):
+            return False, (
+                "EXCEEDS_FLEET_SUPPLY",
+                f"Producing {new_nf_ships} non-fighter ships exceeds fleet supply {self._fleet_supply_limit(faction)}.",
+            )
+
+        cost = production_cost(total_units_all, faction, techs)
+        if cost > 0:
+            if not spend_planets and spend_tg == 0:
+                auto_pay = select_planets_for_spend(self.state, faction, cost, "resources")
+                if auto_pay is None:
+                    return False, ("INSUFFICIENT_RESOURCES", f"Need {cost} resources to produce.")
+                spend_planets, spend_tg = auto_pay
+            else:
+                ok, msg = validate_spend(self.state, faction, spend_planets, spend_tg, cost, "resources")
+                if not ok:
+                    return False, ("INSUFFICIENT_RESOURCES", msg)
+
+        first = True
+        for b in builds:
+            clean_u = {u.value: c for u, c in b.units.items() if c > 0}
+            if not clean_u:
+                continue
+            self._emit(
+                "UNITS_PRODUCED",
+                faction,
+                {
+                    "faction": faction.value,
+                    "system_id": system_id,
+                    "planet_id": b.planet_id,
+                    "units": clean_u,
+                    "spent_planets": spend_planets if first else [],
+                    "spent_tg": spend_tg if first else 0,
+                },
+            )
+            first = False
+        self._enforce_capacity(system_id, faction)
+        return True, None
+
+    # ------------------------------------------------------------------
+    # Action Phase: Strategic Actions (All 8 Cards + Secondaries)
+    # ------------------------------------------------------------------
+
+    def _eligible_techs(self, faction: FactionId) -> list[str]:
+        pl = self.state.players[faction]
+        owned = set(pl.technologies)
+        specs = available_tech_specialties(self.state, faction)
+        return [
+            tid
+            for tid in TECHNOLOGIES
+            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(faction == FactionId.JOL_NAR))
+        ]
+
+    def _handle_strategic_action(self, player_id: FactionId, action: StrategicAction) -> StepResult:
+        pl = self.state.players[player_id]
+        card = action.card_id
+        if card not in pl.strategy_cards:
+            return self._fail("CARD_NOT_OWNED", f"You do not hold strategy card '{card.value}'.")
+        if card in pl.exhausted_strategy_cards:
+            return self._fail("CARD_ALREADY_EXHAUSTED", f"Strategy card '{card.value}' is already exhausted.")
+
+        params = action.params
+        self._emit("STRATEGY_CARD_EXHAUSTED", player_id, {"faction": player_id.value, "card_id": card.value})
+
+        if card == StrategyCardId.LEADERSHIP:
+            extra_tokens = int(params.get("extra_tokens", 0))
+            if extra_tokens > 0:
+                pay = select_planets_for_spend(self.state, player_id, extra_tokens * 3, "influence")
+                if pay is not None:
+                    if pay[0]:
+                        self._emit("PLANETS_EXHAUSTED", player_id, {"faction": player_id.value, "planet_ids": pay[0]})
+                    if pay[1]:
+                        self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": -pay[1]})
+                else:
+                    extra_tokens = 0
+            gain = 3 + extra_tokens
+            add_t = int(params.get("add_tactic", gain - 1))
+            add_s = int(params.get("add_strategy", 1))
+            add_f = gain - add_t - add_s
+            if add_t < 0 or add_s < 0 or add_f < 0:
+                add_t, add_f, add_s = max(0, gain - 1), 0, 1
+            max_fleet = 4 if any(law.agenda_id == "fleet_regulations" for law in self.state.active_laws) else 16
+            new_fleet = min(max_fleet, pl.fleet_tokens + add_f)
+            overflow = (pl.fleet_tokens + add_f) - new_fleet
+            self._emit(
+                "TOKENS_UPDATED",
+                player_id,
+                {"faction": player_id.value, "tactic": pl.tactic_tokens + add_t + overflow, "fleet": new_fleet, "strategy": pl.strategy_tokens + add_s},
+            )
+
+        elif card == StrategyCardId.DIPLOMACY:
+            target_sys_id = params.get("system_id")
+            if target_sys_id in self.state.systems and target_sys_id != "18_mecatol":
+                sys = self.state.systems[target_sys_id]
+                if any(p.owner == player_id for p in sys.planets):
+                    for other in self.state.players:
+                        if other != player_id:
+                            self._emit("COMMAND_TOKEN_PLACED", other, {"faction": other.value, "system_id": target_sys_id})
+            exhausted_mine = [p.planet_id for p in controlled_planets(self.state, player_id) if p.exhausted]
+            req_ready = [pid for pid in params.get("ready_planets", []) if pid in exhausted_mine][:2]
+            if not req_ready:
+                exhausted_mine.sort(
+                    key=lambda pid: (self.state.find_planet(pid)[1].resources + self.state.find_planet(pid)[1].influence),  # type: ignore[index]
+                    reverse=True,
+                )
+                req_ready = exhausted_mine[:2]
+            if req_ready:
+                self._emit("PLANETS_READIED", player_id, {"faction": player_id.value, "planet_ids": req_ready})
+            if player_id == FactionId.XXCHA:
+                self._apply_xxcha_peace_accords(player_id)
+
+        elif card == StrategyCardId.POLITICS:
+            other_factions = [f for f in self._factions_by_seat() if f != self.state.speaker]
+            req_speaker = params.get("new_speaker")
+            new_sp = FactionId(req_speaker) if req_speaker in {f.value for f in other_factions} else (
+                player_id if player_id in other_factions else other_factions[0]
+            )
+            self._emit("SPEAKER_CHANGED", player_id, {"new_speaker": new_sp.value})
+            self._draw_action_cards(player_id, 2)
+            # Look at top 2 agendas and optionally move either/both to bottom
+            agenda_order = params.get("agenda_order")
+            if isinstance(agenda_order, list) and len(self.state.agenda_deck) >= 2:
+                deck = list(self.state.agenda_deck)
+                top2 = [deck.pop(0), deck.pop(0)]
+                tops: list[str] = []
+                bots: list[str] = []
+                for idx, item in enumerate(top2):
+                    pos = agenda_order[idx] if idx < len(agenda_order) else "top"
+                    if pos == "bottom":
+                        bots.append(item)
+                    else:
+                        tops.append(item)
+                self._emit("AGENDA_DECK_REORDERED", player_id, {"new_deck": tops + deck + bots})
+
+        elif card == StrategyCardId.CONSTRUCTION:
+            mine = controlled_planets(self.state, player_id)
+            if mine:
+                req_pid = params.get("planet_id")
+                req_struct = params.get("structure", UnitType.SPACE_DOCK.value)
+                target_p = next((p for p in mine if p.planet_id == req_pid), mine[0])
+                utype = UnitType.SPACE_DOCK if req_struct == UnitType.SPACE_DOCK.value else UnitType.PDS
+                self._place_structure_if_legal(player_id, target_p.planet_id, utype, place_token=False)
+                pds_pid = params.get("pds_planet_id", target_p.planet_id)
+                pds_p = next((p for p in mine if p.planet_id == pds_pid), mine[0])
+                self._place_structure_if_legal(player_id, pds_p.planet_id, UnitType.PDS, place_token=False)
+
+        elif card == StrategyCardId.TRADE:
+            self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": 3})
+            self._replenish_commodities(player_id)
+            free_list = [
+                f for f in params.get("free_players", []) if f in {fid.value for fid in self.state.players if fid != player_id}
+            ]
+            if free_list:
+                self._emit("FREE_TRADE_GRANTED", player_id, {"factions": free_list})
+
+        elif card == StrategyCardId.WARFARE:
+            req_sys = params.get("remove_token_system")
+            token_systems = [sid for sid, s in self.state.systems.items() if player_id in s.command_tokens]
+            chosen_sys = req_sys if req_sys in token_systems else (token_systems[0] if token_systems else None)
+            if chosen_sys:
+                self._emit("COMMAND_TOKEN_REMOVED", player_id, {"faction": player_id.value, "system_id": chosen_sys})
+                self._emit(
+                    "TOKENS_UPDATED",
+                    player_id,
+                    {"faction": player_id.value, "tactic": pl.tactic_tokens + 1, "fleet": pl.fleet_tokens, "strategy": pl.strategy_tokens},
+                )
+
+        elif card == StrategyCardId.TECHNOLOGY:
+            eligible = self._eligible_techs(player_id)
+            req_tech = params.get("tech_id")
+            chosen = req_tech if req_tech in eligible else (eligible[0] if eligible else None)
+            if chosen:
+                self._research_tech_with_laws(player_id, chosen, [], 0)
+            req_tech2 = params.get("second_tech_id")
+            eligible2 = self._eligible_techs(player_id)
+            if req_tech2 and req_tech2 in eligible2:
+                pay = select_planets_for_spend(self.state, player_id, 6, "resources")
+                if pay is not None:
+                    self._research_tech_with_laws(player_id, req_tech2, pay[0], pay[1])
+
+        elif card == StrategyCardId.IMPERIAL:
+            scorable = [oid for oid in self.state.revealed_public_objectives if can_score_objective(self.state, player_id, oid)]
+            req_obj = params.get("objective_id")
+            chosen_obj = req_obj if req_obj in scorable else (scorable[0] if scorable else None)
+            if chosen_obj:
+                self._auto_pay_and_score_objective(player_id, chosen_obj)
+            if self._check_victory():
+                return self._ok()
+            mec_planet = self.state.systems["18_mecatol"].planets[0]
+            if mec_planet.owner == player_id:
+                self._emit("VP_CHANGED", player_id, {"faction": player_id.value, "delta": 1, "reason": "imperial_mecatol"})
+                if self._check_victory():
+                    return self._ok()
+            elif len(pl.secret_objectives) < 3 and self.state.secret_objective_deck:
+                self._emit("SECRET_OBJECTIVE_DRAWN", player_id, {"faction": player_id.value, "objective_id": self.state.secret_objective_deck[0]})
+
+        order = self._clockwise_from(self._factions_by_seat(), player_id)[1:]
+        queue: list[dict[str, Any]] = []
+        for other in order:
+            if self._can_use_secondary(other, card):
+                queue.append({"player_id": other.value, "card_id": card.value, "active_player": player_id.value})
+
+        if queue:
+            self._emit("SECONDARY_QUEUE_SET", player_id, {"queue": queue})
+        else:
+            self._advance_to_next_action_player()
+            if card == StrategyCardId.TRADE:
+                self._maybe_open_trade_negotiation()
+        return self._ok()
+
+    def _can_use_secondary(self, faction: FactionId, card: StrategyCardId) -> bool:
+        pl = self.state.players[faction]
+        if card == StrategyCardId.LEADERSHIP:
+            return (ready_influence(self.state, faction) + pl.trade_goods) >= 3
+        if card == StrategyCardId.TRADE:
+            is_free = pl.free_trade_secondary or faction == FactionId.HACAN
+            max_comm = FACTIONS[faction].commodities
+            return (is_free or pl.strategy_tokens >= 1) and pl.commodities < max_comm
+        if pl.strategy_tokens < 1:
+            return False
+        if card == StrategyCardId.DIPLOMACY:
+            return any(p.exhausted for p in controlled_planets(self.state, faction)) or faction == FactionId.XXCHA
+        if card == StrategyCardId.POLITICS:
+            return len(self.state.action_card_deck) + len(self.state.action_card_discard) > 0
+        if card == StrategyCardId.CONSTRUCTION:
+            return len(controlled_planets(self.state, faction)) > 0
+        if card == StrategyCardId.WARFARE:
+            home_id = FACTIONS[faction].home_system_id
+            home_sys = self.state.systems[home_id]
+            has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in home_sys.planets)
+            return has_dock and (ready_resources(self.state, faction) + pl.trade_goods) >= 1
+        if card == StrategyCardId.TECHNOLOGY:
+            if not self._eligible_techs(faction):
+                return False
+            cost = 0 if faction == FactionId.JOL_NAR else 4
+            return (ready_resources(self.state, faction) + pl.trade_goods) >= cost
+        if card == StrategyCardId.IMPERIAL:
+            return len(pl.secret_objectives) < 3 and len(self.state.secret_objective_deck) > 0
+        return False
+
+    def _handle_resolve_secondary(self, player_id: FactionId, action: ResolveSecondaryAction) -> StepResult:
+        entry = self.state.secondary_queue[0]
+        card = StrategyCardId(entry["card_id"])
+        if action.card_id != card:
+            return self._fail("WRONG_CARD", f"Expected secondary for '{card.value}', got '{action.card_id.value}'.")
+
+        pl = self.state.players[player_id]
+        if not action.accept:
+            self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": False, "spend_strategy_token": False})
+            if not self.state.secondary_queue:
+                self._advance_to_next_action_player()
+                if card == StrategyCardId.TRADE:
+                    self._maybe_open_trade_negotiation()
+            return self._ok()
+
+        params = action.params
+        if card == StrategyCardId.LEADERSHIP:
+            tokens_bought = max(1, int(params.get("tokens", 1)))
+            cost = tokens_bought * 3
+            pay = select_planets_for_spend(self.state, player_id, cost, "influence")
+            if pay is None:
+                return self._fail("INSUFFICIENT_INFLUENCE", f"Need {cost} influence for {tokens_bought} token(s).")
+            self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": False})
+            if pay[0]:
+                self._emit("PLANETS_EXHAUSTED", player_id, {"faction": player_id.value, "planet_ids": pay[0]})
+            if pay[1]:
+                self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": -pay[1]})
+            self._emit("TOKENS_UPDATED", player_id, {"faction": player_id.value, "tactic": pl.tactic_tokens + tokens_bought, "fleet": pl.fleet_tokens, "strategy": pl.strategy_tokens})
+
+        elif card == StrategyCardId.TRADE:
+            is_free = pl.free_trade_secondary or player_id == FactionId.HACAN
+            spend_tok = not is_free
+            if spend_tok and pl.strategy_tokens < 1:
+                return self._fail("INSUFFICIENT_TOKENS", "No strategy token for Trade secondary.")
+            self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": spend_tok})
+            self._replenish_commodities(player_id)
+
+        else:
+            if pl.strategy_tokens < 1:
+                return self._fail("INSUFFICIENT_TOKENS", f"No strategy token for {card.value} secondary.")
+
+            if card == StrategyCardId.TECHNOLOGY:
+                eligible = self._eligible_techs(player_id)
+                req_t = params.get("tech_id")
+                chosen = req_t if req_t in eligible else (eligible[0] if eligible else None)
+                if chosen is None:
+                    return self._fail("NO_ELIGIBLE_TECH", "No eligible technology to research.")
+                cost = 0 if player_id == FactionId.JOL_NAR else 4
+                pay = ([], 0) if cost == 0 else select_planets_for_spend(self.state, player_id, cost, "resources")
+                if pay is None:
+                    return self._fail("INSUFFICIENT_RESOURCES", f"Need {cost} resources for Technology secondary.")
+                self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
+                self._research_tech_with_laws(player_id, chosen, pay[0], pay[1])
+
+            elif card == StrategyCardId.DIPLOMACY:
+                self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
+                exhausted = [p.planet_id for p in controlled_planets(self.state, player_id) if p.exhausted]
+                req_r = [pid for pid in params.get("ready_planets", []) if pid in exhausted][:2] or exhausted[:2]
+                if req_r:
+                    self._emit("PLANETS_READIED", player_id, {"faction": player_id.value, "planet_ids": req_r})
+                if player_id == FactionId.XXCHA:
+                    self._apply_xxcha_peace_accords(player_id)
+
+            elif card == StrategyCardId.POLITICS:
+                self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
+                self._draw_action_cards(player_id, 2)
+
+            elif card == StrategyCardId.CONSTRUCTION:
+                mine = controlled_planets(self.state, player_id)
+                if not mine:
+                    return self._fail("NO_PLANETS", "No controlled planets for Construction secondary.")
+                req_pid = params.get("planet_id")
+                target_p = next((p for p in mine if p.planet_id == req_pid), mine[0])
+                utype = UnitType.SPACE_DOCK if params.get("structure") == UnitType.SPACE_DOCK.value else UnitType.PDS
+                self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
+                self._place_structure_if_legal(player_id, target_p.planet_id, utype, place_token=True)
+
+            elif card == StrategyCardId.WARFARE:
+                home_id = FACTIONS[player_id].home_system_id
+                builds_raw = params.get("builds", [])
+                builds = [UnitBuild.model_validate(b) for b in builds_raw] if builds_raw else []
+                self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
+                if builds:
+                    self._validate_and_execute_production(
+                        player_id, home_id, builds, action.spend_planets, action.spend_trade_goods
+                    )
+
+            elif card == StrategyCardId.IMPERIAL:
+                self._emit("SECONDARY_RESOLVED", player_id, {"faction": player_id.value, "card_id": card.value, "accepted": True, "spend_strategy_token": True})
+                if len(pl.secret_objectives) < 3 and self.state.secret_objective_deck:
+                    self._emit("SECRET_OBJECTIVE_DRAWN", player_id, {"faction": player_id.value, "objective_id": self.state.secret_objective_deck[0]})
+
+        if not self.state.secondary_queue:
+            self._advance_to_next_action_player()
+            if card == StrategyCardId.TRADE:
+                self._maybe_open_trade_negotiation()
+        return self._ok()
+
+    # ------------------------------------------------------------------
+    # Action Phase: Component Actions (with LIFO Sabotage support!)
+    # ------------------------------------------------------------------
+
+    def _handle_component_action(self, player_id: FactionId, action: ComponentAction) -> StepResult:
+        pl = self.state.players[player_id]
+        cid = action.component_id
+        params = action.params
+
+        if cid == "orbital_drop":
+            if player_id != FactionId.SOL:
+                return self._fail("INVALID_COMPONENT", "Only Sol may use Orbital Drop.")
+            if pl.strategy_tokens < 1:
+                return self._fail("INSUFFICIENT_TOKENS", "Orbital Drop requires 1 strategy token.")
+            mine = controlled_planets(self.state, player_id)
+            if not mine:
+                return self._fail("NO_PLANETS", "No controlled planets for Orbital Drop.")
+            target_p = next((p for p in mine if p.planet_id == params.get("planet_id")), mine[0])
+            self._emit("TOKENS_UPDATED", player_id, {"faction": player_id.value, "tactic": pl.tactic_tokens, "fleet": pl.fleet_tokens, "strategy": pl.strategy_tokens - 1})
+            self._emit("INFANTRY_PLACED", player_id, {"planet_id": target_p.planet_id, "count": 2})
+            self._advance_to_next_action_player()
+            return self._ok()
+
+        if cid not in pl.action_cards or cid not in ACTION_CARDS or ACTION_CARDS[cid].timing != TimingWindow.COMPONENT_ACTION:
+            return self._fail("CARD_TIMING_INVALID", f"'{cid}' is not a playable component action in your hand.")
+
+        # Validate preconditions before playing the card
+        if cid == "unexpected_action" and not any(player_id in s.command_tokens for s in self.state.systems.values()):
+            return self._fail("INVALID_TARGET", "You have no command tokens on the board to remove.")
+        if cid == "mining_initiative" and not controlled_planets(self.state, player_id):
+            return self._fail("NO_PLANETS", "No controlled planets for Mining Initiative.")
+        if cid == "focused_research" and (pl.trade_goods < 4 or not self._eligible_techs(player_id)):
+            return self._fail("INSUFFICIENT_RESOURCES", "Focused Research requires 4 TG and an eligible tech.")
+        if cid == "uprising":
+            if not any(
+                s.kind != "home" and any(p.owner not in (None, player_id) and not p.exhausted for p in s.planets)
+                for s in self.state.systems.values()
+            ):
+                return self._fail("INVALID_TARGET", "No non-home system with ready rival planets.")
+
+        self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": cid, "params": dict(params)})
+        # Open LIFO Sabotage window before executing the card's effect!
+        self._open_sabotage_window(
+            caster=player_id,
+            card_id=cid,
+            params=dict(params),
+            resume_tag="component_action",
+            resume_payload={},
+        )
+        return self._ok()
+
+    def _execute_component_card_body(self, player_id: FactionId, cid: str, params: dict[str, Any]) -> None:
+        if cid == "unexpected_action":
+            token_sys = [sid for sid, s in self.state.systems.items() if player_id in s.command_tokens]
+            if token_sys:
+                chosen = params.get("system_id") if params.get("system_id") in token_sys else token_sys[0]
+                self._emit("COMMAND_TOKEN_REMOVED", player_id, {"faction": player_id.value, "system_id": chosen})
+
+        elif cid == "mining_initiative":
+            mine = controlled_planets(self.state, player_id)
+            if mine:
+                best = max(p.resources for p in mine)
+                self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": best})
+
+        elif cid == "focused_research":
+            eligible = self._eligible_techs(player_id)
+            if self.state.players[player_id].trade_goods >= 4 and eligible:
+                chosen = params.get("tech_id") if params.get("tech_id") in eligible else eligible[0]
+                self._research_tech_with_laws(player_id, chosen, [], 4)
+
+        elif cid == "rise_of_a_messiah":
+            for p in controlled_planets(self.state, player_id):
+                self._emit("INFANTRY_PLACED", player_id, {"planet_id": p.planet_id, "count": 1})
+
+        elif cid == "uprising":
+            candidates = [
+                (sid, s)
+                for sid, s in self.state.systems.items()
+                if s.kind != "home" and any(p.owner not in (None, player_id) and not p.exhausted for p in s.planets)
+            ]
+            if candidates:
+                _chosen_sid, chosen_sys = candidates[0]
+                req_sid = params.get("system_id")
+                for sid, s in candidates:
+                    if sid == req_sid:
+                        _chosen_sid, chosen_sys = sid, s
+                        break
+                exhaust_ids = [p.planet_id for p in chosen_sys.planets if p.owner not in (None, player_id) and not p.exhausted]
+                gain = sum(p.resources for p in chosen_sys.planets if p.planet_id in exhaust_ids)
+                self._emit("PLANETS_EXHAUSTED", player_id, {"faction": player_id.value, "planet_ids": exhaust_ids})
+                self._emit("TRADE_GOODS_CHANGED", player_id, {"faction": player_id.value, "delta": gain})
+
+        elif cid == "signal_jamming":
+            non_home = [sid for sid, s in self.state.systems.items() if s.kind != "home"]
+            others = [f for f in self.state.players if f != player_id]
+            target_f = FactionId(params["target_faction"]) if params.get("target_faction") in {f.value for f in others} else others[0]
+            target_sid = params.get("system_id") if params.get("system_id") in non_home else non_home[0]
+            self._emit("COMMAND_TOKEN_PLACED", target_f, {"faction": target_f.value, "system_id": target_sid})
+
+    # ------------------------------------------------------------------
+    # Status Phase
+    # ------------------------------------------------------------------
+
+    def _status_token_gain(self, faction: FactionId) -> int:
+        gain = 2
+        if faction == FactionId.SOL:
+            gain += 1
+        if "hyper_metabolism" in self.state.players[faction].technologies:
+            gain += 1
+        return gain
+
+    def _enter_status_phase(self) -> None:
+        score_queue: list[str] = []
+        for fid in self.state.turn_order:
+            pl = self.state.players[fid]
+            can_pub = any(can_score_objective(self.state, fid, oid) for oid in self.state.revealed_public_objectives)
+            can_sec = any(
+                OBJECTIVES[oid].stage == ObjectiveStage.SECRET_STATUS and can_score_objective(self.state, fid, oid)
+                for oid in pl.secret_objectives
+            )
+            if can_pub or can_sec:
+                score_queue.append(fid.value)
+
+        self._emit("PHASE_CHANGED", None, {"phase": Phase.STATUS.value, "status_score_queue": score_queue})
+        if not score_queue:
+            self._after_status_scoring()
+
+    def _handle_score_objective(self, player_id: FactionId, action: ScoreObjectiveAction) -> StepResult:
+        pl = self.state.players[player_id]
+
+        if action.public_objective_id is not None:
+            oid = action.public_objective_id
+            if not can_score_objective(self.state, player_id, oid):
+                return self._fail("OBJECTIVE_REQUIREMENTS_NOT_MET", f"Cannot score public objective '{oid}'.")
+            self._auto_pay_and_score_objective(
+                player_id, oid, action.spend_planets, action.spend_trade_goods, action.spend_tactic_tokens, action.spend_strategy_tokens
+            )
+            if self._check_victory():
+                return self._ok()
+
+        if action.secret_objective_id is not None:
+            sid = action.secret_objective_id
+            if sid not in pl.secret_objectives or OBJECTIVES[sid].stage != ObjectiveStage.SECRET_STATUS:
+                return self._fail("INVALID_OBJECTIVE", f"'{sid}' is not a Status Phase secret objective in your hand.")
+            if not can_score_objective(self.state, player_id, sid):
+                return self._fail("OBJECTIVE_REQUIREMENTS_NOT_MET", f"Cannot score secret objective '{sid}'.")
+            self._emit(
+                "OBJECTIVE_SCORED",
+                player_id,
+                {"faction": player_id.value, "objective_id": sid, "vp_gained": OBJECTIVES[sid].vp, "spent_planets": [], "spent_tg": 0, "spent_tactic": 0, "spent_strategy": 0},
+            )
+            if self._check_victory():
+                return self._ok()
+
+        self._emit("STATUS_SCORE_STEP_DONE", player_id, {"faction": player_id.value})
+        if not self.state.status_score_queue:
+            self._after_status_scoring()
+        return self._ok()
+
+    def _after_status_scoring(self) -> None:
+        if self._check_victory():
+            return
+        st = self.state
+
+        stage_i_revealed = sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_I)
+        if stage_i_revealed < 5 and st.stage_i_deck:
+            self._emit("OBJECTIVE_REVEALED", None, {"objective_id": st.stage_i_deck[0], "stage": "stage_i"})
+        elif st.stage_ii_deck:
+            self._emit("OBJECTIVE_REVEALED", None, {"objective_id": st.stage_ii_deck[0], "stage": "stage_ii"})
+
+        for fid in st.turn_order:
+            draw_n = 2 if "neural_motivator" in st.players[fid].technologies else 1
+            self._draw_action_cards(fid, draw_n)
+            pl = st.players[fid]
+            if len(pl.action_cards) > 7:
+                excess = pl.action_cards[: len(pl.action_cards) - 7]
+                self._emit("ACTION_CARD_DISCARDED", fid, {"faction": fid.value, "card_ids": excess})
+
+        self._emit("COMMAND_TOKENS_CLEARED", None, {})
+        self._emit(
+            "PHASE_CHANGED",
+            None,
+            {"phase": Phase.STATUS.value, "status_redistribute_queue": [f.value for f in st.turn_order]},
+        )
+
+    def _handle_redistribute_tokens(
+        self, player_id: FactionId, action: RedistributeTokensAction
+    ) -> StepResult:
+        pl = self.state.players[player_id]
+        expected_total = pl.tactic_tokens + pl.fleet_tokens + pl.strategy_tokens + self._status_token_gain(player_id)
+        given_total = action.tactic + action.fleet + action.strategy
+        if given_total != expected_total:
+            return self._fail("INVALID_TOKEN_SUM", f"Token pools must sum to {expected_total}, got {given_total}.")
+        max_fleet = 4 if any(law.agenda_id == "fleet_regulations" for law in self.state.active_laws) else 16
+        if action.fleet > max_fleet:
+            return self._fail("FLEET_REGULATIONS_VIOLATION", f"Fleet pool cannot exceed {max_fleet}.")
+
+        self._emit(
+            "TOKENS_UPDATED",
+            player_id,
+            {"faction": player_id.value, "tactic": action.tactic, "fleet": action.fleet, "strategy": action.strategy, "pop_redistribute_queue": True},
+        )
+        if not self.state.status_redistribute_queue:
+            self._finish_status_phase()
+        return self._ok()
+
+    def _finish_status_phase(self) -> None:
+        self._emit("PLANETS_READIED", None, {"all_players": True})
+        self._emit("UNITS_REPAIRED", None, {"all_players": True})
+        for _sid, sys in self.state.systems.items():
+            sol_fl = sys.space_units.get(FactionId.SOL)
+            if sol_fl and sol_fl.count(UnitType.FLAGSHIP) > 0:
+                sol_planets = [p for p in sys.planets if p.owner == FactionId.SOL]
+                if sol_planets:
+                    self._emit("INFANTRY_PLACED", FactionId.SOL, {"planet_id": sol_planets[0].planet_id, "count": 1})
+        self._emit("STRATEGY_CARDS_RETURNED", None, {})
+
+        if self._check_victory():
+            return
+        if self.state.round >= self.state.max_rounds:
+            self._end_game("max_rounds_reached")
+            return
+        if self.state.custodians_claimed and self.state.agenda_deck:
+            count = min(2, len(self.state.agenda_deck))
+            self._emit("PHASE_CHANGED", None, {"phase": Phase.AGENDA.value, "agenda_remaining_in_phase": count})
+            self._reveal_next_agenda()
+        else:
+            self._start_next_round()
+
+    def _start_next_round(self) -> None:
+        nxt_round = self.state.round + 1
+        pick_queue = self._build_strategy_pick_queue(self._factions_by_seat(), self.state.speaker)
+        self._emit(
+            "PHASE_CHANGED",
+            None,
+            {"phase": Phase.STRATEGY.value, "round": nxt_round, "strategy_pick_queue": [f.value for f in pick_queue]},
+        )
+
+    # ------------------------------------------------------------------
+    # Agenda Phase (Veto, Xxcha Quash, Political Secret, Riders, Bribery)
+    # ------------------------------------------------------------------
+
+    def _valid_agenda_outcomes(self, agenda_id: str) -> list[str]:
+        adef = AGENDAS[agenda_id]
+        if adef.outcome_type == AgendaOutcomeType.FOR_AGAINST:
+            return ["for", "against"]
+        if adef.outcome_type == AgendaOutcomeType.ELECT_PLAYER:
+            return [f.value for f in self._factions_by_seat()]
+        if adef.outcome_type == AgendaOutcomeType.ELECT_PLANET:
+            planets = [
+                p.planet_id
+                for s in self.state.systems.values()
+                if s.kind != "home"
+                for p in s.planets
+                if p.planet_id != "mecatol_rex" and p.owner is not None
+            ]
+            if not planets:
+                planets = [p.planet_id for s in self.state.systems.values() for p in s.planets if p.owner is not None]
+            return sorted(planets)
+        return ["for", "against"]
+
+    def _discard_and_replace_agenda(self) -> None:
+        self._emit("AGENDA_STATE_UPDATED", None, {"discard_current": True})
+        self._reveal_next_agenda()
+
+    def _reveal_next_agenda(self) -> None:
+        while self.state.phase == Phase.AGENDA and not self.state.reactive_stack:
+            if self.state.agenda_remaining_in_phase <= 0 or not self.state.agenda_deck:
+                self._emit("PLANETS_READIED", None, {"all_players": True})
+                self._start_next_round()
+                return
+
+            aid = self.state.agenda_deck[0]
+            cw = self._clockwise_from(self._factions_by_seat(), self.state.speaker)
+            vote_order = cw[1:] + [cw[0]]
+            filtered_order = [
+                f.value
+                for f in vote_order
+                if ready_influence(self.state, f) > 0 or "imperial_rider" in self.state.players[f].action_cards
+            ]
+            self._emit("AGENDA_REVEALED", None, {"agenda_id": aid, "vote_queue": filtered_order})
+
+            # Open WHEN_AGENDA_REVEALED reactive window (Veto, Xxcha Quash, Political Secret)
+            cands: list[dict[str, Any]] = []
+            for f in vote_order:
+                pl = self.state.players[f]
+                opts: list[str] = []
+                if "veto" in pl.action_cards and len(self.state.agenda_deck) > 0:
+                    opts.append("veto")
+                if f == FactionId.XXCHA and pl.strategy_tokens >= 1 and len(self.state.agenda_deck) > 0:
+                    opts.append("quash")
+                for note in pl.promissory_notes_held:
+                    issuer_str, ntype = note.split(":", 1)
+                    if ntype == PromissoryNoteType.POLITICAL_SECRET.value and issuer_str != f.value:
+                        opts.append(f"political_secret:{issuer_str}")
+                if opts:
+                    cands.append({"player_id": f.value, "options": opts})
+
+            if cands:
+                self._push_reactive_window(
+                    TimingWindow.WHEN_AGENDA_REVEALED.value,
+                    cands,
+                    {"agenda_id": aid},
+                )
+                return
+
+            self._emit("AGENDA_STATE_UPDATED", None, {"when_revealed_checked": True})
+            if not filtered_order:
+                self._after_agenda_votes_cast()
+                if self.state.phase == Phase.GAME_OVER:
+                    return
+            else:
+                if len(self.state.agenda_vote_queue) >= 2:
+                    self._open_negotiation_window(
+                        "agenda_debate",
+                        list(self.state.agenda_vote_queue),
+                        {"agenda_id": aid},
+                    )
+                return
+
+    def _handle_vote_agenda(self, player_id: FactionId, action: VoteAgendaAction) -> StepResult:
+        aid = self.state.current_agenda_id
+        assert aid is not None
+        valid_outcomes = self._valid_agenda_outcomes(aid)
+
+        if action.play_imperial_rider is not None:
+            if player_id in self.state.agenda_political_secrets:
+                return self._fail("POLITICAL_SECRET_ACTIVE", "Political Secret prevents you from playing action cards on this agenda.")
+            if "imperial_rider" not in self.state.players[player_id].action_cards:
+                return self._fail("CARD_NOT_IN_HAND", "You do not have 'imperial_rider'.")
+            if action.play_imperial_rider not in valid_outcomes:
+                return self._fail("INVALID_OUTCOME", f"Invalid rider outcome '{action.play_imperial_rider}'.")
+            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "imperial_rider", "params": {"outcome": action.play_imperial_rider}})
+            self._emit("AGENDA_VOTED", player_id, {"faction": player_id.value, "outcome": None, "votes": 0, "exhausted_planets": [], "rider": action.play_imperial_rider})
+        elif action.outcome is None or (not action.exhausted_planets and (action.votes is None or action.votes <= 0)):
+            self._emit("AGENDA_VOTED", player_id, {"faction": player_id.value, "outcome": None, "votes": 0, "exhausted_planets": []})
+        else:
+            if action.outcome not in valid_outcomes:
+                return self._fail("INVALID_OUTCOME", f"Invalid agenda outcome '{action.outcome}'.", hint=f"Valid: {valid_outcomes}")
+            exhaust_pids = list(action.exhausted_planets)
+            if not exhaust_pids and action.votes is not None and action.votes > 0:
+                # Auto-select minimal ready planets whose influence covers `action.votes`
+                ready = [p for p in controlled_planets(self.state, player_id) if not p.exhausted and p.influence > 0]
+                total_inf = sum(p.influence for p in ready)
+                if action.votes > total_inf:
+                    return self._fail(
+                        "INSUFFICIENT_INFLUENCE",
+                        f"Requested {action.votes} votes, but only {total_inf} ready influence is available.",
+                    )
+                # Prefer high-influence / low-resource planets first (smallest overshoot)
+                ready.sort(key=lambda p: (p.influence - p.resources, p.influence, p.planet_id), reverse=True)
+                acc = 0
+                for pl_obj in ready:
+                    if acc >= action.votes:
+                        break
+                    exhaust_pids.append(pl_obj.planet_id)
+                    acc += pl_obj.influence
+            if len(set(exhaust_pids)) != len(exhaust_pids):
+                return self._fail("DUPLICATE_PLANET", "Duplicate planet in exhausted_planets.")
+            votes = 0
+            for pid in exhaust_pids:
+                found = self.state.find_planet(pid)
+                if found is None or found[1].owner != player_id or found[1].exhausted:
+                    return self._fail("INVALID_PLANET", f"Planet '{pid}' cannot be exhausted for votes.")
+                votes += found[1].influence
+            self._emit(
+                "AGENDA_VOTED",
+                player_id,
+                {"faction": player_id.value, "outcome": action.outcome, "votes": votes, "exhausted_planets": exhaust_pids},
+            )
+
+        if not self.state.agenda_vote_queue:
+            self._after_agenda_votes_cast()
+        return self._ok()
+
+    def _after_agenda_votes_cast(self) -> None:
+        # Open AFTER_SPEAKER_VOTES (Bribery) window if any voter holds Bribery and >=1 TG
+        if not self.state.agenda_bribery_checked:
+            cands: list[dict[str, Any]] = []
+            for fid in self._clockwise_from(self._factions_by_seat(), self.state.speaker):
+                if fid in self.state.agenda_political_secrets:
+                    continue
+                if fid in self.state.agenda_player_votes and "bribery" in self.state.players[fid].action_cards and self.state.players[fid].trade_goods >= 1:
+                    cands.append({"player_id": fid.value, "options": ["bribery"]})
+            if cands:
+                self._push_reactive_window(
+                    TimingWindow.AFTER_SPEAKER_VOTES.value,
+                    cands,
+                    {"agenda_id": self.state.current_agenda_id, "current_tallies": dict(self.state.agenda_votes)},
+                )
+                return
+            self._emit("AGENDA_STATE_UPDATED", None, {"bribery_checked": True})
+        self._finalize_agenda_after_bribery()
+
+    def _finalize_agenda_after_bribery(self) -> None:
+        self._resolve_current_agenda()
+        if self.state.phase == Phase.AGENDA and not self.state.reactive_stack:
+            self._reveal_next_agenda()
+
+    def _resolve_current_agenda(self) -> None:
+        aid = self.state.current_agenda_id
+        assert aid is not None
+        adef = AGENDAS[aid]
+        valid = self._valid_agenda_outcomes(aid)
+
+        if self.state.agenda_votes:
+            max_v = max(self.state.agenda_votes.values())
+            tied = sorted(k for k, v in self.state.agenda_votes.items() if v == max_v)
+            sp_vote = self.state.agenda_player_votes.get(self.state.speaker)
+            winner_outcome = sp_vote[0] if (sp_vote and sp_vote[0] in tied) else tied[0]
+        else:
+            winner_outcome = valid[0]
+
+        player_votes = dict(self.state.agenda_player_votes)
+        riders = dict(self.state.agenda_riders)
+
+        enacted_law = None
+        if adef.kind == AgendaKind.LAW:
+            if adef.outcome_type != AgendaOutcomeType.FOR_AGAINST or winner_outcome == "for":
+                enacted_law = {"agenda_id": aid, "elected_outcome": winner_outcome}
+
+        self._emit("AGENDA_RESOLVED", self.state.speaker, {"agenda_id": aid, "winning_outcome": winner_outcome, "enacted_law": enacted_law})
+
+        for fid, pred in riders.items():
+            if pred == winner_outcome:
+                self._emit("VP_CHANGED", fid, {"faction": fid.value, "delta": 1, "reason": "imperial_rider"})
+                if self._check_victory():
+                    return
+
+        if aid == "anti_intellectual_revolution" and winner_outcome == "against":
+            for fid, pl in self.state.players.items():
+                if len(pl.technologies) >= 3 and pl.trade_goods > 0:
+                    self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "delta": -1})
+
+        elif aid == "fleet_regulations":
+            if winner_outcome == "for":
+                for fid, pl in self.state.players.items():
+                    if pl.fleet_tokens > 4:
+                        self._emit("TOKENS_UPDATED", fid, {"faction": fid.value, "tactic": pl.tactic_tokens, "fleet": 4, "strategy": pl.strategy_tokens})
+            else:
+                for fid, pl in self.state.players.items():
+                    self._emit("TOKENS_UPDATED", fid, {"faction": fid.value, "tactic": pl.tactic_tokens, "fleet": pl.fleet_tokens + 1, "strategy": pl.strategy_tokens})
+
+        elif aid == "holy_planet_of_ixth":
+            found = self.state.find_planet(winner_outcome)
+            if found and found[1].owner is not None:
+                self._emit("VP_CHANGED", found[1].owner, {"faction": found[1].owner.value, "delta": 1, "reason": "holy_planet_of_ixth"})
+
+        elif aid == "enforced_travel_ban" and winner_outcome == "against":
+            for fid in self.state.players:
+                if any(s.wormhole is not None and s.has_ships(fid) for s in self.state.systems.values()):
+                    self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "delta": 1})
+
+        elif aid == "shared_research" and winner_outcome == "against":
+            sp_home = FACTIONS[self.state.speaker].home_system_id
+            self._emit("COMMAND_TOKEN_PLACED", self.state.speaker, {"faction": self.state.speaker.value, "system_id": sp_home})
+
+        elif aid == "economic_equality":
+            val = 5 if winner_outcome == "for" else 0
+            for fid in self.state.players:
+                self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "set_value": val})
+
+        elif aid == "incentive_program":
+            if winner_outcome == "for" and self.state.stage_i_deck:
+                self._emit("OBJECTIVE_REVEALED", None, {"objective_id": self.state.stage_i_deck[0], "stage": "stage_i"})
+            elif winner_outcome == "against" and self.state.stage_ii_deck:
+                self._emit("OBJECTIVE_REVEALED", None, {"objective_id": self.state.stage_ii_deck[0], "stage": "stage_ii"})
+
+        elif aid == "mutiny":
+            delta = 1 if winner_outcome == "for" else -1
+            for fid, (voted_out, _) in player_votes.items():
+                if voted_out == "for":
+                    self._emit("VP_CHANGED", fid, {"faction": fid.value, "delta": delta, "reason": "mutiny"})
+
+        elif aid == "seed_of_an_empire":
+            vps = [pl.vp for pl in self.state.players.values()]
+            target_vp = max(vps) if winner_outcome == "for" else min(vps)
+            for fid, pl in self.state.players.items():
+                if pl.vp == target_vp:
+                    self._emit("VP_CHANGED", fid, {"faction": fid.value, "delta": 1, "reason": "seed_of_an_empire"})
+
+        elif aid == "subsidized_studies":
+            if winner_outcome == "for":
+                min_t = min(len(pl.technologies) for pl in self.state.players.values())
+                for fid, pl in self.state.players.items():
+                    if len(pl.technologies) == min_t:
+                        elig = self._eligible_techs(fid)
+                        if elig:
+                            self._emit("TECH_RESEARCHED", fid, {"faction": fid.value, "tech_id": elig[0], "spent_planets": [], "spent_tg": 0})
+            else:
+                for fid, pl in self.state.players.items():
+                    if len(pl.technologies) >= 4:
+                        self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "delta": 2})
+
+        elif aid == "arms_reduction":
+            if winner_outcome == "for":
+                for fid in self.state.players:
+                    excess = count_player_plastic(self.state, fid, UnitType.DREADNOUGHT) - 2
+                    if excess > 0:
+                        for sid, s in self.state.systems.items():
+                            if excess <= 0:
+                                break
+                            fl = s.space_units.get(fid)
+                            if fl and fl.count(UnitType.DREADNOUGHT) > 0:
+                                rm = min(excess, fl.count(UnitType.DREADNOUGHT))
+                                self._emit("UNITS_DESTROYED", fid, {"faction": fid.value, "system_id": sid, "units": {UnitType.DREADNOUGHT.value: rm}})
+                                excess -= rm
+            else:
+                for fid in self.state.players:
+                    if count_player_plastic(self.state, fid, UnitType.CRUISER) < 8:
+                        home_id = FACTIONS[fid].home_system_id
+                        home_sys = self.state.systems[home_id]
+                        fl = home_sys.space_units.get(fid)
+                        nf = fl.total_non_fighter_ships() if fl else 0
+                        if nf < self._fleet_supply_limit(fid):
+                            self._emit(
+                                "UNITS_PRODUCED",
+                                fid,
+                                {"faction": fid.value, "system_id": home_id, "planet_id": home_sys.planets[0].planet_id, "units": {UnitType.CRUISER.value: 1}, "spent_planets": [], "spent_tg": 0},
+                            )
+
+        elif aid == "core_mining":
+            found = self.state.find_planet(winner_outcome)
+            if found:
+                sys, pl_obj = found
+                inf = pl_obj.unit_count(UnitType.INFANTRY)
+                if inf > 0 and pl_obj.owner is not None:
+                    self._emit(
+                        "UNITS_DESTROYED",
+                        pl_obj.owner,
+                        {"faction": pl_obj.owner.value, "system_id": sys.system_id, "planet_id": pl_obj.planet_id, "units": {UnitType.INFANTRY.value: math.ceil(inf / 2)}},
+                    )
+                if pl_obj.owner is not None:
+                    self._emit("TRADE_GOODS_CHANGED", pl_obj.owner, {"faction": pl_obj.owner.value, "delta": 4})
+
+        elif aid == "colonial_redistribution":
+            found = self.state.find_planet(winner_outcome)
+            if found:
+                _sys, pl_obj = found
+                min_vp = min(pl.vp for pl in self.state.players.values())
+                recipient = next(f for f in self._factions_by_seat() if self.state.players[f].vp == min_vp)
+                self._emit(
+                    "PLANET_CLAIMED",
+                    recipient,
+                    {"faction": recipient.value, "planet_id": pl_obj.planet_id, "previous_owner": pl_obj.owner.value if pl_obj.owner else None, "set_infantry": 1},
+                )
+
+        self._check_victory()
+
+    # ------------------------------------------------------------------
+    # Shared Helpers & Victory Checks
+    # ------------------------------------------------------------------
+
+    def _draw_action_cards(self, faction: FactionId, count: int) -> None:
+        for _ in range(count):
+            if not self.state.action_card_deck and self.state.action_card_discard:
+                reshuffled = list(self.state.action_card_discard)
+                self._rng.shuffle(reshuffled)
+                self._emit("ACTION_CARD_DECK_RESHUFFLED", None, {"new_deck": reshuffled})
+            if self.state.action_card_deck:
+                cid = self.state.action_card_deck[0]
+                self._emit("ACTION_CARD_DRAWN", faction, {"faction": faction.value, "card_ids": [cid]})
+
+    def _replenish_commodities(self, faction: FactionId) -> None:
+        max_c = FACTIONS[faction].commodities
+        # Check if another player holds this faction's Trade Agreement promissory note!
+        ta_note = f"{faction.value}:{PromissoryNoteType.TRADE_AGREEMENT.value}"
+        holder = next(
+            (other for other, pl in self.state.players.items() if other != faction and ta_note in pl.promissory_notes_held),
+            None,
+        )
+        if holder is not None:
+            self._emit("TRADE_AGREEMENT_TRIGGERED", holder, {"holder": holder.value, "issuer": faction.value, "amount": max_c})
+            self._emit("TRADE_GOODS_CHANGED", holder, {"faction": holder.value, "delta": max_c})
+            self._emit("COMMODITIES_CHANGED", faction, {"faction": faction.value, "value": 0})
+            self._emit("PROMISSORY_NOTE_RETURNED", holder, {"note": ta_note, "holder": holder.value, "issuer": faction.value})
+        else:
+            self._emit("COMMODITIES_CHANGED", faction, {"faction": faction.value, "value": max_c})
+
+        # Minister of Commerce law
+        for law in self.state.active_laws:
+            if law.agenda_id == "minister_of_commerce":
+                minister = FactionId(law.elected_outcome)
+                self._emit("TRADE_GOODS_CHANGED", minister, {"faction": minister.value, "delta": 1})
+
+    def _research_tech_with_laws(
+        self, faction: FactionId, tech_id: str, spent_planets: list[str], spent_tg: int
+    ) -> None:
+        self._emit("TECH_RESEARCHED", faction, {"faction": faction.value, "tech_id": tech_id, "spent_planets": spent_planets, "spent_tg": spent_tg})
+        if any(law.agenda_id == "anti_intellectual_revolution" for law in self.state.active_laws):
+            ready = [p.planet_id for p in controlled_planets(self.state, faction) if not p.exhausted]
+            if ready:
+                self._emit("PLANETS_EXHAUSTED", faction, {"faction": faction.value, "planet_ids": [ready[0]]})
+
+    def _place_structure_if_legal(
+        self, faction: FactionId, planet_id: str, unit_type: UnitType, place_token: bool
+    ) -> None:
+        found = self.state.find_planet(planet_id)
+        if found is None:
+            return
+        sys, planet = found
+        if planet.owner != faction:
+            return
+        spec = get_unit_spec(unit_type, faction, set(self.state.players[faction].technologies))
+        if spec.plastic_limit is not None and count_player_plastic(self.state, faction, unit_type) >= spec.plastic_limit:
+            return
+        if unit_type == UnitType.SPACE_DOCK and planet.unit_count(UnitType.SPACE_DOCK) >= 1:
+            return
+        if unit_type == UnitType.PDS and planet.unit_count(UnitType.PDS) >= 2:
+            return
+        self._emit(
+            "STRUCTURE_PLACED",
+            faction,
+            {"faction": faction.value, "system_id": sys.system_id, "planet_id": planet_id, "unit_type": unit_type.value, "place_token": place_token},
+        )
+
+    def _apply_xxcha_peace_accords(self, faction: FactionId) -> None:
+        my_sys_ids = {sid for sid, s in self.state.systems.items() if any(p.owner == faction for p in s.planets)}
+        adj_ids: set[str] = set()
+        for sid in my_sys_ids:
+            adj_ids.update(get_adjacent_systems(self.state, sid, include_wormholes=True))
+        for sid in sorted(adj_ids):
+            for p in self.state.systems[sid].planets:
+                if p.planet_id == "mecatol_rex":
+                    continue
+                if p.owner is None and p.unit_count(UnitType.INFANTRY) == 0:
+                    self._emit("PLANET_CLAIMED", faction, {"faction": faction.value, "planet_id": p.planet_id, "previous_owner": None})
+                    return
+
+    def _try_score_action_secret(self, faction: FactionId, objective_id: str) -> None:
+        pl = self.state.players[faction]
+        if objective_id in pl.secret_objectives and objective_id not in pl.scored_objectives:
+            self._emit(
+                "OBJECTIVE_SCORED",
+                faction,
+                {"faction": faction.value, "objective_id": objective_id, "vp_gained": OBJECTIVES[objective_id].vp, "spent_planets": [], "spent_tg": 0, "spent_tactic": 0, "spent_strategy": 0},
+            )
+            self._check_victory()
+
+    def _auto_pay_and_score_objective(
+        self,
+        faction: FactionId,
+        objective_id: str,
+        spend_planets: list[str] | None = None,
+        spend_tg: int = 0,
+        spend_tactic: int = 0,
+        spend_strategy: int = 0,
+    ) -> None:
+        obj = OBJECTIVES[objective_id]
+        pl = self.state.players[faction]
+        sp = list(spend_planets) if spend_planets else []
+        stg = spend_tg
+        stac = spend_tactic
+        sstr = spend_strategy
+
+        if obj.spend_resources > 0:
+            ok, _ = validate_spend(self.state, faction, sp, stg, obj.spend_resources, "resources")
+            if not ok:
+                pay = select_planets_for_spend(self.state, faction, obj.spend_resources, "resources")
+                if pay is None:
+                    return
+                sp, stg = pay
+        elif obj.spend_influence > 0:
+            ok, _ = validate_spend(self.state, faction, sp, stg, obj.spend_influence, "influence")
+            if not ok:
+                pay = select_planets_for_spend(self.state, faction, obj.spend_influence, "influence")
+                if pay is None:
+                    return
+                sp, stg = pay
+        elif obj.spend_trade_goods > 0:
+            stg = obj.spend_trade_goods
+        elif obj.spend_tokens > 0:
+            if stac + sstr != obj.spend_tokens or stac > pl.tactic_tokens or sstr > pl.strategy_tokens:
+                stac = min(pl.tactic_tokens, obj.spend_tokens)
+                sstr = obj.spend_tokens - stac
+
+        self._emit(
+            "OBJECTIVE_SCORED",
+            faction,
+            {"faction": faction.value, "objective_id": objective_id, "vp_gained": obj.vp, "spent_planets": sp, "spent_tg": stg, "spent_tactic": stac, "spent_strategy": sstr},
+        )
+
+    def _compute_rankings(self) -> list[FactionId]:
+        return sorted(
+            self.state.players.keys(),
+            key=lambda f: (
+                self.state.players[f].vp,
+                len(self.state.players[f].scored_objectives),
+                len(controlled_planets(self.state, f)),
+                self.state.players[f].trade_goods,
+                -self.state.players[f].lowest_initiative(),
+                -self.state.players[f].seat,
+            ),
+            reverse=True,
+        )
+
+    def _check_victory(self) -> bool:
+        if self.state.phase == Phase.GAME_OVER:
+            return True
+        winners = [f for f, pl in self.state.players.items() if pl.vp >= self.state.vp_to_win]
+        if winners:
+            self._end_game("vp_threshold_reached")
+            return True
+        return False
+
+    def _end_game(self, reason: str) -> None:
+        rankings = self._compute_rankings()
+        self._emit(
+            "GAME_ENDED",
+            rankings[0],
+            {"winner": rankings[0].value, "final_rankings": [f.value for f in rankings], "reason": reason},
+        )

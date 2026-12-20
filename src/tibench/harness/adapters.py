@@ -1,0 +1,896 @@
+"""Multi-provider LLM adapters (OpenAI, Anthropic, Google Gemini, and deterministic Mock)."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import time
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+from tibench.bots.base import AgentProtocol
+from tibench.engine.models import AuthoritativeState, PendingDecision
+from tibench.harness.pricing import TokenUsage
+from tibench.harness.prompt_builder import PromptBlocks
+from tibench.harness.tools import ToolSpec
+
+
+@dataclass(frozen=True, slots=True)
+class LLMResponse:
+    tool_name: str | None
+    tool_args: dict[str, Any]
+    raw_text: str
+    usage: TokenUsage
+    latency_ms: float
+    model_id: str
+    provider: str
+
+
+class LLMAdapter(Protocol):
+    provider: str
+    model_id: str
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse: ...
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def _longest_common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+# ---------------------------------------------------------------------------
+# OpenAI / OpenAI-Compatible Adapter (OpenAI, OpenRouter, Ollama, vLLM)
+# ---------------------------------------------------------------------------
+
+
+def _to_openai_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            },
+        }
+        for t in tools
+    ]
+
+
+def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, Any]]:
+    """Fallback parser if a local model emits JSON or `tool_name({...})` inside text content."""
+    import re
+
+    text = raw_text.strip()
+    if not text:
+        return None, {}
+    # Pattern 1: Python/JS style `tool_name({...})`
+    fn_match = re.search(r"\b([a-z][a-z0-9_]+)\s*\(\s*(\{.*\})\s*\)", text, flags=re.DOTALL)
+    if fn_match:
+        cand_name, cand_json = fn_match.group(1), fn_match.group(2)
+        try:
+            args_obj = json.loads(cand_json)
+            if isinstance(args_obj, dict):
+                return cand_name, args_obj
+        except json.JSONDecodeError:
+            pass
+    # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` (optionally inside code fences)
+    if "```" in text:
+        parts = text.split("```")
+        for part in parts:
+            candidate = part.strip()
+            if candidate.startswith("json"):
+                candidate = candidate[4:].strip()
+            if candidate.startswith("{") and candidate.endswith("}"):
+                text = candidate
+                break
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return None, {}
+    try:
+        obj = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None, {}
+    if not isinstance(obj, dict):
+        return None, {}
+    name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+    args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
+    if isinstance(name, str) and isinstance(args, dict):
+        return name, args
+    return None, {}
+
+
+class OpenAIAdapter:
+    provider = "openai"
+
+    def __init__(
+        self,
+        model_id: str = "gpt-4.1-mini",
+        api_key: str | None = None,
+        base_url: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+        provider_name: str = "openai",
+        num_ctx: int | None = None,
+        strict_tool_choice: bool = True,
+    ) -> None:
+        from openai import AsyncOpenAI
+
+        self.provider = provider_name
+        self.model_id = model_id
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self._num_ctx = num_ctx
+        self._strict_tool_choice = strict_tool_choice
+        self._client = AsyncOpenAI(
+            api_key=api_key or os.environ.get("OPENAI_API_KEY") or ("ollama" if provider_name == "ollama" else None),
+            base_url=base_url,
+        )
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
+
+        @retry(
+            retry=retry_if_exception_type((RateLimitError, APITimeoutError, APIConnectionError, InternalServerError)),
+            wait=wait_exponential(multiplier=1, min=1, max=20),
+            stop=stop_after_attempt(4),
+            reraise=True,
+        )
+        async def _call() -> Any:
+            kwargs: dict[str, Any] = {
+                "model": self.model_id,
+                "temperature": self.temperature,
+                "max_tokens": self.max_tokens,
+                "messages": [
+                    {"role": "system", "content": blocks.static_system},
+                    {"role": "user", "content": blocks.semi_static_context},
+                    {"role": "user", "content": blocks.dynamic_prompt},
+                ],
+                "tools": _to_openai_tools(blocks.tools),
+                "tool_choice": "required" if self._strict_tool_choice else "auto",
+            }
+            if self._strict_tool_choice:
+                kwargs["parallel_tool_calls"] = False
+            if self._num_ctx is not None:
+                kwargs["extra_body"] = {"options": {"num_ctx": self._num_ctx}}
+            return await self._client.chat.completions.create(**kwargs)
+
+        t0 = time.perf_counter()
+        resp = await _call()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        msg = resp.choices[0].message
+        tool_name: str | None = None
+        tool_args: dict[str, Any] = {}
+        if msg.tool_calls:
+            tc = msg.tool_calls[0]
+            tool_name = tc.function.name
+            try:
+                tool_args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                tool_args = {}
+        elif msg.content:
+            tool_name, tool_args = _extract_fallback_tool_call(msg.content)
+
+        u = resp.usage
+        prompt_toks = getattr(u, "prompt_tokens", 0) or 0
+        details = getattr(u, "prompt_tokens_details", None)
+        cached_toks = getattr(details, "cached_tokens", 0) or 0
+        out_toks = getattr(u, "completion_tokens", 0) or 0
+
+        return LLMResponse(
+            tool_name=tool_name,
+            tool_args=tool_args if isinstance(tool_args, dict) else {},
+            raw_text=msg.content or "",
+            usage=TokenUsage(
+                input_tokens=max(0, prompt_toks - cached_toks),
+                cache_read_tokens=cached_toks,
+                cache_write_tokens=0,
+                output_tokens=out_toks,
+            ),
+            latency_ms=latency_ms,
+            model_id=self.model_id,
+            provider=self.provider,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Anthropic Adapter (Explicit 2-Breakpoint Ephemeral Prompt Caching)
+# ---------------------------------------------------------------------------
+
+
+def _to_anthropic_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    converted = [
+        {
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.parameters,
+        }
+        for t in tools
+    ]
+    if converted:
+        # Cache breakpoint on static tool catalog
+        converted[-1]["cache_control"] = {"type": "ephemeral"}
+    return converted
+
+
+class AnthropicAdapter:
+    provider = "anthropic"
+
+    def __init__(
+        self,
+        model_id: str = "claude-haiku-4-5",
+        api_key: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+    ) -> None:
+        from anthropic import AsyncAnthropic
+
+        self.model_id = model_id
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self._client = AsyncAnthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        from anthropic import (
+            APIConnectionError,
+            APITimeoutError,
+            InternalServerError,
+            RateLimitError,
+        )
+
+        @retry(
+            retry=retry_if_exception_type((RateLimitError, APITimeoutError, APIConnectionError, InternalServerError)),
+            wait=wait_exponential(multiplier=1, min=1, max=20),
+            stop=stop_after_attempt(4),
+            reraise=True,
+        )
+        async def _call() -> Any:
+            return await self._client.messages.create(
+                model=self.model_id,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                system=[
+                    {
+                        "type": "text",
+                        "text": blocks.static_system,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                tools=_to_anthropic_tools(blocks.tools),
+                tool_choice={"type": "any"},
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": blocks.semi_static_context,
+                                "cache_control": {"type": "ephemeral"},
+                            },
+                            {
+                                "type": "text",
+                                "text": blocks.dynamic_prompt,
+                            },
+                        ],
+                    }
+                ],
+            )
+
+        t0 = time.perf_counter()
+        resp = await _call()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        tool_name: str | None = None
+        tool_args: dict[str, Any] = {}
+        text_parts: list[str] = []
+        for blk in resp.content:
+            if getattr(blk, "type", None) == "tool_use" and tool_name is None:
+                tool_name = blk.name
+                tool_args = blk.input if isinstance(blk.input, dict) else {}
+            elif getattr(blk, "type", None) == "text":
+                text_parts.append(blk.text)
+
+        u = resp.usage
+        return LLMResponse(
+            tool_name=tool_name,
+            tool_args=tool_args,
+            raw_text="\n".join(text_parts),
+            usage=TokenUsage(
+                input_tokens=getattr(u, "input_tokens", 0) or 0,
+                cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
+                cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+                output_tokens=getattr(u, "output_tokens", 0) or 0,
+            ),
+            latency_ms=latency_ms,
+            model_id=self.model_id,
+            provider=self.provider,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Google Gemini Adapter (google-genai SDK)
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_gemini_schema(node: Any) -> Any:
+    """Clean JSON schema for Google GenAI FunctionDeclaration compatibility."""
+    if isinstance(node, list):
+        return [_sanitize_gemini_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    # Handle Pydantic Optional fields (`anyOf: [{type: X}, {type: "null"}]`)
+    if "anyOf" in node:
+        non_null = [x for x in node["anyOf"] if not (isinstance(x, dict) and x.get("type") == "null")]
+        if non_null:
+            base = _sanitize_gemini_schema(non_null[0])
+            if isinstance(base, dict):
+                base["nullable"] = True
+            return base
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in ("default", "minimum", "maximum"):
+            continue
+        out[k] = _sanitize_gemini_schema(v)
+    return out
+
+
+class GeminiAdapter:
+    provider = "google"
+
+    def __init__(
+        self,
+        model_id: str = "gemini-2.5-flash",
+        api_key: str | None = None,
+        vertexai: bool = False,
+        project: str | None = None,
+        location: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 800,
+    ) -> None:
+        from google import genai
+
+        self.model_id = model_id
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        if vertexai:
+            self.provider = "vertex"
+            resolved_project = project or os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT")
+            resolved_location = location or os.environ.get("VERTEX_LOCATION") or os.environ.get("GOOGLE_CLOUD_LOCATION") or "us-central1"
+            self._client = genai.Client(
+                vertexai=True,
+                project=resolved_project,
+                location=resolved_location,
+            )
+        else:
+            self._client = genai.Client(
+                api_key=api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+            )
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        from google.genai import errors, types
+
+        decls = [
+            types.FunctionDeclaration(
+                name=t.name,
+                description=t.description,
+                parameters_json_schema=_sanitize_gemini_schema(t.parameters),
+            )
+            for t in blocks.tools
+        ]
+        config = types.GenerateContentConfig(
+            system_instruction=blocks.static_system,
+            temperature=self.temperature,
+            max_output_tokens=self.max_tokens,
+            tools=[types.Tool(function_declarations=decls)],
+            tool_config=types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(mode="ANY")
+            ),
+        )
+
+        @retry(
+            retry=retry_if_exception_type((errors.APIError, TimeoutError, ConnectionError)),
+            wait=wait_exponential(multiplier=1, min=1, max=20),
+            stop=stop_after_attempt(4),
+            reraise=True,
+        )
+        async def _call() -> Any:
+            return await self._client.aio.models.generate_content(
+                model=self.model_id,
+                contents=[blocks.semi_static_context, blocks.dynamic_prompt],
+                config=config,
+            )
+
+        t0 = time.perf_counter()
+        resp = await _call()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        tool_name: str | None = None
+        tool_args: dict[str, Any] = {}
+        if getattr(resp, "function_calls", None):
+            fc = resp.function_calls[0]
+            tool_name = fc.name
+            tool_args = dict(fc.args) if fc.args else {}
+
+        um = getattr(resp, "usage_metadata", None)
+        prompt_toks = getattr(um, "prompt_token_count", 0) or 0
+        cached_toks = getattr(um, "cached_content_token_count", 0) or 0
+        out_toks = getattr(um, "candidates_token_count", 0) or 0
+
+        return LLMResponse(
+            tool_name=tool_name,
+            tool_args=tool_args,
+            raw_text="",
+            usage=TokenUsage(
+                input_tokens=max(0, prompt_toks - cached_toks),
+                cache_read_tokens=cached_toks,
+                cache_write_tokens=0,
+                output_tokens=out_toks,
+            ),
+            latency_ms=latency_ms,
+            model_id=self.model_id,
+            provider=self.provider,
+        )
+
+
+class OllamaAdapter:
+    """Native Ollama /api/chat adapter honoring num_ctx, GPU keep_alive, KV prefix reuse, and tool calling."""
+
+    provider = "ollama"
+
+    def __init__(
+        self,
+        model_id: str = "qwen2.5:3b",
+        base_url: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 350,
+        num_ctx: int = 8192,
+        timeout: float = 120.0,
+        think: bool | None = None,
+    ) -> None:
+        from urllib.parse import urlparse
+
+        self.model_id = model_id
+        self.base_url = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+        parsed = urlparse(self.base_url)
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+        self._scheme = parsed.scheme or "http"
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.num_ctx = num_ctx
+        self.timeout = timeout
+        self.think = think
+        self._conn: Any = None
+        self._last_prompt_tokens: int = 0
+
+    def _post_sync(self, body: bytes) -> dict[str, Any]:
+        import http.client
+
+        for _ in range(2):
+            try:
+                if self._conn is None:
+                    cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
+                    self._conn = cls(self._host, self._port, timeout=self.timeout)
+                self._conn.request(
+                    "POST",
+                    "/api/chat",
+                    body=body,
+                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                )
+                resp = self._conn.getresponse()
+                raw = resp.read().decode("utf-8")
+                if resp.status >= 400:
+                    raise RuntimeError(f"Ollama HTTP {resp.status}: {raw[:300]}")
+                return json.loads(raw)
+            except (http.client.HTTPException, ConnectionError, OSError):
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                self._conn = None
+        raise RuntimeError("Failed to connect to Ollama /api/chat after reconnect retry.")
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        import asyncio
+
+        payload: dict[str, Any] = {
+            "model": self.model_id,
+            "stream": False,
+            "keep_alive": "15m",
+            "options": {
+                "num_ctx": self.num_ctx,
+                "num_predict": self.max_tokens,
+                "temperature": self.temperature,
+            },
+            "tools": _to_openai_tools(blocks.tools),
+            "messages": [
+                {"role": "system", "content": blocks.static_system},
+                {"role": "user", "content": blocks.semi_static_context},
+                {"role": "user", "content": blocks.dynamic_prompt},
+            ],
+        }
+        if self.think is not None:
+            payload["think"] = self.think
+        body = json.dumps(payload).encode("utf-8")
+
+        t0 = time.perf_counter()
+        data = await asyncio.to_thread(self._post_sync, body)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        msg = data.get("message") or {}
+        tool_name: str | None = None
+        tool_args: dict[str, Any] = {}
+        tcalls = msg.get("tool_calls") or []
+        if tcalls:
+            fn = tcalls[0].get("function") or {}
+            tool_name = fn.get("name")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                tool_args = raw_args
+            elif isinstance(raw_args, str):
+                try:
+                    tool_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    tool_args = {}
+        elif msg.get("content"):
+            tool_name, tool_args = _extract_fallback_tool_call(str(msg["content"]))
+
+        # Ollama reports prompt_eval_count (total prompt tokens on cold eval, or delta on KV-cache hit)
+        eval_prompt = int(data.get("prompt_eval_count") or 0)
+        if eval_prompt > self._last_prompt_tokens:
+            self._last_prompt_tokens = eval_prompt
+        cached_est = max(0, self._last_prompt_tokens - eval_prompt) if eval_prompt > 0 else 0
+        out_toks = int(data.get("eval_count") or 0)
+
+        return LLMResponse(
+            tool_name=tool_name,
+            tool_args=tool_args if isinstance(tool_args, dict) else {},
+            raw_text=str(msg.get("content") or ""),
+            usage=TokenUsage(
+                input_tokens=eval_prompt,
+                cache_read_tokens=cached_est,
+                cache_write_tokens=0,
+                output_tokens=out_toks,
+            ),
+            latency_ms=latency_ms,
+            model_id=self.model_id,
+            provider=self.provider,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Offline Mock Adapter (measures real byte-level prefix caching)
+# ---------------------------------------------------------------------------
+
+
+class MockLLMAdapter:
+    """Offline adapter wrapping a bot policy while accurately measuring byte-level prefix cache hits."""
+
+    provider = "mock"
+
+    def __init__(
+        self,
+        policy: AgentProtocol,
+        model_id: str = "mock-heuristic",
+        fault_rate: float = 0.0,
+        seed: int = 0,
+    ) -> None:
+        self._policy = policy
+        self.model_id = model_id
+        self.fault_rate = fault_rate
+        self._rng = random.Random(seed)
+        self._last_prefix: str = ""
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        assert state is not None and decision is not None
+        t0 = time.perf_counter()
+
+        # Measure true byte-level prefix overlap against previous call (simulates provider prefix cache)
+        tools_str = json.dumps(
+            [{"n": t.name, "d": t.description, "p": t.parameters} for t in blocks.tools],
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        full_input = blocks.static_system + "\n" + tools_str + "\n" + blocks.semi_static_context + "\n" + blocks.dynamic_prompt
+        cacheable_prefix = blocks.static_system + "\n" + tools_str + "\n" + blocks.semi_static_context
+
+        lcp = _longest_common_prefix_len(self._last_prefix, full_input)
+        cache_read = _estimate_tokens(full_input[:lcp]) if lcp >= 256 else 0
+        total_in = _estimate_tokens(full_input)
+        uncached_in = max(0, total_in - cache_read)
+        self._last_prefix = cacheable_prefix
+
+        # Optionally inject deliberate illegal call on attempt 1 to test retry loop & rule_compliance
+        if attempt == 1 and self.fault_rate > 0 and self._rng.random() < self.fault_rate:
+            return LLMResponse(
+                tool_name="pass_turn",
+                tool_args={"invalid_extra_field": True},
+                raw_text="",
+                usage=TokenUsage(
+                    input_tokens=uncached_in,
+                    cache_read_tokens=cache_read,
+                    cache_write_tokens=0,
+                    output_tokens=18,
+                ),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                model_id=self.model_id,
+                provider=self.provider,
+            )
+
+        action = self._policy.choose_action(state, decision)
+        tool_name, tool_args = _action_to_variant_b_tool(state, decision, action)
+        out_tokens = _estimate_tokens(json.dumps(tool_args)) + 12
+
+        return LLMResponse(
+            tool_name=tool_name,
+            tool_args=tool_args,
+            raw_text="",
+            usage=TokenUsage(
+                input_tokens=uncached_in,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=0,
+                output_tokens=out_tokens,
+            ),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model_id=self.model_id,
+            provider=self.provider,
+        )
+
+
+def _action_to_variant_b_tool(
+    state: AuthoritativeState,
+    decision: PendingDecision,
+    action: Any,
+) -> tuple[str, dict[str, Any]]:
+    """Map an internal ActionCommand from a bot policy to a Variant B static tool call."""
+    from tibench.engine.models import (
+        ActivateSystemAction,
+        CombatDecisionAction,
+        CommitGroundForcesAction,
+        ComponentAction,
+        EndNegotiationAction,
+        MoveShipsAction,
+        PassTurnAction,
+        ProduceUnitsAction,
+        ProposeTransactionAction,
+        RedistributeTokensAction,
+        RespondTransactionAction,
+        SendMessageAction,
+        StrategicAction,
+        TacticalAction,
+        VoteAgendaAction,
+    )
+    from tibench.harness.options import build_closed_options
+    from tibench.rules.types import StrategyCardId
+
+    # 1. Closed-option decisions map to choose_option(option_id="OPT_X")
+    # For hybrid tactical decisions, fall through to native custom tool if exact match not in OPT_0..OPT_K!
+    hybrid_kinds = {
+        "move_ships",
+        "commit_ground_forces",
+        "produce_units",
+        "combat_assign_hits",
+        "respond_transaction",
+        "negotiation_window",
+    }
+    closed = build_closed_options(state, decision)
+    if closed:
+        target_dump = action.model_dump(mode="json")
+        for opt in closed:
+            if opt.action.model_dump(mode="json") == target_dump:
+                return "choose_option", {"option_id": opt.option_id}
+        if isinstance(action, RespondTransactionAction) and action.counter_offer:
+            return "respond_transaction", {
+                "decision": "counter_offer",
+                "offer": action.offer.model_dump(mode="json") if action.offer else {},
+                "request": action.request.model_dump(mode="json") if action.request else {},
+                "non_binding_note": action.non_binding_note,
+            }
+        if decision.kind not in hybrid_kinds:
+            return "choose_option", {"option_id": closed[0].option_id}
+
+    # 2. Tactical macro translates into atomic Variant B activate_system
+    if isinstance(action, TacticalAction):
+        return "activate_system", {"system_id": action.target_system}
+    if isinstance(action, ActivateSystemAction):
+        return "activate_system", {"system_id": action.target_system}
+    if isinstance(action, MoveShipsAction):
+        return "move_ships", {"moves": [m.model_dump(mode="json") for m in action.moves]}
+    if isinstance(action, CommitGroundForcesAction):
+        return "commit_ground_forces", {"landings": [ln.model_dump(mode="json") for ln in action.landings]}
+    if isinstance(action, ProduceUnitsAction):
+        args: dict[str, Any] = {"builds": [b.model_dump(mode="json") for b in action.builds]}
+        if action.spend_planets:
+            args["spend_planets"] = list(action.spend_planets)
+        return "produce_units", args
+    if isinstance(action, StrategicAction):
+        s_args: dict[str, Any] = {"card_id": action.card_id.value}
+        p = action.params or {}
+        if action.card_id == StrategyCardId.TECHNOLOGY:
+            if p.get("tech_id"):
+                s_args["target"] = p["tech_id"]
+            if p.get("second_tech_id"):
+                s_args["extra"] = p["second_tech_id"]
+        elif action.card_id == StrategyCardId.POLITICS and p.get("new_speaker"):
+            s_args["target"] = p["new_speaker"]
+        elif action.card_id == StrategyCardId.DIPLOMACY and p.get("system_id"):
+            s_args["target"] = p["system_id"]
+        elif action.card_id == StrategyCardId.CONSTRUCTION and p.get("planet_id"):
+            s_args["target"] = p["planet_id"]
+            if p.get("structure"):
+                s_args["extra"] = p["structure"]
+        elif action.card_id == StrategyCardId.WARFARE and p.get("remove_token_system"):
+            s_args["target"] = p["remove_token_system"]
+        elif action.card_id == StrategyCardId.IMPERIAL and p.get("objective_id"):
+            s_args["target"] = p["objective_id"]
+        elif action.card_id == StrategyCardId.TRADE and p.get("free_players"):
+            s_args["target"] = p["free_players"][0]
+        return "play_strategy_card", s_args
+    if isinstance(action, ComponentAction):
+        c_args: dict[str, Any] = {"component_id": action.component_id}
+        p = action.params or {}
+        for k in ("planet_id", "system_id", "tech_id", "target"):
+            if p.get(k):
+                c_args["target"] = p[k]
+                break
+        return "play_component", c_args
+    if isinstance(action, CombatDecisionAction):
+        return "assign_combat_hits", {
+            "assign_hits": [h.model_dump(mode="json") for h in action.assign_hits],
+            "use_shields_holding": action.use_shields_holding,
+        }
+    if isinstance(action, RedistributeTokensAction):
+        return "redistribute_tokens", {
+            "tactic": action.tactic,
+            "fleet": action.fleet,
+            "strategy": action.strategy,
+        }
+    if isinstance(action, VoteAgendaAction):
+        votes = action.votes
+        if votes is None and action.outcome is not None:
+            # Sum influence of chosen exhausted_planets for auto-selection
+            votes = 0
+            for s in state.systems.values():
+                for pl_obj in s.planets:
+                    if pl_obj.planet_id in action.exhausted_planets:
+                        votes += pl_obj.influence
+        v_args: dict[str, Any] = {"outcome": action.outcome, "votes": votes or 0}
+        if action.play_imperial_rider:
+            v_args["play_imperial_rider"] = action.play_imperial_rider
+        return "vote_agenda", v_args
+    if isinstance(action, EndNegotiationAction):
+        return "choose_option", {"option_id": "OPT_0"}
+    if isinstance(action, PassTurnAction):
+        return "pass_turn", {}
+    if isinstance(action, SendMessageAction):
+        return "send_message", {
+            "channel": action.channel,
+            "recipients": [r.value for r in action.recipients],
+            "content": action.content,
+        }
+    if isinstance(action, ProposeTransactionAction):
+        return "propose_transaction", {
+            "target_player": action.target_player.value,
+            "offer": action.offer.model_dump(mode="json"),
+            "request": action.request.model_dump(mode="json"),
+            "non_binding_note": action.non_binding_note,
+        }
+    return "pass_turn", {}
+
+
+def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
+    """Create an LLMAdapter from a `<provider>:<model>` spec string."""
+    if ":" not in spec:
+        raise ValueError(f"Adapter spec must be '<provider>:<model>', got '{spec}'.")
+    provider, model_id = spec.split(":", 1)
+    provider = provider.lower().strip()
+
+    if provider == "openai":
+        return OpenAIAdapter(model_id=model_id)
+    if provider == "openrouter":
+        return OpenAIAdapter(
+            model_id=model_id,
+            api_key=os.environ.get("OPENROUTER_API_KEY"),
+            base_url="https://openrouter.ai/api/v1",
+        )
+    if provider == "ollama":
+        # Support optional `/think` or `/nothink` suffix for reasoning models like qwen3:8b
+        think_mode: bool | None = None
+        clean_model = model_id
+        if clean_model.endswith("/think"):
+            think_mode = True
+            clean_model = clean_model[: -len("/think")]
+        elif clean_model.endswith("/nothink"):
+            think_mode = False
+            clean_model = clean_model[: -len("/nothink")]
+        elif "qwen3" in clean_model.lower():
+            # Default qwen3 to think=False for fast crisp tool calls unless OLLAMA_THINK=1 or /think
+            think_mode = os.environ.get("OLLAMA_THINK", "0").lower() in ("1", "true", "yes")
+
+        # Keep 7B/8B models 100% in 8GB VRAM (6144 ctx) while giving <=4B models 8192 ctx
+        default_ctx = "8192" if any(tag in clean_model.lower() for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b")) else "6144"
+        max_toks = 1200 if think_mode is True else 350
+        return OllamaAdapter(
+            model_id=clean_model,
+            num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", default_ctx)),
+            max_tokens=max_toks,
+            think=think_mode,
+        )
+    if provider == "anthropic":
+        return AnthropicAdapter(model_id=model_id)
+    if provider in ("google", "gemini"):
+        return GeminiAdapter(model_id=model_id)
+    if provider == "vertex":
+        return GeminiAdapter(model_id=model_id, vertexai=True)
+    if provider == "mock":
+        from tibench.bots import HeuristicBot, RandomBot
+
+        if model_id == "random":
+            return MockLLMAdapter(RandomBot(seed=seed), model_id="mock-random", seed=seed)
+        if model_id == "faulty":
+            return MockLLMAdapter(HeuristicBot(seed=seed), model_id="mock-faulty", fault_rate=0.25, seed=seed)
+        return MockLLMAdapter(HeuristicBot(seed=seed), model_id="mock-heuristic", seed=seed)
+
+    raise ValueError(
+        f"Unsupported provider '{provider}'. Expected openai, openrouter, ollama, anthropic, google, vertex, or mock."
+    )

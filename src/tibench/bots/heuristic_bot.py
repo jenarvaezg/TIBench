@@ -1,0 +1,700 @@
+"""HeuristicBot strategic baseline for calibration and fast benchmarking."""
+
+from __future__ import annotations
+
+import random
+
+from tibench.bots.base import safe_fallback_action
+from tibench.engine.combat import auto_assign_hits
+from tibench.engine.map_gen import can_ship_reach, count_player_plastic, get_neighbors, hex_distance
+from tibench.engine.models import (
+    ActionCommand,
+    AuthoritativeState,
+    CombatDecisionAction,
+    CommitGroundForcesAction,
+    ComponentAction,
+    EndNegotiationAction,
+    Landing,
+    MoveShipsAction,
+    PassTurnAction,
+    PendingDecision,
+    PlayReactiveAction,
+    ProduceUnitsAction,
+    ProposeTransactionAction,
+    RedistributeTokensAction,
+    ResolveSecondaryAction,
+    RespondTransactionAction,
+    ScoreObjectiveAction,
+    SelectStrategyCardAction,
+    StrategicAction,
+    TacticalAction,
+    TradeBundle,
+    UnitBuild,
+    UnitMove,
+    VoteAgendaAction,
+)
+from tibench.engine.objectives import (
+    available_tech_specialties,
+    can_score_objective,
+    controlled_planets,
+    ready_influence,
+    ready_resources,
+)
+from tibench.rules.cards import AGENDAS, OBJECTIVES
+from tibench.rules.factions import FACTIONS
+from tibench.rules.techs import TECHNOLOGIES, can_research_tech
+from tibench.rules.types import (
+    NON_FIGHTER_SHIPS,
+    AgendaOutcomeType,
+    FactionId,
+    StrategyCardId,
+    UnitType,
+)
+from tibench.rules.units import get_unit_spec, production_cost
+
+TECH_PRIORITY: tuple[str, ...] = (
+    "gravity_drive",
+    "sarween_tools",
+    "neural_motivator",
+    "hyper_metabolism",
+    "carrier_ii",
+    "dreadnought_ii",
+    "cruiser_ii",
+    "plasma_scoring",
+    "duranium_armor",
+    "pds_ii",
+    "antimass_deflectors",
+    "graviton_laser_system",
+)
+
+
+class HeuristicBot:
+    """Goal-directed strategic baseline: expands, takes Mecatol, techs up, builds fleets, scores VPs."""
+
+    def __init__(self, seed: int = 0, name: str = "HeuristicBot") -> None:
+        self._rng = random.Random(seed)
+        self.name = name
+
+    def choose_action(self, state: AuthoritativeState, decision: PendingDecision) -> ActionCommand:
+        pid = decision.player_id
+        pl = state.players[pid]
+        kind = decision.kind
+
+        if kind == "select_strategy_card":
+            return self._pick_strategy_card(state, pid, decision.context["available_cards"])
+
+        if kind == "play_reactive":
+            opts = decision.context.get("options", [])
+            for preferred in ("direct_hit", "parley", "ceasefire", "cripple_defenses", "morale_boost", "munitions_reserves", "wrath_of_kenara", "flank_speed", "sabotage"):
+                if preferred in opts:
+                    return PlayReactiveAction(play=True, option_id=preferred)
+            return PlayReactiveAction(play=False)
+
+        if kind == "respond_transaction":
+            tx = decision.context["transaction"]
+            offer_val = tx["offer"]["trade_goods"] + tx["offer"]["commodities"] + 3 * len(tx["offer"]["promissory_notes"])
+            req_val = tx["request"]["trade_goods"] + tx["request"]["commodities"] + 3 * len(tx["request"]["promissory_notes"])
+            return RespondTransactionAction(transaction_id=tx["transaction_id"], accept=offer_val >= req_val)
+
+        if kind == "negotiation_window":
+            # Propose mutually beneficial equal commodity wash when available!
+            if pl.commodities > 0:
+                done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
+                partners = [f for f in state.players if f != pid] if pid == FactionId.HACAN else get_neighbors(state, pid)
+                for other in partners:
+                    if tuple(sorted((pid.value, other.value))) in done_pairs:
+                        continue
+                    their_c = state.players[other].commodities
+                    if their_c > 0:
+                        k = min(pl.commodities, their_c)
+                        return ProposeTransactionAction(
+                            target_player=other,
+                            offer=TradeBundle(commodities=k),
+                            request=TradeBundle(commodities=k),
+                            non_binding_note="Mutual commodity wash and non-aggression truce this round",
+                        )
+            return EndNegotiationAction()
+
+        if kind == "move_ships":
+            active_sid = (
+                decision.context.get("target_system")
+                or decision.context.get("system_id")
+                or (state.tactical.target_system if state.tactical is not None else None)
+            )
+            if active_sid is None:
+                return MoveShipsAction(moves=[])
+            return self._choose_move_ships(state, pid, active_sid)
+
+        if kind == "action_turn":
+            return self._choose_action_turn(state, pid, decision)
+
+        if kind == "combat_assign_hits":
+            sys = state.systems[decision.context["system_id"]]
+            fl = sys.space_units.get(pid)
+            if fl is None:
+                return CombatDecisionAction(assign_hits=[])
+            assign = auto_assign_hits(
+                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False)
+            )
+            use_shields = (
+                decision.context.get("can_shields_holding", False)
+                and decision.context["hits"] >= 2
+            )
+            if use_shields:
+                rem_hits = max(0, decision.context["hits"] - 2)
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, False) if rem_hits > 0 else []
+            return CombatDecisionAction(assign_hits=assign, use_shields_holding=use_shields)
+
+        if kind == "combat_retreat":
+            # Retreat only if heavily outgunned (1 ship left vs >=3 enemy ships)
+            valid = decision.context.get("valid_retreat_systems", [])
+            sys = state.systems[decision.context["system_id"]]
+            my_fl = sys.space_units.get(pid)
+            my_ships = my_fl.total_ships() if my_fl else 0
+            enemy_ships = sum(
+                fl.total_ships() for f, fl in sys.space_units.items() if f != pid
+            )
+            if valid and my_ships == 1 and enemy_ships >= 3:
+                return CombatDecisionAction(retreat_to=valid[0])
+            return CombatDecisionAction(retreat_to=None)
+
+        if kind == "commit_ground_forces":
+            return self._choose_landings(state, pid, decision.context["system_id"], decision.context["infantry_in_space"])
+
+        if kind == "produce_units":
+            docks = decision.context.get("space_docks", [])
+            if docks:
+                b = self._plan_best_build(state, pid, decision.context["system_id"], docks[0]["planet_id"])
+                if b is not None:
+                    return ProduceUnitsAction(builds=[b])
+            return ProduceUnitsAction(builds=[])
+
+        if kind == "resolve_secondary":
+            return self._choose_secondary(state, pid, StrategyCardId(decision.context["card_id"]))
+
+        if kind == "score_objective":
+            return self._choose_objectives(state, pid, decision.context["scorable_public"], decision.context["scorable_secret"])
+
+        if kind == "redistribute_tokens":
+            return self._choose_token_split(state, pid, decision.context["total_tokens"], decision.context["max_fleet"])
+
+        if kind == "vote_agenda":
+            return self._choose_agenda_vote(state, pid, decision.context)
+
+        return safe_fallback_action(state, decision)
+
+    def _pick_strategy_card(
+        self, state: AuthoritativeState, pid: FactionId, avail_strs: list[str]
+    ) -> SelectStrategyCardAction:
+        avail = [StrategyCardId(c) for c in avail_strs]
+        mec_owner = state.systems["18_mecatol"].planets[0].owner
+        can_score_pub = any(can_score_objective(state, pid, oid) for oid in state.revealed_public_objectives)
+
+        def score_card(c: StrategyCardId) -> float:
+            tg = state.strategy_card_trade_goods.get(c, 0)
+            base = tg * 1.5
+            if c == StrategyCardId.IMPERIAL:
+                if mec_owner == pid:
+                    base += 15.0
+                elif can_score_pub and state.round >= 3:
+                    base += 11.0
+                else:
+                    base += 3.0
+            elif c == StrategyCardId.TECHNOLOGY:
+                base += 10.5 if state.round <= 4 else 6.0
+            elif c == StrategyCardId.LEADERSHIP:
+                base += 9.5
+            elif c == StrategyCardId.TRADE:
+                base += 8.5 + (2.0 if pid == FactionId.HACAN else 0.0)
+            elif c == StrategyCardId.WARFARE:
+                base += 8.0 if state.round <= 2 else 6.5
+            elif c == StrategyCardId.POLITICS:
+                base += 7.0
+            elif c == StrategyCardId.DIPLOMACY:
+                base += 6.0 + (2.0 if pid == FactionId.XXCHA else 0.0)
+            elif c == StrategyCardId.CONSTRUCTION:
+                base += 5.5
+            return base + self._rng.random() * 0.1
+
+        best = max(avail, key=score_card)
+        return SelectStrategyCardAction(card_id=best)
+
+    def _choose_action_turn(
+        self, state: AuthoritativeState, pid: FactionId, decision: PendingDecision
+    ) -> ActionCommand:
+        pl = state.players[pid]
+
+        # 1. Play high-value Component Actions early
+        if pid == FactionId.SOL and pl.strategy_tokens >= 2 and controlled_planets(state, pid):
+            home_p = state.systems[FACTIONS[pid].home_system_id].planets[0]
+            if home_p.owner == pid:
+                return ComponentAction(component_id="orbital_drop", params={"planet_id": home_p.planet_id})
+        for cid in ("mining_initiative", "rise_of_a_messiah"):
+            if cid in pl.action_cards and controlled_planets(state, pid):
+                return ComponentAction(component_id=cid)
+
+        # 2. If holding Imperial and can score or hold Mecatol -> play it immediately!
+        if StrategyCardId.IMPERIAL in pl.strategy_cards and StrategyCardId.IMPERIAL not in pl.exhausted_strategy_cards:
+            mec_owner = state.systems["18_mecatol"].planets[0].owner
+            if mec_owner == pid or any(can_score_objective(state, pid, oid) for oid in state.revealed_public_objectives):
+                return self._build_strategic_action(state, pid, StrategyCardId.IMPERIAL)
+
+        # 3. Expand into unowned planets or take Mecatol Rex first if we have tactic tokens
+        if pl.tactic_tokens > 0:
+            expand_tac = self._plan_expansion_or_attack(state, pid)
+            if expand_tac is not None:
+                return expand_tac
+
+        # 4. Play unexhausted strategy cards
+        unex = [c for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards]
+        if unex:
+            return self._build_strategic_action(state, pid, unex[0])
+
+        # 5. Produce fleet at home system if we have ready resources & tactic tokens
+        if pl.tactic_tokens > 0 and (ready_resources(state, pid) + pl.trade_goods) >= 3:
+            prod_tac = self._plan_home_production(state, pid)
+            if prod_tac is not None:
+                return prod_tac
+
+        # 6. Otherwise pass
+        if not pl.has_unexhausted_strategy_card():
+            return PassTurnAction()
+        return safe_fallback_action(state, decision)
+
+    def _build_strategic_action(
+        self, state: AuthoritativeState, pid: FactionId, card: StrategyCardId
+    ) -> StrategicAction:
+        params: dict[str, object] = {}
+        if card == StrategyCardId.TECHNOLOGY:
+            best_t = self._pick_best_tech(state, pid)
+            if best_t:
+                params["tech_id"] = best_t
+        elif card == StrategyCardId.IMPERIAL:
+            scorable = [oid for oid in state.revealed_public_objectives if can_score_objective(state, pid, oid)]
+            if scorable:
+                scorable.sort(key=lambda oid: OBJECTIVES[oid].vp, reverse=True)
+                params["objective_id"] = scorable[0]
+        elif card == StrategyCardId.POLITICS:
+            params["new_speaker"] = pid.value if state.speaker != pid else next(
+                f.value for f in state.players if f != state.speaker
+            )
+        elif card == StrategyCardId.LEADERSHIP:
+            params["add_tactic"] = 2
+            params["add_strategy"] = 1
+        elif card == StrategyCardId.CONSTRUCTION:
+            mine = controlled_planets(state, pid)
+            if mine:
+                # Prefer placing a Space Dock on highest-resource planet without one
+                no_dock = [p for p in mine if p.unit_count(UnitType.SPACE_DOCK) == 0]
+                if no_dock and count_player_plastic(state, pid, UnitType.SPACE_DOCK) < 3:
+                    best_p = max(no_dock, key=lambda p: p.resources)
+                    params["planet_id"] = best_p.planet_id
+                    params["structure"] = UnitType.SPACE_DOCK.value
+                else:
+                    best_p = max(mine, key=lambda p: p.resources + p.influence)
+                    params["planet_id"] = best_p.planet_id
+                    params["structure"] = UnitType.PDS.value
+        elif card == StrategyCardId.DIPLOMACY:
+            # Protect most valuable non-Mecatol system we control
+            best_sid = None
+            best_val = -1
+            for sid, s in state.systems.items():
+                if sid == "18_mecatol":
+                    continue
+                if any(p.owner == pid for p in s.planets):
+                    val = sum(p.resources + p.influence for p in s.planets if p.owner == pid)
+                    if val > best_val:
+                        best_val = val
+                        best_sid = sid
+            if best_sid:
+                params["system_id"] = best_sid
+        return StrategicAction(card_id=card, params=params)
+
+    def _plan_expansion_or_attack(
+        self, state: AuthoritativeState, pid: FactionId
+    ) -> TacticalAction | None:
+        pl = state.players[pid]
+        techs = set(pl.technologies)
+        fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
+        can_pay_custodians = (ready_influence(state, pid) + pl.trade_goods) >= 6
+
+        best_score = 0.0
+        best_action: TacticalAction | None = None
+
+        for target_id, target_sys in state.systems.items():
+            if pid in target_sys.command_tokens:
+                continue
+            if not target_sys.planets:
+                continue
+
+            # Evaluate target system desirability
+            unowned_planets = [p for p in target_sys.planets if p.owner is None]
+            enemy_planets = [p for p in target_sys.planets if p.owner not in (None, pid)]
+            if not unowned_planets and not enemy_planets:
+                continue
+
+            is_mecatol = target_id == "18_mecatol"
+            if is_mecatol and not state.custodians_claimed and not can_pay_custodians:
+                continue
+
+            enemy_ships = sum(fl.total_ships() for f, fl in target_sys.space_units.items() if f != pid)
+            enemy_inf = sum(p.unit_count(UnitType.INFANTRY) for p in enemy_planets)
+
+            # Gather reachable ships & infantry from unlocked systems
+            existing_fl = target_sys.space_units.get(pid)
+            existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+            nf_room = max(0, fleet_lim - existing_nf)
+
+            moves: list[UnitMove] = []
+            total_sent_ships = 0
+            total_sent_inf = 0
+            gravity_used = False
+
+            for src_id, src_sys in state.systems.items():
+                if src_id == target_id or pid in src_sys.command_tokens:
+                    continue
+                fl = src_sys.space_units.get(pid)
+                if fl is None or fl.total_non_fighter_ships() == 0:
+                    continue
+
+                chosen_units: dict[UnitType, int] = {}
+                cap = 0
+                # Order: carriers/dreadnoughts/flagships first so we bring capacity + firepower
+                for utype in (UnitType.CARRIER, UnitType.DREADNOUGHT, UnitType.FLAGSHIP, UnitType.CRUISER, UnitType.DESTROYER):
+                    cnt = fl.count(utype)
+                    if cnt <= 0 or nf_room <= 0:
+                        continue
+                    spec = get_unit_spec(utype, pid, techs)
+                    ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
+                    if not ok and "gravity_drive" in techs and not gravity_used:
+                        ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move + 1)
+                        if ok_gd:
+                            ok = True
+                            cnt = 1
+                            gravity_used = True
+                    if ok:
+                        # For peaceful expansion only send 1 carrier + escort; for combat send full force
+                        want = cnt if (enemy_ships > 0 or enemy_inf > 0 or is_mecatol) else min(1, cnt)
+                        take = min(want, nf_room)
+                        if take > 0:
+                            chosen_units[utype] = take
+                            nf_room -= take
+                            cap += spec.capacity * take
+                            total_sent_ships += take
+
+                if not chosen_units:
+                    continue
+
+                pickup: dict[str, int] = {}
+                used_cap = 0
+                # Reserve infantry on home system unless needed (keep at least 1 defender on home planets)
+                for p in src_sys.planets:
+                    if p.owner == pid and used_cap < cap:
+                        avail = p.unit_count(UnitType.INFANTRY)
+                        keep = 1 if src_sys.kind == "home" else 0
+                        spare = max(0, avail - keep)
+                        if spare > 0:
+                            need_inf = max(len(unowned_planets), enemy_inf + 2) if (enemy_inf > 0 or is_mecatol) else len(unowned_planets)
+                            take_i = min(spare, cap - used_cap, max(1, need_inf))
+                            if take_i > 0:
+                                pickup[p.planet_id] = take_i
+                                used_cap += take_i
+                                total_sent_inf += take_i
+
+                # Bring fighters with remaining capacity
+                ftrs = fl.count(UnitType.FIGHTER)
+                if ftrs > 0 and used_cap < cap:
+                    take_f = min(ftrs, cap - used_cap)
+                    chosen_units[UnitType.FIGHTER] = take_f
+                    used_cap += take_f
+                    total_sent_ships += take_f
+
+                moves.append(UnitMove(from_system=src_id, units=chosen_units, pickup_infantry=pickup))
+
+            if not moves or total_sent_inf <= 0:
+                continue
+            # Avoid suicidal attacks
+            if enemy_ships > 0 and total_sent_ships < enemy_ships + 1:
+                continue
+            if enemy_inf > 0 and total_sent_inf < enemy_inf + 1:
+                continue
+
+            # Score this tactical opportunity
+            val = sum(p.resources + p.influence for p in unowned_planets) * 2.5
+            val += sum(p.resources + p.influence for p in enemy_planets) * 1.4
+            if is_mecatol:
+                val += 18.0 if not state.custodians_claimed else 12.0
+            val -= enemy_ships * 2.0 + enemy_inf * 1.2
+            val -= hex_distance(target_sys.coords, (0, 0)) * 0.3
+
+            if val > best_score:
+                best_score = val
+                landings = self._distribute_landings(target_sys.planets, pid, total_sent_inf)
+                best_action = TacticalAction(
+                    target_system=target_id,
+                    moves=moves,
+                    land_ground_forces=landings,
+                )
+
+        return best_action
+
+    def _choose_move_ships(
+        self, state: AuthoritativeState, pid: FactionId, target_id: str
+    ) -> MoveShipsAction:
+        """Select optimal ship moves & infantry pickups into an already-activated system."""
+        pl = state.players[pid]
+        techs = set(pl.technologies)
+        target_sys = state.systems[target_id]
+        fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
+        existing_fl = target_sys.space_units.get(pid)
+        existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+        nf_room = max(0, fleet_lim - existing_nf)
+
+        # If we activated our own Space Dock system purely to produce, don't pull ships away unless enemies present
+        enemy_ships = sum(fl.total_ships() for f, fl in target_sys.space_units.items() if f != pid)
+        unowned_planets = [p for p in target_sys.planets if p.owner is None]
+        enemy_planets = [p for p in target_sys.planets if p.owner not in (None, pid)]
+        if enemy_ships == 0 and not unowned_planets and not enemy_planets:
+            return MoveShipsAction(moves=[])
+
+        enemy_inf = sum(p.unit_count(UnitType.INFANTRY) for p in enemy_planets)
+        is_mecatol = target_id == "18_mecatol"
+        moves: list[UnitMove] = []
+        gravity_used = False
+        for src_id, src_sys in state.systems.items():
+            if src_id == target_id or pid in src_sys.command_tokens:
+                continue
+            fl = src_sys.space_units.get(pid)
+            if fl is None or fl.total_non_fighter_ships() == 0:
+                continue
+            chosen_units: dict[UnitType, int] = {}
+            cap = 0
+            for utype in (UnitType.CARRIER, UnitType.DREADNOUGHT, UnitType.FLAGSHIP, UnitType.CRUISER, UnitType.DESTROYER):
+                cnt = fl.count(utype)
+                if cnt <= 0 or nf_room <= 0:
+                    continue
+                spec = get_unit_spec(utype, pid, techs)
+                ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
+                if not ok and "gravity_drive" in techs and not gravity_used:
+                    ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move + 1)
+                    if ok_gd:
+                        ok = True
+                        cnt = 1
+                        gravity_used = True
+                if ok:
+                    want = cnt if (enemy_ships > 0 or enemy_inf > 0 or is_mecatol) else min(1, cnt)
+                    take = min(want, nf_room)
+                    if take > 0:
+                        chosen_units[utype] = take
+                        nf_room -= take
+                        cap += spec.capacity * take
+            if not chosen_units:
+                continue
+            pickup: dict[str, int] = {}
+            used_cap = 0
+            for p in src_sys.planets:
+                if p.owner == pid and used_cap < cap:
+                    avail = p.unit_count(UnitType.INFANTRY)
+                    keep = 1 if src_sys.kind == "home" else 0
+                    spare = max(0, avail - keep)
+                    if spare > 0:
+                        need_inf = max(len(unowned_planets), enemy_inf + 2) if (enemy_inf > 0 or is_mecatol) else max(1, len(unowned_planets))
+                        take_i = min(spare, cap - used_cap, need_inf)
+                        if take_i > 0:
+                            pickup[p.planet_id] = take_i
+                            used_cap += take_i
+            ftrs = fl.count(UnitType.FIGHTER)
+            if ftrs > 0 and used_cap < cap:
+                take_f = min(ftrs, cap - used_cap)
+                chosen_units[UnitType.FIGHTER] = take_f
+                used_cap += take_f
+            moves.append(UnitMove(from_system=src_id, units=chosen_units, pickup_infantry=pickup))
+        return MoveShipsAction(moves=moves)
+
+    def _distribute_landings(self, planets: list, pid: FactionId, total_inf: int) -> list[Landing]:
+        targets = [p for p in planets if p.owner != pid]
+        if not targets:
+            return []
+        targets.sort(key=lambda p: (p.resources + p.influence, p.planet_id), reverse=True)
+        landings: list[Landing] = []
+        rem = total_inf
+        for i, p in enumerate(targets):
+            if rem <= 0:
+                break
+            give = rem if i == len(targets) - 1 else max(1, rem // (len(targets) - i))
+            landings.append(Landing(planet_id=p.planet_id, infantry=give))
+            rem -= give
+        return landings
+
+    def _choose_landings(
+        self, state: AuthoritativeState, pid: FactionId, system_id: str, inf_in_space: int
+    ) -> CommitGroundForcesAction:
+        sys = state.systems[system_id]
+        return CommitGroundForcesAction(landings=self._distribute_landings(sys.planets, pid, inf_in_space))
+
+    def _plan_home_production(self, state: AuthoritativeState, pid: FactionId) -> TacticalAction | None:
+        # Find best unactivated system with our Space Dock
+        for sid, sys in state.systems.items():
+            if pid in sys.command_tokens:
+                continue
+            docks = [p for p in sys.planets if p.owner == pid and p.unit_count(UnitType.SPACE_DOCK) > 0]
+            if not docks:
+                continue
+            build = self._plan_best_build(state, pid, sid, docks[0].planet_id)
+            if build is not None:
+                return TacticalAction(target_system=sid, produce=[build])
+        return None
+
+    def _plan_best_build(
+        self, state: AuthoritativeState, pid: FactionId, system_id: str, planet_id: str
+    ) -> UnitBuild | None:
+        pl = state.players[pid]
+        techs = set(pl.technologies)
+        budget = ready_resources(state, pid) + pl.trade_goods
+        if budget < 2:
+            return None
+        sys = state.systems[system_id]
+        planet = sys.get_planet(planet_id)
+        if planet is None:
+            return None
+        prod_cap = planet.resources + 2
+        existing_fl = sys.space_units.get(pid)
+        existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+        fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
+        nf_room = max(0, fleet_lim - existing_nf)
+
+        builds: dict[UnitType, int] = {}
+        units_built = 0
+
+        def try_add(u: UnitType, cnt: int = 1) -> bool:
+            nonlocal units_built, nf_room
+            if units_built + cnt > prod_cap:
+                return False
+            spec = get_unit_spec(u, pid, techs)
+            if spec.plastic_limit is not None:
+                on_board = count_player_plastic(state, pid, u) + builds.get(u, 0)
+                if on_board + cnt > spec.plastic_limit:
+                    return False
+            if u in NON_FIGHTER_SHIPS and cnt > nf_room:
+                return False
+            trial = dict(builds)
+            trial[u] = trial.get(u, 0) + cnt
+            if production_cost(trial, pid, techs) > budget:
+                return False
+            builds[u] = trial[u]
+            units_built += cnt
+            if u in NON_FIGHTER_SHIPS:
+                nf_room -= cnt
+            return True
+
+        # Build Dreadnought or Carrier first, then Cruiser/Destroyer, then Infantry/Fighters
+        if count_player_plastic(state, pid, UnitType.CARRIER) < 2:
+            try_add(UnitType.CARRIER, 1)
+        try_add(UnitType.DREADNOUGHT, 1)
+        try_add(UnitType.CRUISER, 1)
+        try_add(UnitType.DESTROYER, 1)
+        if try_add(UnitType.INFANTRY, 2):
+            pass
+        try_add(UnitType.FIGHTER, 2)
+
+        if not builds:
+            return None
+        return UnitBuild(planet_id=planet_id, units=builds)
+
+    def _pick_best_tech(self, state: AuthoritativeState, pid: FactionId) -> str | None:
+        pl = state.players[pid]
+        owned = set(pl.technologies)
+        specs = available_tech_specialties(state, pid)
+        for tid in TECH_PRIORITY:
+            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR)):
+                return tid
+        for tid in TECHNOLOGIES:
+            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR)):
+                return tid
+        return None
+
+    def _choose_secondary(
+        self, state: AuthoritativeState, pid: FactionId, card: StrategyCardId
+    ) -> ResolveSecondaryAction:
+        pl = state.players[pid]
+        if card == StrategyCardId.TRADE:
+            if pl.free_trade_secondary or pid == FactionId.HACAN:
+                return ResolveSecondaryAction(card_id=card, accept=True)
+            return ResolveSecondaryAction(card_id=card, accept=False)
+
+        if card == StrategyCardId.TECHNOLOGY:
+            best_t = self._pick_best_tech(state, pid)
+            if best_t and (pid == FactionId.JOL_NAR or pl.strategy_tokens >= 1):
+                return ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": best_t})
+            return ResolveSecondaryAction(card_id=card, accept=False)
+
+        if card == StrategyCardId.LEADERSHIP:
+            inf_avail = ready_influence(state, pid)
+            if inf_avail >= 3 and pl.tactic_tokens < 4:
+                return ResolveSecondaryAction(card_id=card, accept=True, params={"tokens": min(2, inf_avail // 3)})
+            return ResolveSecondaryAction(card_id=card, accept=False)
+
+        if card == StrategyCardId.IMPERIAL and len(pl.secret_objectives) < 2 and pl.strategy_tokens >= 2:
+            return ResolveSecondaryAction(card_id=card, accept=True)
+
+        if card == StrategyCardId.DIPLOMACY and pid == FactionId.XXCHA and pl.strategy_tokens >= 2:
+            return ResolveSecondaryAction(card_id=card, accept=True)
+
+        return ResolveSecondaryAction(card_id=card, accept=False)
+
+    def _choose_objectives(
+        self, state: AuthoritativeState, pid: FactionId, pubs: list[str], secs: list[str]
+    ) -> ScoreObjectiveAction:
+        pub_pick = None
+        if pubs:
+            pubs_sorted = sorted(pubs, key=lambda oid: OBJECTIVES[oid].vp, reverse=True)
+            pub_pick = pubs_sorted[0]
+        sec_pick = secs[0] if secs else None
+        return ScoreObjectiveAction(public_objective_id=pub_pick, secret_objective_id=sec_pick)
+
+    def _choose_token_split(
+        self, state: AuthoritativeState, pid: FactionId, total: int, max_fleet: int
+    ) -> RedistributeTokensAction:
+        # Keep fleet pool at least 3-4 (or max ships in any system), 1-2 strategy tokens, rest tactic
+        max_nf = max(
+            (fl.total_non_fighter_ships() for s in state.systems.values() if (fl := s.space_units.get(pid))),
+            default=3,
+        )
+        needed_fleet = max(3, max_nf - (2 if pid == FactionId.BARONY else 0))
+        fleet = min(max_fleet, needed_fleet, total)
+        rem = total - fleet
+        strat = min(2, rem)
+        tactic = rem - strat
+        return RedistributeTokensAction(tactic=tactic, fleet=fleet, strategy=strat)
+
+    def _choose_agenda_vote(
+        self, state: AuthoritativeState, pid: FactionId, ctx: dict
+    ) -> VoteAgendaAction:
+        aid = ctx["agenda_id"]
+        adef = AGENDAS[aid]
+        outcomes = ctx["valid_outcomes"]
+        ready = [p for p in controlled_planets(state, pid) if not p.exhausted and p.influence > 0]
+        if not ready:
+            return VoteAgendaAction(outcome=None, exhausted_planets=[])
+
+        if adef.outcome_type == AgendaOutcomeType.ELECT_PLAYER:
+            target = pid.value if pid.value in outcomes else outcomes[0]
+        elif adef.outcome_type == AgendaOutcomeType.ELECT_PLANET:
+            my_pids = {p.planet_id for p in controlled_planets(state, pid)}
+            target = next((o for o in outcomes if o in my_pids), outcomes[0])
+        else:
+            # FOR_AGAINST heuristic
+            if aid in ("seed_of_an_empire",):
+                max_vp = max(p.vp for p in state.players.values())
+                target = "for" if state.players[pid].vp == max_vp else "against"
+            elif aid in ("economic_equality",):
+                target = "for" if state.players[pid].trade_goods < 5 else "against"
+            elif aid in ("mutiny", "shared_research", "incentive_program"):
+                target = "for"
+            else:
+                target = "against"
+
+        # Spend half of ready influence planets on first agenda so we keep votes for the second
+        ready.sort(key=lambda p: p.influence, reverse=True)
+        spend = [p.planet_id for p in ready[: max(1, len(ready) // 2)]]
+        return VoteAgendaAction(outcome=target, exhausted_planets=spend)

@@ -1,0 +1,314 @@
+"""Tests for Variant B AgentHarness: 15 flat tools, closed options, Turn Budget, 3-block caching & 5-match benchmark."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tibench.bots import HeuristicBot
+from tibench.engine import GameEngine, MatchLogger, SelectStrategyCardAction, replay_match
+from tibench.harness import (
+    LLMAgent,
+    LLMResponse,
+    MockLLMAdapter,
+    PromptBlocks,
+    ThreeBlockPromptBuilder,
+    TokenUsage,
+    build_closed_options,
+    compute_cost_usd,
+    get_game_tool_specs,
+    parse_tool_call,
+    run_harness_match,
+)
+from tibench.harness.adapters import _sanitize_gemini_schema, _to_anthropic_tools, _to_openai_tools
+from tibench.rules import FactionId, StrategyCardId
+
+
+def test_tool_specs_clean_dereferenced_for_all_providers() -> None:
+    specs = get_game_tool_specs()
+    assert len(specs) == 15
+
+    for spec in specs:
+        dumped = json.dumps(spec.parameters)
+        assert "$ref" not in dumped
+        assert "$defs" not in dumped
+        assert "action_type" not in spec.parameters.get("properties", {})
+
+    oai = _to_openai_tools(specs)
+    assert len(oai) == 15
+    assert oai[0]["type"] == "function"
+
+    anth = _to_anthropic_tools(specs)
+    assert len(anth) == 15
+    assert anth[-1]["cache_control"] == {"type": "ephemeral"}
+
+    for spec in specs:
+        gem_schema = _sanitize_gemini_schema(spec.parameters)
+        assert "anyOf" not in json.dumps(gem_schema)
+
+
+def test_parse_tool_call_variant_b_and_errors() -> None:
+    eng = GameEngine.create("parse_test", seed=42, num_players=4)
+    dec = eng.get_pending_decision()
+    assert dec is not None and dec.kind == "select_strategy_card"
+    opts = build_closed_options(eng.state, dec)
+    assert opts is not None and len(opts) == 8
+
+    kind, act, err = parse_tool_call(None, {}, "select_strategy_card", closed_options=opts)
+    assert kind is None and act is None and err is not None and err.error == "NO_TOOL_CALL"
+
+    kind, act, err = parse_tool_call("pass_turn", {}, "select_strategy_card", closed_options=opts)
+    assert kind is None and act is None and err is not None and err.error == "WRONG_PHASE"
+
+    kind, act, err = parse_tool_call("choose_option", {"option_id": "OPT_99"}, "select_strategy_card", closed_options=opts)
+    assert kind is None and act is None and err is not None and err.error == "INVALID_OPTION_ID"
+
+    kind, act, err = parse_tool_call("choose_option", {"option_id": "OPT_0"}, "select_strategy_card", closed_options=opts)
+    assert kind == "terminal" and err is None and isinstance(act, SelectStrategyCardAction)
+    assert act.card_id == StrategyCardId.LEADERSHIP
+
+    # Auxiliary budget check
+    kind, act, err = parse_tool_call("inspect_system", {"system_id": "18_mecatol"}, "select_strategy_card", aux_budget_remaining=1)
+    assert kind == "inspect" and err is None and act == {"system_id": "18_mecatol"}
+
+    kind, act, err = parse_tool_call("inspect_system", {"system_id": "18_mecatol"}, "select_strategy_card", aux_budget_remaining=0)
+    assert kind is None and err is not None and err.error == "TURN_BUDGET_EXHAUSTED"
+
+
+def test_three_block_prefix_stability_and_privacy() -> None:
+    eng = GameEngine.create("cache_test", seed=42, num_players=4)
+    sol_builder = ThreeBlockPromptBuilder(FactionId.SOL, eng.state)
+    hacan_builder = ThreeBlockPromptBuilder(FactionId.HACAN, eng.state)
+
+    dec1 = eng.get_pending_decision()
+    assert dec1 is not None
+    blocks_sol = sol_builder.build_blocks(eng.state, dec1)
+    blocks_hacan = hacan_builder.build_blocks(eng.state, dec1)
+
+    # Cross-player shared Block 1 + Block 2 prefix!
+    assert blocks_sol.static_prefix_hash() == blocks_hacan.static_prefix_hash()
+    assert blocks_sol.semi_static_context == blocks_hacan.semi_static_context
+
+    # Step 1: Sol picks Leadership
+    res1 = eng.step(dec1.player_id, SelectStrategyCardAction(card_id=StrategyCardId.LEADERSHIP))
+    assert res1.ok
+    sol_builder.observe_events(res1.events, eng.state)
+
+    dec2 = eng.get_pending_decision()
+    assert dec2 is not None
+    blocks2 = sol_builder.build_blocks(eng.state, dec2)
+    assert blocks2.static_prefix_hash() == blocks_sol.static_prefix_hash()
+
+    # Step 2: Block 2 grows strictly by append within Round 1!
+    res2 = eng.step(dec2.player_id, SelectStrategyCardAction(card_id=StrategyCardId.DIPLOMACY))
+    assert res2.ok
+    sol_builder.observe_events(res2.events, eng.state)
+    dec3 = eng.get_pending_decision()
+    assert dec3 is not None
+    blocks3 = sol_builder.build_blocks(eng.state, dec3)
+
+    assert blocks3.semi_static_context.startswith(blocks2.semi_static_context), (
+        "Block 2 must be strictly append-only within the same round for prefix caching!"
+    )
+
+    # Privacy check: rival drawing secret objective & action cards must NOT leak IDs
+    from tibench.engine.models import EventEnvelope
+    from tibench.rules import Phase
+
+    fake_secret_ev = EventEnvelope(
+        seq=999,
+        match_id="cache_test",
+        round=1,
+        phase=Phase.ACTION,
+        event_type="SECRET_OBJECTIVE_DRAWN",
+        actor="hacan",
+        payload={"faction": "hacan", "objective_id": "spark_a_rebellion"},
+        state_hash="sha256:0000",
+    )
+    fake_ac_ev = EventEnvelope(
+        seq=1000,
+        match_id="cache_test",
+        round=1,
+        phase=Phase.ACTION,
+        event_type="ACTION_CARD_DRAWN",
+        actor="hacan",
+        payload={"faction": "hacan", "card_ids": ["sabotage", "direct_hit"]},
+        state_hash="sha256:0001",
+    )
+    sol_builder.observe_events([fake_secret_ev, fake_ac_ev], eng.state)
+    blocks4 = sol_builder.build_blocks(eng.state, dec3)
+    assert "spark_a_rebellion" not in blocks4.semi_static_context
+    assert "sabotage" not in blocks4.semi_static_context
+    assert "direct_hit" not in blocks4.semi_static_context
+    assert "drew 1 secret objective" in blocks4.semi_static_context
+    assert "drew 2 action card(s)" in blocks4.semi_static_context
+
+
+class _ScriptedAdapter:
+    provider = "scripted"
+    model_id = "mock-heuristic"
+
+    def __init__(self, responses: list[tuple[str | None, dict[str, Any]]]) -> None:
+        self._responses = list(responses)
+        self.seen_dynamic_prompts: list[str] = []
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: Any = None,
+        decision: Any = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        self.seen_dynamic_prompts.append(blocks.dynamic_prompt)
+        tname, targs = self._responses.pop(0)
+        return LLMResponse(
+            tool_name=tname,
+            tool_args=targs,
+            raw_text="",
+            usage=TokenUsage(input_tokens=500, cache_read_tokens=2000, output_tokens=40),
+            latency_ms=12.5,
+            model_id=self.model_id,
+            provider=self.provider,
+        )
+
+
+@pytest.mark.asyncio
+async def test_turn_budget_auxiliary_tools_and_retry_recovery() -> None:
+    eng = GameEngine.create("budget_test", seed=17, num_players=4)
+    dec = eng.get_pending_decision()
+    assert dec is not None and dec.kind == "select_strategy_card"
+
+    # Auxiliary inspect_system + send_message + 1 wrong tool + recover with choose_option!
+    adapter = _ScriptedAdapter(
+        [
+            ("inspect_system", {"system_id": "18_mecatol"}),
+            ("send_message", {"channel": "public", "content": "Looking at Mecatol."}),
+            ("pass_turn", {}),  # WRONG_PHASE retry
+            ("choose_option", {"option_id": "OPT_6"}),  # Technology!
+        ]
+    )
+    agent = LLMAgent(dec.player_id, adapter, eng.state, max_retries=3, max_aux_calls_per_turn=4)
+    res, rem_budget = await agent.act(eng, dec)
+    assert res.ok
+    assert rem_budget == 2  # Used 2 of 4 aux calls
+    assert agent.metrics.inspect_calls == 1
+    assert agent.metrics.messages_sent == 1
+    assert agent.metrics.aux_calls_used == 2
+    assert agent.metrics.illegal_attempts == 1
+    assert agent.metrics.fallbacks_used == 0
+    assert "WRONG_PHASE" in adapter.seen_dynamic_prompts[3]
+    assert "18_mecatol" in adapter.seen_dynamic_prompts[1]
+
+    # Next player fails all 3 attempts -> safe fallback fires!
+    dec2 = eng.get_pending_decision()
+    assert dec2 is not None
+    adapter_fail = _ScriptedAdapter(
+        [
+            ("choose_option", {"option_id": "OPT_99"}),  # invalid option
+            (None, {}),                                  # no tool call
+            ("choose_option", {"bad_field": 1}),         # schema error
+        ]
+    )
+    agent2 = LLMAgent(dec2.player_id, adapter_fail, eng.state, max_retries=3)
+    res2, _ = await agent2.act(eng, dec2)
+    assert res2.ok
+    assert agent2.metrics.illegal_attempts == 3
+    assert agent2.metrics.fallbacks_used == 1
+    assert agent2.metrics.rule_compliance == 0.0
+    assert set(agent2.metrics.error_histogram.keys()) == {
+        "INVALID_OPTION_ID",
+        "NO_TOOL_CALL",
+        "SCHEMA_VALIDATION_ERROR",
+    }
+
+
+def test_pricing_computation() -> None:
+    usage = TokenUsage(input_tokens=100_000, cache_read_tokens=900_000, output_tokens=50_000)
+    cost = compute_cost_usd("gpt-4.1-mini", usage)
+    assert cost == pytest.approx(0.21, rel=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_five_full_harness_matches_cache_hit_and_replay(tmp_path: Path) -> None:
+    """Variant B DoD: 5 complete 6-player matches verifying >75% Cache Hit Rate, Rule Compliance, and SHA-256 replay."""
+    cache_rates: list[float] = []
+
+    for i in range(5):
+        seed = 300 + i
+        eng = GameEngine.create(f"harness_m{i}", seed=seed, num_players=6)
+        participants: dict[FactionId, LLMAgent] = {}
+        for seat, fid in enumerate(eng.state.players):
+            fault = 0.05 if seat == 0 else 0.0
+            adapter = MockLLMAdapter(
+                HeuristicBot(seed=seed * 19 + seat),
+                model_id="mock-faulty" if fault > 0 else "mock-heuristic",
+                fault_rate=fault,
+                seed=seed + seat,
+            )
+            participants[fid] = LLMAgent(fid, adapter, eng.state, max_retries=3)
+
+        log_path = tmp_path / f"harness_m{i}.jsonl"
+        with MatchLogger(log_path) as logger:
+            report = await run_harness_match(eng, participants, logger=logger)
+
+        cache_rates.append(report.mean_cache_hit_rate)
+        assert report.mean_cache_hit_rate >= 0.70, f"Cache hit rate too low: {report.mean_cache_hit_rate:.2%}"
+        assert report.mean_rule_compliance >= 0.90, f"Rule compliance too low: {report.mean_rule_compliance:.2%}"
+        assert report.total_cost_usd > 0
+
+        replayed, ev_cnt = replay_match(log_path, verify_hashes=True)
+        assert ev_cnt == report.total_events
+        assert replayed.compute_state_hash() == eng.state.compute_state_hash()
+
+    assert sum(cache_rates) / len(cache_rates) >= 0.75
+
+
+def test_every_generated_closed_option_is_100_percent_engine_legal() -> None:
+    """Exhaustive invariant: EVERY OPT_0..OPT_K across ALL decision kinds MUST return ok=True on engine.step()!"""
+    import random
+
+    from tibench.bots import HeuristicBot
+    from tibench.engine.models import ActivateSystemAction, TacticalAction
+    from tibench.rules import Phase
+
+    eng = GameEngine.create("opt_legality_audit", seed=42, num_players=4, max_rounds=4)
+    bots = {f: HeuristicBot(seed=100 + i) for i, f in enumerate(eng.state.players)}
+    tested_by_kind: dict[str, int] = {}
+
+    steps = 0
+    while eng.state.phase != Phase.GAME_OVER and steps < 350:
+        dec = eng.get_pending_decision()
+        if dec is None:
+            break
+        opts = build_closed_options(eng.state, dec)
+        if opts is not None:
+            assert len(opts) >= 1, f"Empty options for {dec.kind}"
+            for opt in opts:
+                # Clone authoritative state and verify engine accepts EVERY generated option!
+                cloned_state = eng.state.model_copy(deep=True)
+                probe = GameEngine(cloned_state, random.Random(999), hash_events=False)
+                res = probe.step(dec.player_id, opt.action)
+                assert res.ok, (
+                    f"Illegal ClosedOption generated for {dec.kind}! "
+                    f"opt={opt.option_id} ({opt.label}) -> error={res.error}"
+                )
+                tested_by_kind[dec.kind] = tested_by_kind.get(dec.kind, 0) + 1
+
+        # Advance main match using atomic tactical flow so move_ships / produce_units / combat_assign_hits trigger!
+        act = bots[dec.player_id].choose_action(eng.state, dec)
+        if isinstance(act, TacticalAction):
+            act = ActivateSystemAction(target_system=act.target_system)
+        res_main = eng.step(dec.player_id, act)
+        assert res_main.ok
+        steps += 1
+
+    # Confirm we audited options across all core decision types
+    assert tested_by_kind.get("select_strategy_card", 0) >= 8
+    assert tested_by_kind.get("move_ships", 0) >= 10
+    assert tested_by_kind.get("produce_units", 0) >= 2
+    assert tested_by_kind.get("resolve_secondary", 0) >= 4
+

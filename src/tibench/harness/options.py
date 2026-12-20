@@ -1,0 +1,1008 @@
+"""Deterministic engine-validated closed-option generator (`OPT_0 .. OPT_K`) for TI4-Bench Variant B."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from tibench.engine.combat import (
+    auto_assign_hits,
+    fleet_total_hp,
+    get_valid_retreat_systems,
+    validate_hit_assignments,
+)
+from tibench.engine.legal_domain import (
+    compute_legal_domain,
+    compute_production_domain,
+    compute_reachable_sources,
+)
+from tibench.engine.map_gen import count_player_plastic
+from tibench.engine.models import (
+    ActionCommand,
+    AuthoritativeState,
+    CombatDecisionAction,
+    CommitGroundForcesAction,
+    EndNegotiationAction,
+    HitAssignment,
+    Landing,
+    MoveShipsAction,
+    PendingDecision,
+    PlayReactiveAction,
+    ProduceUnitsAction,
+    ProposeTransactionAction,
+    ResolveSecondaryAction,
+    RespondTransactionAction,
+    ScoreObjectiveAction,
+    SelectStrategyCardAction,
+    TradeBundle,
+    UnitBuild,
+    UnitMove,
+)
+from tibench.engine.objectives import (
+    available_tech_specialties,
+    can_score_objective,
+    controlled_planets,
+    ready_influence,
+    select_planets_for_spend,
+)
+from tibench.rules.cards import OBJECTIVES, STRATEGY_CARDS
+from tibench.rules.techs import TECHNOLOGIES, can_research_tech
+from tibench.rules.types import (
+    NON_FIGHTER_SHIPS,
+    SHIP_TYPES,
+    FactionId,
+    ObjectiveStage,
+    StrategyCardId,
+    UnitType,
+)
+from tibench.rules.units import get_unit_spec, production_cost
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedOption:
+    option_id: str
+    label: str
+    action: ActionCommand
+
+
+def _canonical_action_key(action: ActionCommand) -> str:
+    return json.dumps(action.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------------------
+# Combat Hit Assignment Options (100% validated via validate_hit_assignments)
+# ---------------------------------------------------------------------------
+
+
+def _format_hit_assignments(assigns: list[HitAssignment]) -> str:
+    if not assigns:
+        return "none"
+    return ", ".join(f"{a.action} {a.count}x {a.unit_type.value}" for a in assigns)
+
+
+def _enumerate_hit_assignments(
+    state: AuthoritativeState,
+    pid: FactionId,
+    system_id: str,
+    hits: int,
+    non_fighter_only: bool,
+    limit: int = 8,
+) -> list[list[HitAssignment]]:
+    sys = state.systems[system_id]
+    fl = sys.space_units.get(pid)
+    if fl is None:
+        return [[]]
+    techs = set(state.players[pid].technologies)
+    required = min(hits, fleet_total_hp(fl, pid, techs, non_fighter_only))
+    if required <= 0:
+        return [[]]
+
+    # Start with canonical auto-assign (sustain first, cheapest ships first)
+    results: list[list[HitAssignment]] = []
+    seen: set[str] = set()
+
+    def try_add(assigns: list[HitAssignment]) -> None:
+        if len(results) >= limit:
+            return
+        ok, _ = validate_hit_assignments(fl, pid, techs, hits, assigns, non_fighter_only)
+        if not ok:
+            return
+        # Canonicalize order for deduplication
+        canon = sorted(
+            [(a.action, a.unit_type.value, a.count) for a in assigns if a.count > 0]
+        )
+        key = json.dumps(canon)
+        if key not in seen:
+            seen.add(key)
+            results.append(assigns)
+
+    try_add(auto_assign_hits(fl, pid, techs, hits, non_fighter_only))
+
+    # Build atomic hit-absorption slots ordered by priority variants:
+    # Each slot is (unit_type, action, max_count) where sustain is evaluated before destroy of same ship.
+    eligible_types = [
+        u
+        for u in sorted(fl.units.keys(), key=lambda x: x.value)
+        if u in SHIP_TYPES and fl.units[u] > 0 and (not non_fighter_only or u in NON_FIGHTER_SHIPS)
+    ]
+    slots: list[tuple[UnitType, str, int]] = []
+    for u in eligible_types:
+        spec = get_unit_spec(u, pid, techs)
+        if spec.sustain_damage:
+            undam = max(0, fl.units[u] - fl.damaged.get(u, 0))
+            if undam > 0:
+                slots.append((u, "sustain", undam))
+    for u in eligible_types:
+        slots.append((u, "destroy", fl.units[u]))
+
+    # Recursive bounded DFS to generate distinct valid hit allocations
+    def dfs(idx: int, rem: int, cur: list[HitAssignment]) -> None:
+        if len(results) >= limit:
+            return
+        if rem == 0:
+            try_add(list(cur))
+            return
+        if idx >= len(slots):
+            return
+        u, act, cap = slots[idx]
+        max_take = min(rem, cap)
+        # Try taking from max_take down to 0 so sustain/high-absorption options appear first
+        for take in range(max_take, -1, -1):
+            if take > 0:
+                cur.append(HitAssignment(unit_type=u, action=act, count=take))  # type: ignore[arg-type]
+                dfs(idx + 1, rem - take, cur)
+                cur.pop()
+            else:
+                dfs(idx + 1, rem, cur)
+            if len(results) >= limit:
+                return
+
+    dfs(0, required, [])
+    return results
+
+
+def _build_combat_assign_hits_options(
+    state: AuthoritativeState, decision: PendingDecision
+) -> list[ClosedOption]:
+    pid = decision.player_id
+    sid = decision.context["system_id"]
+    hits = int(decision.context["hits"])
+    non_fighter_only = bool(decision.context.get("non_fighter_only", False))
+    can_shields = bool(decision.context.get("can_shields_holding", False))
+
+    opts: list[ClosedOption] = []
+    allocs = _enumerate_hit_assignments(state, pid, sid, hits, non_fighter_only, limit=8)
+    for alloc in allocs:
+        opts.append(
+            ClosedOption(
+                option_id=f"OPT_{len(opts)}",
+                label=f"Assign {hits} hit(s): {_format_hit_assignments(alloc)}",
+                action=CombatDecisionAction(assign_hits=alloc, use_shields_holding=False),
+            )
+        )
+
+    if can_shields and hits >= 1:
+        rem_hits = max(0, hits - 2)
+        sh_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2)
+        for alloc in sh_allocs:
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Play Shields Holding (-2 hits), then assign {rem_hits} hit(s): {_format_hit_assignments(alloc)}",
+                    action=CombatDecisionAction(assign_hits=alloc, use_shields_holding=True),
+                )
+            )
+    return opts
+
+
+# ---------------------------------------------------------------------------
+# Move Ships Options (100% capacity, fleet supply & Gravity Drive validated)
+# ---------------------------------------------------------------------------
+
+
+def _format_move_plan(moves: list[UnitMove]) -> str:
+    if not moves:
+        return "Skip movement (move 0 ships)"
+    parts: list[str] = []
+    for mv in moves:
+        u_str = ", ".join(f"{c}x {u.value}" for u, c in sorted(mv.units.items(), key=lambda kv: kv[0].value) if c > 0)
+        p_str = ", ".join(f"{c}x inf({p})" for p, c in sorted(mv.pickup_infantry.items()) if c > 0)
+        chunk = f"[{mv.from_system}]: {u_str}"
+        if p_str:
+            chunk += f" + {p_str}"
+        parts.append(chunk)
+    return "Send " + " | ".join(parts)
+
+
+def _pack_source_move(
+    src: dict,
+    src_is_home: bool,
+    ship_order: list[str],
+    max_nf_ships: int,
+    nf_room: int,
+    gd_used: bool,
+    want_infantry: int,
+    want_fighters: bool,
+    keep_home_defender: bool,
+) -> tuple[UnitMove | None, int, bool]:
+    """Build a single 100%-legal UnitMove from `src`, returning `(move, nf_used, new_gd_used)`."""
+    rships: dict[str, dict] = src["reachable_ships"]
+    chosen_units: dict[UnitType, int] = {}
+    nf_taken = 0
+    cap = 0
+
+    for uname in ship_order:
+        if uname not in rships:
+            continue
+        if nf_taken >= max_nf_ships or nf_taken >= nf_room:
+            break
+        info = rships[uname]
+        if info["needs_gravity_drive"] and gd_used:
+            continue
+        avail = int(info["max_count"])
+        limit_here = 1 if info["needs_gravity_drive"] else avail
+        take = min(limit_here, max_nf_ships - nf_taken, nf_room - nf_taken)
+        if take <= 0:
+            continue
+        chosen_units[UnitType(uname)] = take
+        nf_taken += take
+        cap += int(info["capacity"]) * take
+        if info["needs_gravity_drive"]:
+            gd_used = True
+
+    if not chosen_units:
+        return None, 0, gd_used
+
+    # Pack carried units strictly within `cap`
+    used_cap = 0
+    pickup: dict[str, int] = {}
+
+    # 1. Pick up infantry from planets if wanted and capacity permits
+    if want_infantry > 0 and cap > 0:
+        # First carry any infantry already in space
+        inf_space = int(src.get("infantry_in_space", 0))
+        if inf_space > 0:
+            take_si = min(inf_space, want_infantry, cap - used_cap)
+            if take_si > 0:
+                chosen_units[UnitType.INFANTRY] = take_si
+                used_cap += take_si
+        # Then pick up from planets
+        for p_id, avail_inf in sorted(src.get("pickable_infantry", {}).items()):
+            if used_cap >= cap or used_cap >= want_infantry:
+                break
+            keep = 1 if (src_is_home and keep_home_defender) else 0
+            spare = max(0, int(avail_inf) - keep)
+            take_i = min(spare, cap - used_cap, want_infantry - used_cap)
+            if take_i > 0:
+                pickup[p_id] = take_i
+                used_cap += take_i
+
+    # 2. Fill remaining capacity with fighters if wanted
+    if want_fighters and used_cap < cap:
+        ftrs = int(src.get("fighters_in_space", 0))
+        take_f = min(ftrs, cap - used_cap)
+        if take_f > 0:
+            chosen_units[UnitType.FIGHTER] = take_f
+            used_cap += take_f
+
+    return (
+        UnitMove(from_system=src["from_system"], units=chosen_units, pickup_infantry=pickup),
+        nf_taken,
+        gd_used,
+    )
+
+
+def _build_move_ships_options(
+    state: AuthoritativeState, decision: PendingDecision
+) -> list[ClosedOption]:
+    assert state.tactical is not None
+    pid = decision.player_id
+    target_sid = state.tactical.target_system
+    target_sys = state.systems[target_sid]
+    reach = compute_reachable_sources(
+        state, pid, target_sid, flank_speed=state.tactical.flank_speed_active
+    )
+    nf_room = int(reach["remaining_fleet_supply_room"])
+    sources: list[dict] = reach["reachable_sources"]
+
+    opts: list[ClosedOption] = []
+    seen: set[str] = set()
+
+    def add_moves(moves: list[UnitMove]) -> None:
+        if not moves or len(opts) >= 9:
+            return
+        act = MoveShipsAction(moves=moves)
+        key = _canonical_action_key(act)
+        if key not in seen:
+            seen.add(key)
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=_format_move_plan(moves),
+                    action=act,
+                )
+            )
+
+    if nf_room <= 0 or not sources:
+        opts.append(
+            ClosedOption(
+                option_id="OPT_0",
+                label="Skip movement (move 0 ships into active system)",
+                action=MoveShipsAction(moves=[]),
+            )
+        )
+        return opts
+
+    unowned_or_enemy_planets = [p for p in target_sys.planets if p.owner != pid]
+    enemy_inf = sum(p.unit_count(UnitType.INFANTRY) for p in unowned_or_enemy_planets)
+    base_need_inf = max(len(unowned_or_enemy_planets), enemy_inf + 2) if enemy_inf > 0 else max(1, len(unowned_or_enemy_planets))
+    if not unowned_or_enemy_planets:
+        base_need_inf = 0
+
+    cap_first = ["carrier", "flagship", "dreadnought", "cruiser", "destroyer"]
+    combat_first = ["flagship", "dreadnought", "cruiser", "carrier", "destroyer"]
+    fast_first = ["cruiser", "destroyer", "dreadnought", "carrier", "flagship"]
+
+    for src in sources:
+        is_home = state.systems[src["from_system"]].kind == "home"
+
+        # 1. Clean expansion force: 1 capacity ship + needed infantry (keeping 1 home defender) + fighters
+        if base_need_inf > 0 and src["max_possible_capacity"] > 0:
+            mv, _, _ = _pack_source_move(
+                src, is_home, cap_first, max_nf_ships=1, nf_room=nf_room,
+                gd_used=False, want_infantry=base_need_inf, want_fighters=True, keep_home_defender=True,
+            )
+            if mv is not None:
+                add_moves([mv])
+
+        # 2. Escorted expansion / raiding force: up to 2 ships (carrier + combat escort)
+        if nf_room >= 2 and src["max_possible_capacity"] > 0:
+            mv, _, _ = _pack_source_move(
+                src, is_home, ["carrier", "dreadnought", "cruiser", "flagship", "destroyer"],
+                max_nf_ships=2, nf_room=nf_room, gd_used=False,
+                want_infantry=max(base_need_inf, 2) if target_sys.planets else 0,
+                want_fighters=True, keep_home_defender=True,
+            )
+            if mv is not None:
+                add_moves([mv])
+
+        # 3. Full reachable fleet from this source (all-in, including full infantry if invading)
+        mv_full, _, _ = _pack_source_move(
+            src, is_home, combat_first, max_nf_ships=nf_room, nf_room=nf_room,
+            gd_used=False, want_infantry=99 if unowned_or_enemy_planets else 0,
+            want_fighters=True, keep_home_defender=False,
+        )
+        if mv_full is not None:
+            add_moves([mv_full])
+
+        # 4. Fast scout / single combat ship (1 ship, no infantry pickup)
+        mv_scout, _, _ = _pack_source_move(
+            src, is_home, fast_first, max_nf_ships=1, nf_room=nf_room,
+            gd_used=False, want_infantry=0, want_fighters=True, keep_home_defender=True,
+        )
+        if mv_scout is not None:
+            add_moves([mv_scout])
+
+    # 5. Combined multi-source assault if >= 2 reachable sources exist
+    if len(sources) >= 2:
+        rem_room = nf_room
+        gd_used = False
+        combined: list[UnitMove] = []
+        for src in sources:
+            if rem_room <= 0:
+                break
+            is_home = state.systems[src["from_system"]].kind == "home"
+            mv, used_nf, gd_used = _pack_source_move(
+                src, is_home, combat_first, max_nf_ships=rem_room, nf_room=rem_room,
+                gd_used=gd_used, want_infantry=99 if unowned_or_enemy_planets else 0,
+                want_fighters=True, keep_home_defender=True,
+            )
+            if mv is not None:
+                combined.append(mv)
+                rem_room -= used_nf
+        if len(combined) >= 2:
+            add_moves(combined)
+
+    # Always append Skip movement LAST (eliminates OPT_0 positional bias on tactical activations!)
+    opts.append(
+        ClosedOption(
+            option_id=f"OPT_{len(opts)}",
+            label="Skip movement (move 0 ships — e.g. only producing at Space Dock here)",
+            action=MoveShipsAction(moves=[]),
+        )
+    )
+    return opts
+
+
+# ---------------------------------------------------------------------------
+# Commit Ground Forces Options (100% validated planet IDs & Custodians check)
+# ---------------------------------------------------------------------------
+
+
+def _build_commit_ground_forces_options(
+    state: AuthoritativeState, decision: PendingDecision
+) -> list[ClosedOption]:
+    pid = decision.player_id
+    pl = state.players[pid]
+    sid = decision.context["system_id"]
+    sys = state.systems[sid]
+    fl = sys.space_units.get(pid)
+    inf_space = fl.count(UnitType.INFANTRY) if fl else 0
+
+    opts: list[ClosedOption] = []
+    if inf_space <= 0:
+        return [
+            ClosedOption(
+                option_id="OPT_0",
+                label="Land 0 infantry (keep infantry in space)",
+                action=CommitGroundForcesAction(landings=[]),
+            )
+        ]
+
+    can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
+    landable = [
+        p
+        for p in sys.planets
+        if not (p.planet_id == "mecatol_rex" and not state.custodians_claimed and not can_pay_cust)
+    ]
+    if not landable:
+        return [
+            ClosedOption(
+                option_id="OPT_0",
+                label="Land 0 infantry (keep infantry in space)",
+                action=CommitGroundForcesAction(landings=[]),
+            )
+        ]
+
+    seen: set[str] = set()
+
+    def add_landings(landings: list[Landing], label: str) -> None:
+        if not landings or len(opts) >= 7:
+            return
+        act = CommitGroundForcesAction(landings=landings)
+        key = _canonical_action_key(act)
+        if key not in seen:
+            seen.add(key)
+            opts.append(ClosedOption(option_id=f"OPT_{len(opts)}", label=label, action=act))
+
+    # 1. Balanced split across unowned/enemy landable planets (if >=2 targets and >=2 infantry)
+    targets = [p for p in landable if p.owner != pid]
+    if len(targets) >= 2 and inf_space >= 2:
+        targets_sorted = sorted(targets, key=lambda p: (p.resources + p.influence, p.planet_id), reverse=True)
+        rem = inf_space
+        split: list[Landing] = []
+        for i, p in enumerate(targets_sorted):
+            if rem <= 0:
+                break
+            give = rem if i == len(targets_sorted) - 1 else max(1, rem // (len(targets_sorted) - i))
+            split.append(Landing(planet_id=p.planet_id, infantry=give))
+            rem -= give
+        lbl = "Split landing: " + ", ".join(f"{ln.infantry}x -> {ln.planet_id}" for ln in split)
+        add_landings(split, lbl)
+
+    # 2. All infantry onto each landable planet
+    for p in sorted(landable, key=lambda x: (x.owner != pid, x.resources + x.influence), reverse=True):
+        own_tag = "neutral" if p.owner is None else ("yours" if p.owner == pid else f"enemy:{p.owner.value}")
+        add_landings(
+            [Landing(planet_id=p.planet_id, infantry=inf_space)],
+            f"Land all {inf_space}x infantry on {p.planet_id} ({p.resources}R/{p.influence}I, {own_tag})",
+        )
+
+    opts.append(
+        ClosedOption(
+            option_id=f"OPT_{len(opts)}",
+            label="Land 0 infantry (keep infantry in space)",
+            action=CommitGroundForcesAction(landings=[]),
+        )
+    )
+    return opts
+
+
+# ---------------------------------------------------------------------------
+# Produce Units Options (100% budget, plastic, prod-cap & fleet-supply validated)
+# ---------------------------------------------------------------------------
+
+
+def _build_validated_unit_package(
+    state: AuthoritativeState,
+    pid: FactionId,
+    planet_id: str,
+    prod_cap: int,
+    nf_room: int,
+    techs: set[str],
+    wishlist: list[tuple[UnitType, int]],
+) -> tuple[UnitBuild | None, int]:
+    """Greedily fill a Space Dock build strictly respecting cost, plastic, prod_cap, and fleet supply."""
+    builds: dict[UnitType, int] = {}
+    units_built = 0
+    rem_nf = nf_room
+    final_cost = 0
+
+    for utype, cnt in wishlist:
+        if cnt <= 0 or units_built + cnt > prod_cap:
+            continue
+        spec = get_unit_spec(utype, pid, techs)
+        if spec.plastic_limit is not None:
+            on_board = count_player_plastic(state, pid, utype) + builds.get(utype, 0)
+            if on_board + cnt > spec.plastic_limit:
+                continue
+        if utype in NON_FIGHTER_SHIPS and cnt > rem_nf:
+            continue
+        trial = dict(builds)
+        trial[utype] = trial.get(utype, 0) + cnt
+        cost = production_cost(trial, pid, techs)
+        if cost > 0 and select_planets_for_spend(state, pid, cost, "resources") is None:
+            continue
+        builds[utype] = trial[utype]
+        units_built += cnt
+        final_cost = cost
+        if utype in NON_FIGHTER_SHIPS:
+            rem_nf -= cnt
+
+    if not builds:
+        return None, 0
+    return UnitBuild(planet_id=planet_id, units=builds), final_cost
+
+
+def _build_produce_units_options(
+    state: AuthoritativeState, decision: PendingDecision
+) -> list[ClosedOption]:
+    pid = decision.player_id
+    sid = decision.context["system_id"]
+    dom = compute_production_domain(state, pid, sid)
+    docks = dom.get("space_docks", [])
+    nf_room = int(dom.get("remaining_fleet_supply_room", 0))
+    techs = set(state.players[pid].technologies)
+
+    opts: list[ClosedOption] = []
+    if not docks:
+        return [
+            ClosedOption(
+                option_id="OPT_0",
+                label="Skip production (build nothing)",
+                action=ProduceUnitsAction(builds=[]),
+            )
+        ]
+
+    # Pick highest production-limit Space Dock in system
+    best_dock = max(docks, key=lambda d: int(d["production_limit"]))
+    dock_pid = str(best_dock["planet_id"])
+    prod_cap = int(best_dock["production_limit"])
+
+    seen: set[str] = set()
+
+    templates: list[tuple[str, list[tuple[UnitType, int]]]] = [
+        (
+            "Balanced Fleet",
+            [
+                (UnitType.CARRIER, 1) if count_player_plastic(state, pid, UnitType.CARRIER) < 2 else (UnitType.DREADNOUGHT, 1),
+                (UnitType.DREADNOUGHT, 1),
+                (UnitType.CRUISER, 1),
+                (UnitType.DESTROYER, 1),
+                (UnitType.INFANTRY, 2),
+                (UnitType.FIGHTER, 2),
+            ],
+        ),
+        (
+            "Expansion Wave",
+            [
+                (UnitType.CARRIER, 1),
+                (UnitType.INFANTRY, 2),
+                (UnitType.FIGHTER, 2),
+                (UnitType.INFANTRY, 2),
+            ],
+        ),
+        (
+            "Capital Ship",
+            [
+                (UnitType.FLAGSHIP, 1),
+                (UnitType.DREADNOUGHT, 1),
+                (UnitType.FIGHTER, 2),
+                (UnitType.INFANTRY, 2),
+            ],
+        ),
+        (
+            "Fast Skirmishers",
+            [
+                (UnitType.CRUISER, 1),
+                (UnitType.CRUISER, 1),
+                (UnitType.DESTROYER, 1),
+                (UnitType.DESTROYER, 1),
+                (UnitType.INFANTRY, 2),
+            ],
+        ),
+        (
+            "Ground & Fighter Screen",
+            [
+                (UnitType.INFANTRY, 2),
+                (UnitType.FIGHTER, 2),
+                (UnitType.INFANTRY, 2),
+                (UnitType.FIGHTER, 2),
+            ],
+        ),
+    ]
+
+    for tag, wishlist in templates:
+        if len(opts) >= 7:
+            break
+        pkg, cost = _build_validated_unit_package(state, pid, dock_pid, prod_cap, nf_room, techs, wishlist)
+        if pkg is None:
+            continue
+        act = ProduceUnitsAction(builds=[pkg])
+        key = _canonical_action_key(act)
+        if key not in seen:
+            seen.add(key)
+            u_str = ", ".join(f"{c}x {u.value}" for u, c in sorted(pkg.units.items(), key=lambda kv: kv[0].value))
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"{tag} on {dock_pid} (cost {cost} res): {u_str}",
+                    action=act,
+                )
+            )
+
+    opts.append(
+        ClosedOption(
+            option_id=f"OPT_{len(opts)}",
+            label="Skip production (build nothing)",
+            action=ProduceUnitsAction(builds=[]),
+        )
+    )
+    return opts
+
+
+# ---------------------------------------------------------------------------
+# Main Closed-Option Dispatcher
+# ---------------------------------------------------------------------------
+
+
+def build_closed_options(
+    state: AuthoritativeState,
+    decision: PendingDecision,
+) -> list[ClosedOption] | None:
+    """Return a guaranteed-legal list of ClosedOptions for closed/hybrid decisions, else None."""
+    pid = decision.player_id
+    pl = state.players[pid]
+    kind = decision.kind
+
+    if kind == "select_strategy_card":
+        taken = {c for p in state.players.values() for c in p.strategy_cards}
+        disgraced = state.strategy_disgraced_card.get(pid)
+        opts: list[ClosedOption] = []
+        for c in StrategyCardId:
+            if c in taken or c == disgraced:
+                continue
+            tg = state.strategy_card_trade_goods.get(c, 0)
+            sc = STRATEGY_CARDS[c]
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Pick {c.value} (init {sc.initiative}" + (f", +{tg} TG" if tg else "") + ")",
+                    action=SelectStrategyCardAction(card_id=c),
+                )
+            )
+        return opts
+
+    if kind == "play_reactive":
+        opts = [
+            ClosedOption(
+                option_id="OPT_0",
+                label="Pass (do not play any reactive card/ability)",
+                action=PlayReactiveAction(play=False),
+            )
+        ]
+        wctx = decision.context.get("window_context", {})
+        for opt_name in decision.context.get("options", []):
+            if opt_name == "bribery":
+                for amt in sorted({1, min(2, pl.trade_goods), pl.trade_goods}):
+                    if amt <= 0:
+                        continue
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Bribery spending {amt} TG for +{amt} votes",
+                            action=PlayReactiveAction(play=True, option_id="bribery", params={"trade_goods": amt}),
+                        )
+                    )
+            elif opt_name == "cripple_defenses":
+                for pds_pid in wctx.get("pds_planets", []):
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Cripple Defenses to destroy all PDS on {pds_pid}",
+                            action=PlayReactiveAction(play=True, option_id="cripple_defenses", params={"planet_id": pds_pid}),
+                        )
+                    )
+            elif opt_name == "skilled_retreat":
+                sid = wctx.get("system_id")
+                for dest in (get_valid_retreat_systems(state, pid, sid) if sid else []):
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Skilled Retreat immediately to [{dest}]",
+                            action=PlayReactiveAction(play=True, option_id="skilled_retreat", params={"retreat_to": dest}),
+                        )
+                    )
+            else:
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play {opt_name}",
+                        action=PlayReactiveAction(play=True, option_id=opt_name),
+                    )
+                )
+        return opts
+
+    if kind == "resolve_secondary":
+        card = StrategyCardId(decision.context["card_id"])
+        opts = [
+            ClosedOption(
+                option_id="OPT_0",
+                label=f"Decline {card.value} secondary",
+                action=ResolveSecondaryAction(card_id=card, accept=False),
+            )
+        ]
+        if card == StrategyCardId.LEADERSHIP:
+            max_inf = ready_influence(state, pid) + pl.trade_goods
+            max_tok = min(3, max_inf // 3)
+            for k in range(1, max_tok + 1):
+                if select_planets_for_spend(state, pid, k * 3, "influence") is not None:
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Accept Leadership secondary: spend {k * 3} influence for +{k} tactic token(s)",
+                            action=ResolveSecondaryAction(card_id=card, accept=True, params={"tokens": k}),
+                        )
+                    )
+        elif card == StrategyCardId.TECHNOLOGY:
+            owned = set(pl.technologies)
+            specs = available_tech_specialties(state, pid)
+            elig = [
+                tid
+                for tid in TECHNOLOGIES
+                if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+            ]
+            cost_lbl = "FREE (Jol-Nar Brilliant)" if pid == FactionId.JOL_NAR else "1 strat token + 4 res"
+            for tid in elig:
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Accept Technology secondary ({cost_lbl}): research {tid}",
+                        action=ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": tid}),
+                    )
+                )
+        elif card == StrategyCardId.CONSTRUCTION:
+            mine = controlled_planets(state, pid)
+            for p in sorted(mine, key=lambda x: x.resources, reverse=True)[:3]:
+                if p.unit_count(UnitType.SPACE_DOCK) == 0:
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Accept Construction secondary (1 strat token): build Space Dock on {p.planet_id}",
+                            action=ResolveSecondaryAction(
+                                card_id=card, accept=True, params={"planet_id": p.planet_id, "structure": "space_dock"}
+                            ),
+                        )
+                    )
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Accept Construction secondary (1 strat token): build PDS on {p.planet_id}",
+                        action=ResolveSecondaryAction(
+                            card_id=card, accept=True, params={"planet_id": p.planet_id, "structure": "pds"}
+                        ),
+                    )
+                )
+        elif card == StrategyCardId.WARFARE:
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label="Accept Warfare secondary (1 strat token): skip build",
+                    action=ResolveSecondaryAction(card_id=card, accept=True),
+                )
+            )
+        else:
+            free_note = (
+                " (FREE)"
+                if (card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN))
+                else " (1 strat token)"
+            )
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Accept {card.value} secondary{free_note}",
+                    action=ResolveSecondaryAction(card_id=card, accept=True),
+                )
+            )
+        return opts
+
+    if kind == "score_objective":
+        pubs = [oid for oid in state.revealed_public_objectives if can_score_objective(state, pid, oid)]
+        secs = [
+            oid
+            for oid in pl.secret_objectives
+            if OBJECTIVES[oid].stage == ObjectiveStage.SECRET_STATUS and can_score_objective(state, pid, oid)
+        ]
+        opts = [
+            ClosedOption(
+                option_id="OPT_0",
+                label="Score nothing this Status Phase",
+                action=ScoreObjectiveAction(),
+            )
+        ]
+        for pub in pubs:
+            o = OBJECTIVES[pub]
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Score Public [{pub}] (+{o.vp} VP): {o.description}",
+                    action=ScoreObjectiveAction(public_objective_id=pub),
+                )
+            )
+        for sec in secs:
+            o = OBJECTIVES[sec]
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Score Secret [{sec}] (+{o.vp} VP): {o.description}",
+                    action=ScoreObjectiveAction(secret_objective_id=sec),
+                )
+            )
+        for pub in pubs:
+            for sec in secs:
+                tot_vp = OBJECTIVES[pub].vp + OBJECTIVES[sec].vp
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Score BOTH Public [{pub}] + Secret [{sec}] (+{tot_vp} VP)",
+                        action=ScoreObjectiveAction(public_objective_id=pub, secret_objective_id=sec),
+                    )
+                )
+        return opts
+
+    if kind == "combat_retreat":
+        sid = decision.context["system_id"]
+        valid = get_valid_retreat_systems(state, pid, sid)
+        opts = [
+            ClosedOption(
+                option_id="OPT_0",
+                label="Stay and fight next combat round",
+                action=CombatDecisionAction(retreat_to=None),
+            )
+        ]
+        for dest in valid:
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Retreat all ships to [{dest}]",
+                    action=CombatDecisionAction(retreat_to=dest),
+                )
+            )
+        return opts
+
+    if kind == "respond_transaction":
+        tx = decision.context["transaction"]
+        tx_id = tx["transaction_id"]
+        return [
+            ClosedOption(
+                option_id="OPT_0",
+                label=f"Decline transaction from {tx['proposer']}",
+                action=RespondTransactionAction(transaction_id=tx_id, accept=False),
+            ),
+            ClosedOption(
+                option_id="OPT_1",
+                label=f"Accept transaction from {tx['proposer']}",
+                action=RespondTransactionAction(transaction_id=tx_id, accept=True),
+            ),
+        ]
+
+    if kind == "combat_assign_hits":
+        return _build_combat_assign_hits_options(state, decision)
+
+    if kind == "move_ships":
+        return _build_move_ships_options(state, decision)
+
+    if kind == "commit_ground_forces":
+        return _build_commit_ground_forces_options(state, decision)
+
+    if kind == "produce_units":
+        return _build_produce_units_options(state, decision)
+
+    if kind == "negotiation_window":
+        return _build_negotiation_window_options(state, decision)
+
+    return None
+
+
+def _build_negotiation_window_options(
+    state: AuthoritativeState, decision: PendingDecision
+) -> list[ClosedOption]:
+    """Build guaranteed-legal quick-deal options plus OPT_0 (stay silent / finish negotiation)."""
+    pid = decision.player_id
+    pl = state.players[pid]
+    dom = compute_legal_domain(state, decision)
+    reason = str(dom.get("reason", "diplomacy"))
+    partners: list[dict] = dom.get("eligible_transaction_partners", [])
+
+    opts: list[ClosedOption] = [
+        ClosedOption(
+            option_id="OPT_0",
+            label="Finish negotiation / Stay silent (proceed with game)",
+            action=EndNegotiationAction(),
+        )
+    ]
+    seen: set[str] = {_canonical_action_key(opts[0].action)}
+
+    def add_deal(target_str: str, offer: TradeBundle, request: TradeBundle, note: str, label: str) -> None:
+        if len(opts) >= 6:
+            return
+        act = ProposeTransactionAction(
+            target_player=FactionId(target_str),
+            offer=offer,
+            request=request,
+            non_binding_note=note,
+        )
+        key = _canonical_action_key(act)
+        if key not in seen:
+            seen.add(key)
+            opts.append(ClosedOption(option_id=f"OPT_{len(opts)}", label=label, action=act))
+
+    # 1. Mutual commodity washes (highest-value win-win TI4 trade: both sides convert worthless commodities into TG!)
+    for p_info in partners:
+        t_str = p_info["faction"]
+        t_comm = int(p_info["commodities"])
+        if pl.commodities > 0 and t_comm > 0:
+            k = min(pl.commodities, t_comm)
+            add_deal(
+                t_str,
+                TradeBundle(commodities=k),
+                TradeBundle(commodities=k),
+                "Mutual commodity wash and non-aggression truce this round",
+                f"Propose {k}-for-{k} commodity wash with {t_str} (both gain +{k} TG + truce)",
+            )
+
+    # 2. Sell commodities for TG (or buy commodities with TG)
+    for p_info in partners:
+        t_str = p_info["faction"]
+        t_tg = int(p_info["trade_goods"])
+        t_comm = int(p_info["commodities"])
+        if pl.commodities >= 2 and t_tg >= 1:
+            k = min(pl.commodities, t_tg + 1)
+            ask_tg = max(1, k - 1)
+            add_deal(
+                t_str,
+                TradeBundle(commodities=k),
+                TradeBundle(trade_goods=ask_tg),
+                "Trade commodities for TG and peace this round",
+                f"Propose selling {k} commodities to {t_str} for {ask_tg} TG",
+            )
+        elif pl.trade_goods >= 1 and t_comm >= 2:
+            take_c = min(t_comm, pl.trade_goods + 1)
+            give_tg = max(1, take_c - 1)
+            add_deal(
+                t_str,
+                TradeBundle(trade_goods=give_tg),
+                TradeBundle(commodities=take_c),
+                "Wash your commodities for TG and truce this round",
+                f"Propose giving {give_tg} TG to {t_str} for {take_c} commodities",
+            )
+
+    # 3. Non-aggression / Agenda vote pact (1 TG for 1 TG symbolic binding handshake + non-binding promise)
+    if reason in ("agenda_debate", "round_diplomacy") and pl.trade_goods >= 1:
+        for p_info in partners:
+            t_str = p_info["faction"]
+            if int(p_info["trade_goods"]) >= 1:
+                note = (
+                    f"Vote together on agenda {dom.get('agenda_id')}"
+                    if reason == "agenda_debate"
+                    else "Non-aggression truce: will not attack each other this round"
+                )
+                lbl = (
+                    f"Propose 1-for-1 TG agenda vote pact with {t_str}"
+                    if reason == "agenda_debate"
+                    else f"Propose 1-for-1 TG non-aggression truce with {t_str}"
+                )
+                add_deal(t_str, TradeBundle(trade_goods=1), TradeBundle(trade_goods=1), note, lbl)
+                break
+
+    return opts
