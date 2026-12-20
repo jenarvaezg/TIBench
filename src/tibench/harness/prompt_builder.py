@@ -339,11 +339,15 @@ def _decision_call_guide(
             )
         elif k == "respond_transaction":
             tx = decision.context["transaction"]
+            lines.append(
+                "TRADE GUARDRAIL: NEVER give away Trade Goods, Action Cards, or Support for the Throne (+1 VP!) for 0 in return unless stopping the VP leader."
+            )
             if tx.get("counter_count", 0) < 1:
                 lines.append(
-                    f"OR make 1 counter-offer via `respond_transaction` strictly within balances (must include `decision: 'counter_offer'` and >=1 item): "
-                    f"you have {legal_domain.get('your_trade_goods', 0)} TG / {legal_domain.get('your_commodities', 0)} Comm; "
-                    f"{legal_domain.get('partner_faction')} has {legal_domain.get('partner_trade_goods', 0)} TG / {legal_domain.get('partner_commodities', 0)} Comm; "
+                    f'OR send 1 non-empty counter-offer via `respond_transaction({{"decision": "counter_offer", "offer": {{"commodities": 1}}, "request": {{"trade_goods": 1}}}})` '
+                    f"(MUST include `decision`, do NOT include `target_player`!). Balances: "
+                    f"you={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm; "
+                    f"{legal_domain.get('partner_faction')}={legal_domain.get('partner_trade_goods', 0)}TG/{legal_domain.get('partner_commodities', 0)}Cm; "
                     f"action_cards allowed={legal_domain.get('can_trade_action_cards', False)}."
                 )
         elif k == "move_ships":
@@ -696,6 +700,7 @@ class ThreeBlockPromptBuilder:
                 "you_scored": you_scored,
             }
             if not you_scored:
+                entry["prog"] = o.get("progress", "")
                 entry["desc"] = o["description"]
             if scored_by:
                 entry["scored_by"] = scored_by

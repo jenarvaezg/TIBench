@@ -144,6 +144,19 @@ class LLMAgent:
                     retry_errors = []
                     continue
 
+            elif parse_err is None and call_kind == "lookup_rule":
+                from tibench.rules.rulebook import lookup_rule
+
+                assert isinstance(payload, dict)
+                info = lookup_rule(payload["query"])
+                budget -= 1
+                self.metrics.aux_calls_used += 1
+                aux_results.append({"tool": "lookup_rule", "result": info})
+                self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
+                consecutive_errors = 0
+                retry_errors = []
+                continue
+
             elif parse_err is None and call_kind in ("aux_action", "terminal"):
                 assert payload is not None
                 step_result = engine.step(self.faction, payload)  # type: ignore[arg-type]

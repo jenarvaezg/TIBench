@@ -9,6 +9,7 @@ from tibench.engine.models import AuthoritativeState, PendingDecision
 from tibench.engine.objectives import (
     can_score_objective,
     controlled_planets,
+    objective_progress_str,
     ready_influence,
     ready_resources,
 )
@@ -37,6 +38,7 @@ def build_player_view(
                 "stage": odef.stage.value,
                 "vp": odef.vp,
                 "description": odef.description,
+                "progress": objective_progress_str(state, faction, oid),
                 "scorable_now": can_score_objective(state, faction, oid)
                 if odef.stage == ObjectiveStage.SECRET_STATUS
                 else False,
@@ -55,6 +57,7 @@ def build_player_view(
                 "vp": odef.vp,
                 "description": odef.description,
                 "scored_by": scored_by,
+                "progress": objective_progress_str(state, faction, oid),
                 "scorable_now_by_you": can_score_objective(state, faction, oid),
             }
         )

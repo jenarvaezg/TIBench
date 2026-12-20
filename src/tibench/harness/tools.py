@@ -42,6 +42,11 @@ class InspectSystemArgs(BaseModel):
     system_id: str
 
 
+class LookupRuleArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=100)
+
+
 class SendMessageArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     channel: Literal["public", "private"] = "public"
@@ -135,13 +140,17 @@ class ToolSpec:
     parameters: dict[str, Any]
 
 
-AUXILIARY_TOOLS: frozenset[str] = frozenset({"inspect_system", "send_message", "propose_transaction"})
+AUXILIARY_TOOLS: frozenset[str] = frozenset({"inspect_system", "lookup_rule", "send_message", "propose_transaction"})
 
 TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
-    # 3 Auxiliary tools (consume turn budget, do not end turn)
+    # 4 Auxiliary tools (consume turn budget, do not end turn)
     "inspect_system": (
         InspectSystemArgs,
         "AUXILIARY (uses 1 budget): Inspect full details of one system (planets, units, tokens, and which of your ships can reach it).",
+    ),
+    "lookup_rule": (
+        LookupRuleArgs,
+        "AUXILIARY (uses 1 budget): Deterministic lookup for any TI4 rule, faction, unit, tech, action card, objective, agenda, or promissory note.",
     ),
     "send_message": (
         SendMessageArgs,
@@ -203,7 +212,7 @@ TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
 }
 
 ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
-    "select_strategy_card": ("choose_option", "inspect_system", "send_message"),
+    "select_strategy_card": ("choose_option", "inspect_system", "lookup_rule", "send_message"),
     "play_reactive": ("choose_option",),
     "resolve_secondary": ("choose_option",),
     "score_objective": ("choose_option",),
@@ -216,15 +225,16 @@ ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
         "play_component",
         "pass_turn",
         "inspect_system",
+        "lookup_rule",
         "send_message",
         "propose_transaction",
     ),
-    "move_ships": ("choose_option", "move_ships", "inspect_system"),
+    "move_ships": ("choose_option", "move_ships", "inspect_system", "lookup_rule"),
     "commit_ground_forces": ("choose_option", "commit_ground_forces"),
-    "produce_units": ("choose_option", "produce_units"),
+    "produce_units": ("choose_option", "produce_units", "lookup_rule"),
     "combat_assign_hits": ("choose_option", "assign_combat_hits"),
     "redistribute_tokens": ("redistribute_tokens",),
-    "vote_agenda": ("vote_agenda", "inspect_system", "send_message", "propose_transaction"),
+    "vote_agenda": ("vote_agenda", "inspect_system", "lookup_rule", "send_message", "propose_transaction"),
 }
 
 
@@ -380,6 +390,8 @@ def parse_tool_call(
     # Auxiliary tools
     if isinstance(parsed, InspectSystemArgs):
         return "inspect", {"system_id": parsed.system_id}, None
+    if isinstance(parsed, LookupRuleArgs):
+        return "lookup_rule", {"query": parsed.query}, None
     if isinstance(parsed, SendMessageArgs):
         return (
             "aux_action",

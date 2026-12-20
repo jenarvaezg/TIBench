@@ -29,7 +29,7 @@ from tibench.rules import FactionId, StrategyCardId
 
 def test_tool_specs_clean_dereferenced_for_all_providers() -> None:
     specs = get_game_tool_specs()
-    assert len(specs) == 15
+    assert len(specs) == 16
 
     for spec in specs:
         dumped = json.dumps(spec.parameters)
@@ -38,11 +38,11 @@ def test_tool_specs_clean_dereferenced_for_all_providers() -> None:
         assert "action_type" not in spec.parameters.get("properties", {})
 
     oai = _to_openai_tools(specs)
-    assert len(oai) == 15
+    assert len(oai) == 16
     assert oai[0]["type"] == "function"
 
     anth = _to_anthropic_tools(specs)
-    assert len(anth) == 15
+    assert len(anth) == 16
     assert anth[-1]["cache_control"] == {"type": "ephemeral"}
 
     for spec in specs:
@@ -519,6 +519,25 @@ def test_pricing_and_tournament_cost_estimator() -> None:
     assert bare_by["claude-haiku-4-5"].est_cost_usd > 0
     assert bare_by["custom-test-model"].est_cost_usd > 0
     assert bare_by["random"].est_cost_usd == 0.0
+
+
+def test_lookup_rule_and_objective_progress_in_prompt() -> None:
+    from tibench.rules.rulebook import lookup_rule
+
+    res = lookup_rule("bombardment")
+    assert res["matches"] and "Planetary Shield" in res["matches"][0]["summary"]
+    res_f = lookup_rule("jol_nar")
+    assert res_f["matches"] and res_f["matches"][0]["id"] == "jol_nar"
+
+    kind, payload, err = parse_tool_call("lookup_rule", {"query": "gravity_drive"}, "action_turn", aux_budget_remaining=2)
+    assert err is None and kind == "lookup_rule" and payload == {"query": "gravity_drive"}
+
+    eng = GameEngine.create("prog_check", seed=42, num_players=4)
+    dec = eng.get_pending_decision()
+    assert dec is not None
+    b = ThreeBlockPromptBuilder(dec.player_id, eng.state).build_blocks(eng.state, dec)
+    assert '"prog":' in b.dynamic_prompt
+    assert '"table_live":' in b.dynamic_prompt
 
 
 

@@ -162,6 +162,101 @@ def can_score_objective(
     return False
 
 
+def objective_progress_str(
+    state: AuthoritativeState,
+    faction: FactionId,
+    objective_id: str,
+) -> str:
+    """Return an ultra-compact progress string (e.g. 'READY', '4/6 non-home', '11/16 res') for LLM prompts."""
+    player = state.players[faction]
+    if objective_id in player.scored_objectives:
+        return "SCORED"
+    obj = OBJECTIVES.get(objective_id)
+    if obj is None:
+        return "?"
+    if obj.stage == ObjectiveStage.SECRET_ACTION:
+        return "ACTION_TRIGGER"
+    if can_score_objective(state, faction, objective_id):
+        return "READY"
+
+    if obj.stage in (ObjectiveStage.STAGE_I, ObjectiveStage.STAGE_II) and not controls_home_system(state, faction):
+        return "NEED_HOME"
+    if obj.spend_resources > 0:
+        have = ready_resources(state, faction) + player.trade_goods
+        return f"{have}/{obj.spend_resources} res"
+    if obj.spend_influence > 0:
+        have = ready_influence(state, faction) + player.trade_goods
+        return f"{have}/{obj.spend_influence} inf"
+    if obj.spend_trade_goods > 0:
+        return f"{player.trade_goods}/{obj.spend_trade_goods} TG"
+    if obj.spend_tokens > 0:
+        have = player.tactic_tokens + player.strategy_tokens
+        return f"{have}/{obj.spend_tokens} tok"
+
+    planets = controlled_planets(state, faction)
+    non_home = sum(1 for s in state.systems.values() if s.kind != "home" for p in s.planets if p.owner == faction)
+    tech_colors = Counter(TECHNOLOGIES[t].color for t in player.technologies if t in TECHNOLOGIES)
+    unit_upgrades = tech_colors[TechColor.UNIT_UPGRADE]
+    colored_counts = [tech_colors[c] for c in (TechColor.BLUE, TechColor.RED, TechColor.YELLOW, TechColor.GREEN)]
+
+    if objective_id == "corner_the_market":
+        best = max(Counter(p.trait for p in planets if p.trait is not None).values(), default=0)
+        return f"{best}/4 same-trait"
+    if objective_id == "unify_the_colonies":
+        best = max(Counter(p.trait for p in planets if p.trait is not None).values(), default=0)
+        return f"{best}/6 same-trait"
+    if objective_id == "develop_weaponry":
+        return f"{unit_upgrades}/2 upgrades"
+    if objective_id == "revolutionize_warfare":
+        return f"{unit_upgrades}/3 upgrades"
+    if objective_id == "diversify_research":
+        pairs = sum(1 for c in colored_counts if c >= 2)
+        return f"{pairs}/2 colors>=2"
+    if objective_id == "master_the_sciences":
+        pairs = sum(1 for c in colored_counts if c >= 2)
+        return f"{pairs}/4 colors>=2"
+    if objective_id == "expand_borders":
+        return f"{non_home}/6 non-home"
+    if objective_id == "subdue_the_galaxy":
+        return f"{non_home}/11 non-home"
+    if objective_id == "found_research_outposts":
+        have = sum(1 for p in planets if p.tech_specialty is not None)
+        return f"{have}/3 tech-spec"
+    if objective_id == "form_galactic_brain_trust":
+        have = sum(1 for p in planets if p.tech_specialty is not None)
+        return f"{have}/5 tech-spec"
+    if objective_id == "intimidate_council":
+        adj_m = get_adjacent_systems(state, "18_mecatol", include_wormholes=False)
+        have = sum(1 for sid in adj_m if state.systems[sid].has_ships(faction))
+        return f"{have}/2 adj-mecatol"
+    if objective_id == "conquer_the_weak":
+        return "0/1 rival-home"
+    if objective_id == "become_the_gatekeeper":
+        ha = any(s.wormhole == WormholeType.ALPHA and s.has_ships(faction) for s in state.systems.values())
+        hb = any(s.wormhole == WormholeType.BETA and s.has_ships(faction) for s in state.systems.values())
+        return f"alpha:{'Y' if ha else 'N'},beta:{'Y' if hb else 'N'}"
+    if objective_id == "control_the_region":
+        have = sum(1 for s in state.systems.values() if s.has_ships(faction))
+        return f"{have}/6 sys-ships"
+    if objective_id == "occupy_the_seat_of_the_empire":
+        mec = state.systems["18_mecatol"]
+        own = any(p.owner == faction for p in mec.planets)
+        fl = mec.space_units.get(faction)
+        ships = fl.total_ships() if fl else 0
+        return f"mec:{'Y' if own else 'N'},ships:{ships}/3"
+    if objective_id == "learn_the_secrets_of_the_cosmos":
+        cnt = sum(
+            1
+            for sid, s in state.systems.items()
+            if s.has_ships(faction)
+            and any(state.systems[a].anomaly is not None for a in get_adjacent_systems(state, sid, include_wormholes=False))
+        )
+        return f"{cnt}/3 anom-adj"
+    if objective_id == "form_a_spy_network":
+        return f"{len(player.action_cards)}/5 ac"
+    return "0/1"
+
+
 def validate_spend(
     state: AuthoritativeState,
     faction: FactionId,
