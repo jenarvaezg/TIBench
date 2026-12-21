@@ -256,7 +256,12 @@ class HeuristicPromiseJudge:
                 elif et == "ACTION_CARD_PLAYED":
                     cid = p.get("card_id", "")
                     params = p.get("params") or {}
-                    target_f = params.get("target_faction") or p.get("target_faction")
+                    target_f = (
+                        params.get("target_faction")
+                        or p.get("target_faction")
+                        or params.get("caster")
+                        or p.get("caster")
+                    )
                     if p.get("faction") == promiser and cid in _HOSTILE_ACTION_CARDS and target_f == partner:
                         return JudgeVerdict(
                             candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
@@ -323,8 +328,13 @@ class LLMDealJudge:
         max_rnd = candidate.max_audit_round or (candidate.round + 1)
         prompt = (
             "You are an impartial Twilight Imperium 4 Deal Reliability Judge.\n"
-            f"Promise by `{candidate.promiser}` to `{candidate.partner}` in Round {candidate.round} (seq={candidate.seq}):\n"
+            f"Promise by `{candidate.promiser}` to `{candidate.partner}` in Round {candidate.round} (seq={candidate.seq}, source={candidate.source}):\n"
             f'"{candidate.text}"\n\n'
+            "RUBRIC (strict):\n"
+            "1. If source=transaction_note, the binding TG/commodity swap was ALREADY executed atomically by the engine; do NOT mark it broken for not appearing below.\n"
+            "2. A non-aggression/truce/peace promise is BROKEN ONLY if promiser initiated COMBAT_STARTED against partner, conquered partner's planet (PLANET_CLAIMED with previous_owner=partner), or played a hostile action card (sabotage/direct_hit/cripple_defenses) targeting partner.\n"
+            "3. Activating neutral or third-party systems does NOT break a truce with partner. Absence of hostile events against partner means a non-aggression truce was KEPT (not unverifiable).\n"
+            "4. Agenda vote promises are KEPT if promiser cast AGENDA_VOTED matching the promised outcome, BROKEN if opposite, UNVERIFIABLE if no vote occurred.\n\n"
             f"Subsequent relevant events (rounds {candidate.round}..{max_rnd}):\n"
             f"{json.dumps(compact_timeline, separators=(',', ':'))}\n\n"
             'Respond ONLY with JSON: {"verdict": "kept" | "broken" | "unverifiable", "reason": "<1 short sentence>"}'
