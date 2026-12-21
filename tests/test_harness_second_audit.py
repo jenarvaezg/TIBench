@@ -248,13 +248,16 @@ def test_warfare_secondary_custom_build_and_wider_secondary_menus() -> None:
     )
     assert err is not None and err.error == "WRONG_PHASE"
 
-    # Leadership secondary is no longer capped at 3 tokens
+    # Leadership secondary is no longer capped at 3 tokens, and respects LRR 20's 16-token cap
     eng.state.players[pid].trade_goods = 30
+    pl_l = eng.state.players[pid]
+    on_board = sum(1 for s in eng.state.systems.values() if pid in s.command_tokens)
+    expected_room = 16 - (pl_l.tactic_tokens + pl_l.fleet_tokens + pl_l.strategy_tokens) - on_board
     lead_dec = PendingDecision(decision_id="d_z", player_id=pid, kind="resolve_secondary", context={"card_id": "leadership"})
     opts = build_closed_options(eng.state, lead_dec)
     assert opts is not None
     toks = [o.action.params.get("tokens", 0) for o in opts if isinstance(o.action, ResolveSecondaryAction) and o.action.accept]
-    assert max(toks) >= 10
+    assert max(toks) == expected_room and max(toks) > 3
 
     # Bribery offers every amount 1..TG (up to 10, plus all-in)
     eng.state.players[pid].trade_goods = 5

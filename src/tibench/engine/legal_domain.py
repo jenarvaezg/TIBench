@@ -577,6 +577,9 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                 if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
                 and tech_research_payment(state, pid, tid, sec_cost) is not None
             ]
+        elif card == StrategyCardId.WARFARE:
+            home_id = FACTIONS[pid].home_system_id
+            extra.update(compute_production_domain(state, pid, home_id))
         return {"kind": kind, **decision.context, **extra}
 
     if kind == "score_objective":

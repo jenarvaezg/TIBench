@@ -924,7 +924,7 @@ class ThreeBlockPromptBuilder:
                 "fleets_in_combat": fleets_here,
                 "valid_retreat_systems": decision.context.get("valid_retreat_systems", []),
             }
-        elif closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS:
+        elif closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS and not is_warfare_secondary:
             compact_domain = {"kind": decision.kind}
         elif decision.kind == "action_turn":
             # Strip duplicate planet details (already in Block 2 MAP). EVERY legal activatable system is listed
@@ -950,7 +950,7 @@ class ThreeBlockPromptBuilder:
                 if s["unowned_planets"] > 0:
                     tags.append(f"unown:{s['unowned_planets']}")
                 if s["enemy_ships"] > 0:
-                    pwr = f"(atk{s['atk_pwr']}vdef{s['def_pwr']})" if "atk_pwr" in s else ""
+                    pwr = f"(atk{s['atk_pwr']}vdef{s['def_pwr']})" if (not self._neutral and "atk_pwr" in s) else ""
                     tags.append(f"enemy:{s['enemy_ships']}{pwr}")
                 if s.get("has_friendly_dock"):
                     tags.append("dock")

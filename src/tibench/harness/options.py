@@ -977,7 +977,7 @@ def _build_closed_options_assisted(
 
                 aid = str(wctx.get("agenda_id", "?"))
                 adesc = f" ({AGENDAS[aid].description[:70]})" if aid in AGENDAS else ""
-                cost_str = " [costs 1 NEXT-ROUND strat token!]" if opt_name == "quash" else ""
+                cost_str = " (costs 1 next-round strategy token)" if opt_name == "quash" else ""
                 lbl = f"Play {opt_name} to discard agenda '{aid}'{adesc}{cost_str}"
                 opts.append(
                     ClosedOption(
@@ -1018,7 +1018,9 @@ def _build_closed_options_assisted(
         opts = []
         if card == StrategyCardId.LEADERSHIP:
             max_inf = ready_influence(state, pid) + pl.trade_goods
-            max_tok = max_inf // 3  # engine has no cap: offer every affordable token count
+            on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
+            token_room = max(0, 16 - (pl.tactic_tokens + pl.fleet_tokens + pl.strategy_tokens) - on_board)
+            max_tok = min(max_inf // 3, token_room)  # respect LRR 20 16-token reinforcement limit
             for k in range(1, max_tok + 1):
                 if select_planets_for_spend(state, pid, k * 3, "influence") is not None:
                     warn = _scoring_spend_warning(state, pid, inf_cost=k * 3)
@@ -1076,15 +1078,14 @@ def _build_closed_options_assisted(
             tech_warn = _scoring_spend_warning(
                 state, pid, res_cost=(0 if pid == FactionId.JOL_NAR else 4), strat_cost=1, card_being_resolved=card
             )
-            for t_idx, tid in enumerate(ranked):
+            for tid in ranked:
                 _, tag, _ = _tech_priority(tid)
                 c_tag = TECHNOLOGIES[tid].color.value
-                # Full cost wording once; later options use a short label to keep the longer list cheap.
-                t_lbl = f"Accept Technology secondary ({cost_lbl})" if t_idx == 0 else "Accept Tech secondary"
+                # Uniform label across all techs so neutral mode does not leak the assisted #1 rank.
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label=f"{t_lbl}: research {tid} ({c_tag}){tag}{tech_warn}",
+                        label=f"Accept Technology secondary ({cost_lbl}): research {tid} ({c_tag}){tag}{tech_warn}",
                         action=ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": tid}),
                     )
                 )

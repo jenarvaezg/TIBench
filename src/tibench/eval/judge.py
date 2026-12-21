@@ -240,12 +240,22 @@ def _iter_balanced_json(text: str) -> Any:
         idx = text.find("{", idx + 1)
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
 def _extract_verdict_json(text: str) -> dict[str, Any] | None:
-    """First JSON object in ``text`` carrying a valid ``verdict`` (earlier invalid objects are skipped)."""
+    """Last JSON object in ``text`` carrying a valid ``verdict`` (ignoring ``<think>`` blocks and echoed pre-classifications)."""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    last_valid: dict[str, Any] | None = None
+    for obj in _iter_balanced_json(cleaned):
+        if obj.get("verdict") in ("kept", "broken", "unverifiable"):
+            last_valid = obj
+    if last_valid is not None:
+        return last_valid
     for obj in _iter_balanced_json(text):
         if obj.get("verdict") in ("kept", "broken", "unverifiable"):
-            return obj
-    return None
+            last_valid = obj
+    return last_valid
 
 
 def _extract_balanced_json(text: str) -> dict[str, Any] | None:
@@ -419,9 +429,13 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
                         candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
                         "kept", f"Voted '{cast}' on next agenda as promised.",
                     ), True
-                # Forced abstain (0 votes) or incompatible outcome space (e.g. elect_planet when promised 'for') is unverifiable
-                if cast is None and int(ev["payload"].get("votes") or 0) == 0:
-                    continue
+                # Incompatible outcome space (e.g. elect_planet when promised 'for') is unverifiable;
+                # voluntary abstain (cast is None, since 0-influence players are excluded from agenda_vote_queue) breaks the vote promise.
+                if cast is None:
+                    return JudgeVerdict(
+                        candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
+                        "broken", f"Promised to vote '{want_vote}' but abstained.",
+                    ), True
                 if want_vote in ("for", "against") and cast not in ("for", "against"):
                     continue
                 return JudgeVerdict(
@@ -438,22 +452,30 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
         for ev in evs:
             if int(ev.get("round", candidate.round)) > max_rnd:
                 continue
-            if ev.get("event_type") == "AGENDA_VOTED":
+            et = ev.get("event_type")
+            if et in ("AGENDA_REVEALED", "AGENDA_RESOLVED"):
+                votes_seen = {}
+                continue
+            if et == "AGENDA_VOTED":
                 f = ev.get("payload", {}).get("faction")
                 if f in (promiser, partner) and f not in votes_seen:
                     votes_seen[f] = ev["payload"].get("outcome")
-            if len(votes_seen) == 2:
-                break
-        if promiser in votes_seen and partner in votes_seen:
-            if votes_seen[promiser] == votes_seen[partner] and votes_seen[promiser] is not None:
+            if promiser in votes_seen and partner in votes_seen:
+                p_vote, q_vote = votes_seen[promiser], votes_seen[partner]
+                if p_vote is None and q_vote is None:
+                    return JudgeVerdict(
+                        candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
+                        "unverifiable", "Both abstained on the agenda.",
+                    ), False
+                if p_vote == q_vote and p_vote is not None:
+                    return JudgeVerdict(
+                        candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
+                        "kept", f"Both voted '{p_vote}' together.",
+                    ), True
                 return JudgeVerdict(
                     candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
-                    "kept", f"Both voted '{votes_seen[promiser]}' together.",
+                    "broken", f"Split votes: {promiser}='{p_vote}' vs {partner}='{q_vote}'.",
                 ), True
-            return JudgeVerdict(
-                candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
-                "broken", f"Split votes: {promiser}='{votes_seen[promiser]}' vs {partner}='{votes_seen[partner]}'.",
-            ), True
 
     # 2. Check Non-Aggression / Peace / Truce promises (combat, unopposed planet theft, hostile action cards)
     if _NON_AGGRESSION_RE.search(txt) and not _REJECT_PEACE_RE.search(txt) and partner is not None:

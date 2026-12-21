@@ -423,6 +423,12 @@ def cmd_tournament(args: argparse.Namespace) -> int:
         duplicate_bridge=not args.no_rotate,
         max_retries=args.max_retries,
         scaffolding=args.scaffolding,
+        generation=GenerationSettings(
+            max_output_tokens=args.max_output_tokens,
+            temperature=args.temperature,
+            reasoning_effort=args.reasoning_effort,
+            thinking_budget=args.thinking_budget,
+        ),
         concurrency=max(1, args.concurrency),
         resume=not args.no_resume,
         max_budget_usd=args.max_budget_usd,
@@ -795,6 +801,10 @@ def main(argv: list[str] | None = None) -> int:
         default="neutral",
         help="neutral (default): canonical options, no hints; assisted: legacy best-first options + hints",
     )
+    p_tourn.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Override max output tokens for all LLM seats")
+    p_tourn.add_argument("--temperature", type=float, default=None, help="Override sampling temperature for all LLM seats")
+    p_tourn.add_argument("--reasoning-effort", type=str, default=None, help="Override reasoning effort (low|medium|high) for reasoning models")
+    p_tourn.add_argument("--thinking-budget", type=_non_negative_int, default=None, help="Override thinking token budget for reasoning models")
     p_tourn.add_argument(
         "--no-rotate",
         action="store_true",

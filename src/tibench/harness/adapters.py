@@ -1014,7 +1014,10 @@ class OllamaAdapter:
         from urllib.parse import urlparse
 
         self.model_id = model_id
-        self.base_url = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+        raw_url = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
+        if "://" not in raw_url:
+            raw_url = f"http://{raw_url}"
+        self.base_url = raw_url
         parsed = urlparse(self.base_url)
         self._host = parsed.hostname or "127.0.0.1"
         self._port = parsed.port or (443 if parsed.scheme == "https" else 11434)
@@ -1029,6 +1032,15 @@ class OllamaAdapter:
         self.generation_settings = GenerationSettings(max_output_tokens=max_tokens, temperature=temperature)
         self._conn: Any = None
         self._last_prompt_tokens: int = 0
+
+    def close(self) -> None:
+        """Close the keep-alive HTTP connection to prevent socket leaks across tournament matches."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
 
     def _post_sync(self, body: bytes) -> dict[str, Any]:
         import http.client
@@ -1601,7 +1613,7 @@ def create_adapter(spec: str, seed: int = 0, generation: GenerationSettings | No
         # 16384 ctx covers full 6P late-game prompts (~9.4k BPE tok) with headroom; fits 100% on 8GB VRAM with Flash Attn + q8_0 KV cache
         default_ctx = "16384"
         if think_mode is True:
-            max_toks = 1024
+            max_toks = 1800
         elif "qwen3" in clean_model.lower():
             # Prevent HF Qwen3-4B forced-<think> template from truncating before </think><tool_call>
             max_toks = 700
