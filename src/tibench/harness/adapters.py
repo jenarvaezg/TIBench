@@ -631,8 +631,10 @@ class OllamaAdapter:
     ) -> LLMResponse:
         import asyncio
 
+        sys_content = blocks.static_system
         dyn_content = blocks.dynamic_prompt
         if self.think is False and "qwen3" in self.model_id.lower():
+            sys_content = sys_content + "\n/no_think"
             dyn_content = dyn_content + "\n/no_think"
 
         opts_dict: dict[str, Any] = {
@@ -652,7 +654,7 @@ class OllamaAdapter:
             "options": opts_dict,
             "tools": _to_openai_tools(blocks.tools),
             "messages": [
-                {"role": "system", "content": blocks.static_system},
+                {"role": "system", "content": sys_content},
                 {"role": "user", "content": blocks.semi_static_context + "\n\n" + dyn_content},
             ],
         }
@@ -977,19 +979,15 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
         num_gpu = int(env_num_gpu) if env_num_gpu is not None and env_num_gpu.strip() != "" else None
         num_thread = int(env_num_thread) if env_num_thread is not None and env_num_thread.strip() != "" else None
 
-        # Keep 7B/8B models 100% in 8GB VRAM (6144 ctx) while giving CPU-only or <=4B models 8192 ctx
-        default_ctx = (
-            "8192"
-            if (
-                num_gpu == 0
-                or any(
-                    tag in clean_model.lower()
-                    for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b", "-3b", "-4b", "phi-4-mini")
-                )
-            )
-            else "6144"
-        )
-        max_toks = 1600 if think_mode is True else 350
+        # 8192 ctx fits 100% on 8GB VRAM for all GQA 3B-8B Q4_K_M models and prevents 6144 context-shift cliffs
+        default_ctx = "8192"
+        if think_mode is True:
+            max_toks = 1600
+        elif "qwen3" in clean_model.lower():
+            # Prevent HF Qwen3-4B forced-<think> template from truncating before </think><tool_call>
+            max_toks = 700
+        else:
+            max_toks = 400
         return OllamaAdapter(
             model_id=clean_model,
             num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", default_ctx)),

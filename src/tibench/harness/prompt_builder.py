@@ -579,6 +579,12 @@ class ThreeBlockPromptBuilder:
             line = _format_public_event_line(ev)
             if line is not None:
                 self._current_round_events.append(line)
+                if len(self._current_round_events) > 60:
+                    # Chunked rolling compaction (every 20 events) keeps busy 4P/6P rounds under ctx budget
+                    dropped = len(self._current_round_events) - 40
+                    self._current_round_events = [
+                        f"[... {dropped} earlier R{self._current_round} events compacted ...]"
+                    ] + self._current_round_events[-40:]
 
             t = ev.event_type
             p = ev.payload
