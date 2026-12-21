@@ -674,7 +674,7 @@ llm = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anthropic", marker = "extra == 'llm'", specifier = ">=0.49.0" },
+    { name = "anthropic", marker = "extra == 'llm'", specifier = ">=2.0.0" },
     { name = "google-genai", marker = "extra == 'llm'", specifier = ">=1.10.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.120.0" },
     { name = "openai", marker = "extra == 'llm'", specifier = ">=1.70.0" },
