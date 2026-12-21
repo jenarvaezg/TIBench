@@ -736,9 +736,12 @@ def test_cycle5_p0_neutral_options_accept_strip_kwargs_parser_and_tech_token_war
     )
     assert err is None and kind == "terminal" and isinstance(act, RespondTransactionAction) and act.accept is True
 
-    # 3. _extract_fallback_tool_call supports Python kwargs, nested function wrapper, and LAST valid tool!
+    # 3. _extract_fallback_tool_call supports Python kwargs and nested function wrapper. Second audit: a reply
+    # mentioning several DISTINCT calls is ambiguous and rejected (previously the LAST one was silently executed).
     tn1, ta1 = _extract_fallback_tool_call('Earlier I thought of pass_turn({}), now choose_option(option_id="OPT_2")')
-    assert tn1 == "choose_option" and ta1 == {"option_id": "OPT_2"}
+    assert tn1 == "__AMBIGUOUS__" and ta1 == {"tools": ["pass_turn", "choose_option"]}
+    tn1b, ta1b = _extract_fallback_tool_call('Final answer: choose_option(option_id="OPT_2")')
+    assert tn1b == "choose_option" and ta1b == {"option_id": "OPT_2"}
     tn2, ta2 = _extract_fallback_tool_call('{"function": {"name": "activate_system", "arguments": {"system_id": "27"}}}')
     assert tn2 == "activate_system" and ta2 == {"system_id": "27"}
 

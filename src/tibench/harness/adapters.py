@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import time
@@ -13,10 +14,16 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 
 from tibench.bots.base import AgentProtocol
 from tibench.engine.models import AuthoritativeState, PendingDecision
-from tibench.harness.pricing import TokenUsage
+from tibench.harness.pricing import TokenUsage, min_cacheable_prefix_tokens
 from tibench.harness.prompt_builder import PromptBlocks
 from tibench.harness.tools import ToolSpec
 
+_log = logging.getLogger(__name__)
+
+# Output-token floors: hidden reasoning/thinking tokens count against the limit, so a low cap truncates
+# reasoning models before they ever emit the tool call (classified as `truncation`, not a model error).
+REASONING_MIN_OUTPUT_TOKENS = 4096
+GEMINI_THINKING_MIN_OUTPUT_TOKENS = 2048
 
 @dataclass(frozen=True, slots=True)
 class LLMResponse:
@@ -27,6 +34,61 @@ class LLMResponse:
     latency_ms: float
     model_id: str
     provider: str
+    finish_reason: str | None = None  # Provider stop/finish reason, normalised to str
+    truncated: bool = False  # True when generation hit the output-token limit (length/max_tokens/MAX_TOKENS)
+
+
+class HarnessInfraError(RuntimeError):
+    """Raised when an LLM call fails for infrastructure reasons (network, auth, 5xx, rate limit after retries).
+
+    Infra failures are NOT model decisions: the agent raises this instead of playing a fallback move, so the
+    caller (match/tournament runner) can abort, pause or reschedule the match. `events` holds engine events
+    already emitted during the interrupted decision (e.g. a sent message) so the caller can still log them.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        faction: str | None = None,
+        decision_kind: str | None = None,
+        provider: str | None = None,
+        model_id: str | None = None,
+        cause: BaseException | None = None,
+        events: list[Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.faction = faction
+        self.decision_kind = decision_kind
+        self.provider = provider
+        self.model_id = model_id
+        self.cause = cause
+        self.events = list(events or [])
+
+
+# Exception text produced when the MODEL (not the infrastructure) emitted an unparsable tool call
+# (e.g. Ollama returns HTTP 500 "error parsing tool call"). These count as model errors, not infra.
+_MODEL_FAULT_MARKERS: tuple[str, ...] = ("error parsing tool call", "failed to parse tool call", "invalid tool call")
+
+
+def classify_adapter_exception(exc: BaseException) -> str:
+    """Return `"model_error"` for exceptions caused by malformed model output, else `"infra"`."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(m in text for m in _MODEL_FAULT_MARKERS):
+        return "model_error"
+    return "infra"
+
+
+_TRUNCATION_REASONS: frozenset[str] = frozenset({"length", "max_tokens", "max_output_tokens"})
+
+
+def is_truncation_reason(reason: Any) -> bool:
+    """Detect output-limit truncation across providers (OpenAI `length`, Anthropic `max_tokens`, Gemini `MAX_TOKENS`)."""
+    if reason is None:
+        return False
+    r = str(getattr(reason, "name", None) or getattr(reason, "value", None) or reason).lower()
+    r = r.rsplit(".", 1)[-1]
+    return r in _TRUNCATION_REASONS
 
 
 class LLMAdapter(Protocol):
@@ -164,7 +226,14 @@ def _extract_balanced_json_object(text: str, start_idx: int) -> str | None:
 
 
 def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, Any]]:
-    """Fallback parser if a local model emits JSON, `tool_name({...})`, or kwargs inside text content."""
+    """Fallback parser if a local model emits JSON, `tool_name({...})`, or kwargs inside text content.
+
+    Safety rules (a mention is not a call):
+    * If the reply has fenced code blocks, only calls inside the LAST code block that contains a call count.
+    * If the considered region contains several DISTINCT calls (e.g. `choose_option({...}) ... I did not call
+      pass_turn()`), the reply is ambiguous and `("__AMBIGUOUS__", {"tools": [...]})` is returned so the harness
+      rejects it with a clear error instead of guessing.
+    """
     import ast
     import re
 
@@ -175,8 +244,10 @@ def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, An
     if not text:
         return None, {}
 
-    # Pattern 1 & 1b: `tool_name({...})` and Python kwargs `tool_name(k="v")` — pick LAST valid call by text position!
-    best_call: tuple[int, str, dict[str, Any]] | None = None
+    # (start, end, name, args) — args None marks a malformed JSON arguments string
+    cands: list[tuple[int, int, str, dict[str, Any] | None]] = []
+
+    # Pattern 1: `tool_name({...})`
     for fn_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(\s*\{", text):
         cand_name = fn_match.group(1)
         if cand_name not in valid_tools:
@@ -186,75 +257,79 @@ def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, An
         if cand_json:
             try:
                 args_obj = json.loads(cand_json)
-                if isinstance(args_obj, dict) and (best_call is None or fn_match.start() >= best_call[0]):
-                    best_call = (fn_match.start(), cand_name, args_obj)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(args_obj, dict):
+                cands.append((fn_match.start(), brace_pos + len(cand_json), cand_name, args_obj))
 
+    # Pattern 1b: Python kwargs `tool_name(k="v")` or empty `tool_name()`
     for kw_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(([^()\n]{0,260})\)", text):
         cand_name = kw_match.group(1)
         if cand_name not in valid_tools:
             continue
         inner = kw_match.group(2).strip()
         if not inner:
-            if best_call is None or kw_match.start() >= best_call[0]:
-                best_call = (kw_match.start(), cand_name, {})
+            cands.append((kw_match.start(), kw_match.end(), cand_name, {}))
             continue
         if "=" in inner and not inner.startswith("{"):
             try:
                 node = ast.parse(f"f({inner})", mode="eval").body
                 if isinstance(node, ast.Call):
-                    parsed_kw = {
-                        kw.arg: ast.literal_eval(kw.value) for kw in node.keywords if kw.arg is not None
-                    }
-                    if best_call is None or kw_match.start() >= best_call[0]:
-                        best_call = (kw_match.start(), cand_name, parsed_kw)
+                    parsed_kw = {kw.arg: ast.literal_eval(kw.value) for kw in node.keywords if kw.arg is not None}
+                    cands.append((kw_match.start(), kw_match.end(), cand_name, parsed_kw))
             except Exception:
                 pass
-    if best_call is not None:
-        return best_call[1], best_call[2]
 
-    # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` or nested `{"function": {"name": ..., "arguments": ...}}`
-    candidates: list[str] = []
-    if "```" in text:
-        for part in text.split("```"):
-            candidate = part.strip()
-            if candidate.startswith("json"):
-                candidate = candidate[4:].strip()
-            if candidate.startswith("{"):
-                balanced = _extract_balanced_json_object(candidate, 0)
-                if balanced:
-                    candidates.append(balanced)
+    # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` or nested `{"function": {...}}`
     idx = text.find("{")
     while idx != -1:
         balanced = _extract_balanced_json_object(text, idx)
-        if balanced:
-            candidates.append(balanced)
-            idx = text.find("{", idx + len(balanced))
-        else:
+        if not balanced:
             break
-    last_json_call: tuple[str, dict[str, Any]] | None = None
-    for cand in candidates:
+        nxt = idx + len(balanced)
         try:
-            obj = json.loads(cand)
+            obj = json.loads(balanced)
         except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if isinstance(obj.get("function"), dict):
-            obj = obj["function"]
-        name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
-        if name and str(name) in valid_tools:
-            args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    return "__MALFORMED_JSON__", {"raw_tool": str(name), "error": "Malformed JSON arguments string"}
-            last_json_call = (str(name), (args if isinstance(args, dict) else {}))
-    if last_json_call is not None:
-        return last_json_call
-    return None, {}
+            obj = None
+        if isinstance(obj, dict):
+            if isinstance(obj.get("function"), dict):
+                obj = obj["function"]
+            name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+            if name and str(name) in valid_tools:
+                args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = None
+                cands.append((idx, nxt, str(name), args if (args is None or isinstance(args, dict)) else {}))
+                idx = text.find("{", nxt)
+                continue
+        idx = text.find("{", idx + 1)
+
+    if not cands:
+        return None, {}
+
+    # Restrict to the last fenced code block that contains a call (prose mentions outside are ignored)
+    if "```" in text:
+        fences = [m.start() for m in re.finditer(r"```", text)]
+        blocks = [(fences[i], fences[i + 1]) for i in range(0, len(fences) - 1, 2)]
+        in_blocks = [b for b in blocks if any(b[0] <= c[0] and c[1] <= b[1] for c in cands)]
+        if in_blocks:
+            lo, hi = in_blocks[-1]
+            cands = [c for c in cands if lo <= c[0] and c[1] <= hi]
+
+    # Drop candidates nested inside another candidate (e.g. inner JSON of a `name({...})` call)
+    outer = [c for c in cands if not any(o is not c and o[0] <= c[0] and c[1] <= o[1] and (o[0], o[1]) != (c[0], c[1]) for o in cands)]
+    distinct: dict[str, tuple[str, dict[str, Any] | None]] = {}
+    for _, _, name, args in sorted(outer, key=lambda c: c[0]):
+        distinct.setdefault(json.dumps([name, args], sort_keys=True, default=str), (name, args))
+    if len(distinct) > 1:
+        return "__AMBIGUOUS__", {"tools": [n for n, _ in distinct.values()]}
+    name, args = next(iter(distinct.values()))
+    if args is None:
+        return "__MALFORMED_JSON__", {"raw_tool": name, "error": "Malformed JSON arguments string"}
+    return name, args
 
 
 class OpenAIAdapter:
@@ -293,6 +368,10 @@ class OpenAIAdapter:
                 f"No API key for provider '{provider_name}'. "
                 + (f"Set {env_hint}." if env_hint else "Pass api_key= explicitly.")
             )
+        low_id = model_id.lower()
+        self._openrouter_anthropic = provider_name == "openrouter" and (
+            low_id.startswith("anthropic/") or "claude" in low_id
+        )
         self._client = AsyncOpenAI(
             api_key=resolved_key,
             base_url=base_url,
@@ -311,18 +390,31 @@ class OpenAIAdapter:
         async def _call() -> Any:
             low_model = self.model_id.lower().split("/")[-1]
             is_reasoning_model = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
-            msgs = (
-                [
+            msgs: list[dict[str, Any]]
+            if self._openrouter_anthropic:
+                # OpenRouter forwards Anthropic `cache_control` breakpoints only when given as content parts
+                eph = {"type": "ephemeral"}
+                msgs = [
+                    {"role": "system", "content": [{"type": "text", "text": blocks.static_system, "cache_control": eph}]},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": blocks.semi_static_context, "cache_control": eph},
+                            {"type": "text", "text": blocks.dynamic_prompt},
+                        ],
+                    },
+                ]
+            elif self.provider in ("openai", "openrouter"):
+                msgs = [
                     {"role": "system", "content": blocks.static_system},
                     {"role": "user", "content": blocks.semi_static_context},
                     {"role": "user", "content": blocks.dynamic_prompt},
                 ]
-                if self.provider in ("openai", "openrouter")
-                else [
+            else:
+                msgs = [
                     {"role": "system", "content": blocks.static_system},
                     {"role": "user", "content": blocks.semi_static_context + "\n\n" + blocks.dynamic_prompt},
                 ]
-            )
             kwargs: dict[str, Any] = {
                 "model": self.model_id,
                 "messages": msgs,
@@ -330,7 +422,8 @@ class OpenAIAdapter:
                 "tool_choice": "required" if self._strict_tool_choice else "auto",
             }
             if is_reasoning_model:
-                kwargs["max_completion_tokens"] = max(self.max_tokens, 1600)
+                # Hidden reasoning tokens count against this limit; too low a cap truncates before the tool call
+                kwargs["max_completion_tokens"] = max(self.max_tokens, REASONING_MIN_OUTPUT_TOKENS)
             else:
                 kwargs["temperature"] = self.temperature
                 kwargs["max_tokens"] = self.max_tokens
@@ -344,7 +437,9 @@ class OpenAIAdapter:
         resp = await _call()
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        msg = resp.choices[0].message
+        choice0 = resp.choices[0]
+        msg = choice0.message
+        finish_reason = getattr(choice0, "finish_reason", None)
         tool_name: str | None = None
         tool_args: dict[str, Any] = {}
         if msg.tool_calls:
@@ -368,6 +463,9 @@ class OpenAIAdapter:
         prompt_toks = getattr(u, "prompt_tokens", 0) or 0
         details = getattr(u, "prompt_tokens_details", None)
         cached_toks = getattr(details, "cached_tokens", 0) or 0
+        cache_write_toks = getattr(details, "cache_write_tokens", 0) or 0  # OpenRouter (Anthropic upstream)
+        if not isinstance(cache_write_toks, int):
+            cache_write_toks = 0
         out_toks = getattr(u, "completion_tokens", 0) or 0
 
         return LLMResponse(
@@ -375,14 +473,16 @@ class OpenAIAdapter:
             tool_args=tool_args if isinstance(tool_args, dict) else {},
             raw_text=msg.content or "",
             usage=TokenUsage(
-                input_tokens=max(0, prompt_toks - cached_toks),
+                input_tokens=max(0, prompt_toks - cached_toks - cache_write_toks),
                 cache_read_tokens=cached_toks,
-                cache_write_tokens=0,
+                cache_write_tokens=cache_write_toks,
                 output_tokens=out_toks,
             ),
             latency_ms=latency_ms,
             model_id=self.model_id,
             provider=self.provider,
+            finish_reason=str(finish_reason) if finish_reason is not None else None,
+            truncated=is_truncation_reason(finish_reason),
         )
 
 
@@ -432,6 +532,7 @@ class AnthropicAdapter:
         self.model_id = model_id
         self.max_tokens = max_tokens
         # api_key=None lets the SDK resolve ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / `ant auth login` profile.
+        self._cache_warned = False
         self._client = AsyncAnthropic(api_key=api_key, max_retries=0)  # tenacity owns retries
 
     def _request_kwargs(self, blocks: PromptBlocks) -> dict[str, Any]:
@@ -503,19 +604,34 @@ class AnthropicAdapter:
             tool_name, tool_args = _extract_fallback_tool_call("\n".join(text_parts))
 
         u = resp.usage
+        stop_reason = getattr(resp, "stop_reason", None)
+        cache_write = getattr(u, "cache_creation_input_tokens", 0) or 0
+        cache_read = getattr(u, "cache_read_input_tokens", 0) or 0
+        if not self._cache_warned and cache_write == 0 and cache_read == 0:
+            min_tok = min_cacheable_prefix_tokens(self.model_id, provider="anthropic")
+            if min_tok:
+                self._cache_warned = True
+                _log.warning(
+                    "Anthropic prompt cache inactive for %s: cacheable prefix is below the model minimum of %d "
+                    "tokens, so every call is billed as uncached input.",
+                    self.model_id,
+                    min_tok,
+                )
         return LLMResponse(
             tool_name=tool_name,
             tool_args=tool_args,
             raw_text="\n".join(text_parts),
             usage=TokenUsage(
                 input_tokens=getattr(u, "input_tokens", 0) or 0,
-                cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
-                cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
                 output_tokens=getattr(u, "output_tokens", 0) or 0,
             ),
             latency_ms=latency_ms,
             model_id=self.model_id,
             provider=self.provider,
+            finish_reason=str(stop_reason) if stop_reason is not None else None,
+            truncated=is_truncation_reason(stop_reason),
         )
 
 
@@ -639,7 +755,11 @@ class GeminiAdapter:
         config_kwargs: dict[str, Any] = {
             "system_instruction": blocks.static_system,
             "temperature": self.temperature,
-            "max_output_tokens": max(self.max_tokens, 1024) if "2.5" in self.model_id else self.max_tokens,
+            "max_output_tokens": (
+                self.max_tokens
+                if any(v in self.model_id for v in ("1.5", "2.0"))
+                else max(self.max_tokens, GEMINI_THINKING_MIN_OUTPUT_TOKENS)  # 2.5+/3.x think by default
+            ),
             "tools": [types.Tool(function_declarations=decls)],
             "tool_config": types.ToolConfig(
                 function_calling_config=types.FunctionCallingConfig(mode="ANY")
@@ -670,6 +790,8 @@ class GeminiAdapter:
         tool_name: str | None = None
         tool_args: dict[str, Any] = {}
         raw_text = ""
+        cands = getattr(resp, "candidates", None) or []
+        finish_reason = getattr(cands[0], "finish_reason", None) if cands else None
         if getattr(resp, "function_calls", None):
             fc = resp.function_calls[0]
             tool_name = fc.name
@@ -699,6 +821,8 @@ class GeminiAdapter:
             latency_ms=latency_ms,
             model_id=self.model_id,
             provider=self.provider,
+            finish_reason=str(getattr(finish_reason, "name", finish_reason)) if finish_reason is not None else None,
+            truncated=is_truncation_reason(finish_reason),
         )
 
 
@@ -863,6 +987,8 @@ class OllamaAdapter:
             latency_ms=latency_ms,
             model_id=self.model_id,
             provider=self.provider,
+            finish_reason=data.get("done_reason"),
+            truncated=is_truncation_reason(data.get("done_reason")),
         )
 
 
@@ -969,6 +1095,7 @@ def _action_to_variant_b_tool(
         ProduceUnitsAction,
         ProposeTransactionAction,
         RedistributeTokensAction,
+        ResolveSecondaryAction,
         RespondTransactionAction,
         SendMessageAction,
         StrategicAction,
@@ -1001,6 +1128,18 @@ def _action_to_variant_b_tool(
                 "request": action.request.model_dump(mode="json") if action.request else {},
                 "non_binding_note": action.non_binding_note,
             }
+        if (
+            isinstance(action, ResolveSecondaryAction)
+            and action.accept
+            and action.card_id == StrategyCardId.WARFARE
+            and action.params.get("builds")
+        ):
+            w_args: dict[str, Any] = {"builds": list(action.params["builds"])}
+            if action.spend_planets:
+                w_args["spend_planets"] = list(action.spend_planets)
+            if action.spend_trade_goods:
+                w_args["spend_trade_goods"] = action.spend_trade_goods
+            return "produce_units", w_args
         if decision.kind not in hybrid_kinds:
             return "choose_option", {"option_id": closed[0].option_id}
 
@@ -1017,29 +1156,53 @@ def _action_to_variant_b_tool(
         args: dict[str, Any] = {"builds": [b.model_dump(mode="json") for b in action.builds]}
         if action.spend_planets:
             args["spend_planets"] = list(action.spend_planets)
+        if action.spend_trade_goods:
+            args["spend_trade_goods"] = action.spend_trade_goods
         return "produce_units", args
     if isinstance(action, StrategicAction):
         s_args: dict[str, Any] = {"card_id": action.card_id.value}
         p = action.params or {}
-        if action.card_id == StrategyCardId.TECHNOLOGY:
+        c = action.card_id
+        if c == StrategyCardId.TECHNOLOGY:
             if p.get("tech_id"):
                 s_args["target"] = p["tech_id"]
+            else:
+                # The tool requires an explicit tech; mirror the engine's legacy default (first eligible tech)
+                from tibench.harness.tools import _eligible_techs
+
+                elig = _eligible_techs(state, decision.player_id)
+                if elig:
+                    s_args["target"] = elig[0]
             if p.get("second_tech_id"):
                 s_args["extra"] = p["second_tech_id"]
-        elif action.card_id == StrategyCardId.POLITICS and p.get("new_speaker"):
-            s_args["target"] = p["new_speaker"]
-        elif action.card_id == StrategyCardId.DIPLOMACY and p.get("system_id"):
-            s_args["target"] = p["system_id"]
-        elif action.card_id == StrategyCardId.CONSTRUCTION and p.get("planet_id"):
-            s_args["target"] = p["planet_id"]
+        elif c == StrategyCardId.POLITICS:
+            if p.get("new_speaker"):
+                s_args["target"] = p["new_speaker"]
+            if p.get("agenda_order"):
+                s_args["agenda_order"] = list(p["agenda_order"])
+        elif c == StrategyCardId.DIPLOMACY:
+            if p.get("system_id"):
+                s_args["target"] = p["system_id"]
+            if p.get("ready_planets"):
+                s_args["planets"] = list(p["ready_planets"])
+        elif c == StrategyCardId.CONSTRUCTION:
+            if p.get("planet_id"):
+                s_args["target"] = p["planet_id"]
             if p.get("structure"):
                 s_args["extra"] = p["structure"]
-        elif action.card_id == StrategyCardId.WARFARE and p.get("remove_token_system"):
+            if p.get("pds_planet_id"):
+                s_args["pds_planet"] = p["pds_planet_id"]
+        elif c == StrategyCardId.WARFARE and p.get("remove_token_system"):
             s_args["target"] = p["remove_token_system"]
-        elif action.card_id == StrategyCardId.IMPERIAL and p.get("objective_id"):
+        elif c == StrategyCardId.IMPERIAL and p.get("objective_id"):
             s_args["target"] = p["objective_id"]
-        elif action.card_id == StrategyCardId.TRADE and p.get("free_players"):
-            s_args["target"] = p["free_players"][0]
+        elif c == StrategyCardId.TRADE and p.get("free_players"):
+            s_args["players"] = list(p["free_players"])
+        elif c == StrategyCardId.LEADERSHIP and ("add_tactic" in p or "extra_tokens" in p):
+            gain = 3 + int(p.get("extra_tokens", 0))
+            add_t = int(p.get("add_tactic", gain - 1))
+            add_s = int(p.get("add_strategy", 1))
+            s_args["tokens"] = {"tactic": add_t, "fleet": max(0, gain - add_t - add_s), "strategy": add_s}
         return "play_strategy_card", s_args
     if isinstance(action, ComponentAction):
         c_args: dict[str, Any] = {"component_id": action.component_id}
@@ -1048,6 +1211,8 @@ def _action_to_variant_b_tool(
             if p.get(k):
                 c_args["target"] = p[k]
                 break
+        if p.get("target_faction"):
+            c_args["target_faction"] = p["target_faction"]
         return "play_component", c_args
     if isinstance(action, CombatDecisionAction):
         return "assign_combat_hits", {
@@ -1069,7 +1234,10 @@ def _action_to_variant_b_tool(
                 for pl_obj in s.planets:
                     if pl_obj.planet_id in action.exhausted_planets:
                         votes += pl_obj.influence
-        v_args: dict[str, Any] = {"outcome": action.outcome, "votes": votes or 0}
+        # Outcome without votes is rejected by the harness: map a 0-vote intent to an explicit abstain
+        v_args: dict[str, Any] = (
+            {"outcome": action.outcome, "votes": votes} if (action.outcome is not None and votes) else {"outcome": None}
+        )
         if action.play_imperial_rider:
             v_args["play_imperial_rider"] = action.play_imperial_rider
         return "vote_agenda", v_args

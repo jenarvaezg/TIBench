@@ -100,6 +100,24 @@ def register_model_pricing(model_id: str, pricing: ModelPricing) -> None:
     MODEL_PRICING[model_id] = pricing
 
 
+def _model_id_candidates(model_id: str) -> list[str]:
+    """Normalised lookup keys: raw id, vendor prefix stripped, and Claude dotted versions dashed.
+
+    OpenRouter names Anthropic models `anthropic/claude-haiku-4.5`; the native id is `claude-haiku-4-5`.
+    """
+    candidates = [model_id]
+    if "/" in model_id:
+        candidates.append(model_id.split("/", 1)[1])
+    for cand in list(candidates):
+        low = cand.lower()
+        if low != cand:
+            candidates.append(low)
+        if low.startswith("claude") and "." in low:
+            candidates.append(low.replace(".", "-"))
+    seen: set[str] = set()
+    return [c for c in candidates if not (c in seen or seen.add(c))]
+
+
 def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing | None:
     """Return pricing for `model_id`, or None when the price is unknown.
 
@@ -109,10 +127,8 @@ def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing |
     """
     if provider in FREE_PROVIDERS or model_id in ("heuristic", "random") or model_id.startswith("mock-"):
         return _ZERO
-    # Strip OpenRouter / vendor prefix (e.g. "anthropic/claude-haiku-4-5" -> "claude-haiku-4-5")
-    candidates = [model_id]
-    if "/" in model_id:
-        candidates.append(model_id.split("/", 1)[1])
+    # Strip OpenRouter / vendor prefix and dash Claude dotted versions ("anthropic/claude-haiku-4.5" -> "claude-haiku-4-5")
+    candidates = _model_id_candidates(model_id)
     for cand in candidates:
         if cand in MODEL_PRICING:
             return MODEL_PRICING[cand]
@@ -129,6 +145,48 @@ def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing |
             provider,
         )
     return None
+
+
+# Minimum cacheable prompt prefix (tokens) for Anthropic prompt caching. Shorter prefixes silently do not cache
+# (no error, cache_creation_input_tokens == 0). Source: Anthropic prompt-caching docs (checked 2026-12).
+# The minimum is NOT monotonic across generations. Longest-prefix match on the normalised model id.
+ANTHROPIC_MIN_CACHEABLE_TOKENS: dict[str, int] = {
+    "claude-opus-4-6": 4096,
+    "claude-opus-4-5": 4096,
+    "claude-haiku-4-5": 4096,
+    "claude-opus-4-7": 2048,
+    "claude-3-5-haiku": 2048,
+    "claude-3-haiku": 2048,
+    "claude-opus-4-8": 1024,
+    "claude-opus-4-1": 1024,
+    "claude-opus-4": 1024,
+    "claude-sonnet-4": 1024,  # sonnet-4, 4-5, 4-6
+    "claude-3-7-sonnet": 1024,
+    "claude-sonnet-5": 1024,
+    "claude-sonnet-5-5": 512,
+    "claude-opus-5": 512,
+    "claude-haiku-5": 512,
+    "claude-fable": 512,
+    "claude-mythos": 512,
+}
+# OpenAI automatic prompt caching only applies to prompts >= 1024 tokens.
+OPENAI_MIN_CACHEABLE_TOKENS = 1024
+
+# Default size (tokens) of the cacheable prefix the 3-block builder emits (tools + Block 1 + Block 2a).
+DEFAULT_CACHEABLE_PREFIX_TOKENS = 2900
+
+
+def min_cacheable_prefix_tokens(model_id: str, provider: str | None = None) -> int:
+    """Return the provider's minimum cacheable prefix for `model_id` (0 = unknown / no documented minimum)."""
+    cands = [c.lower() for c in _model_id_candidates(model_id)]
+    if provider == "anthropic" or any(c.startswith("claude") for c in cands):
+        for key in sorted(ANTHROPIC_MIN_CACHEABLE_TOKENS, key=len, reverse=True):
+            if any(cand.startswith(key) for cand in cands):
+                return ANTHROPIC_MIN_CACHEABLE_TOKENS[key]
+        return 1024
+    if provider in ("openai", "openrouter") and any(c.startswith(("gpt", "o1", "o3", "o4")) for c in cands):
+        return OPENAI_MIN_CACHEABLE_TOKENS
+    return 0
 
 
 def compute_cost_usd(model_id: str, usage: TokenUsage, provider: str | None = None) -> float | None:
@@ -160,6 +218,7 @@ class ModelCostProjection:
     est_calls: int
     est_cost_usd: float | None  # None = model price unknown
     est_cost_uncached_usd: float | None
+    cache_eligible: bool = True  # False when the cacheable prefix is below the model's minimum cacheable size
 
     @property
     def cache_savings_pct(self) -> float:
@@ -198,6 +257,7 @@ class TournamentCostEstimate:
                     "est_cost_usd": _round_or_none(m.est_cost_usd, 4),
                     "est_cost_uncached_usd": _round_or_none(m.est_cost_uncached_usd, 4),
                     "cache_savings_pct": round(m.cache_savings_pct, 4),
+                    "cache_eligible": m.cache_eligible,
                 }
                 for m in self.per_model
             ],
@@ -212,9 +272,10 @@ class TournamentCostEstimate:
             "|---|---:|---:|---:|---:|---:|",
         ]
         for m in self.per_model:
+            note = "" if m.cache_eligible else " (prefix < cache minimum)"
             lines.append(
                 f"| `{m.model_spec}` | {m.seats_total} | {m.est_calls} "
-                f"| {_fmt_usd(m.est_cost_usd)} | {_fmt_usd(m.est_cost_uncached_usd)} | {m.cache_savings_pct*100:.0f}% |"
+                f"| {_fmt_usd(m.est_cost_usd)} | {_fmt_usd(m.est_cost_uncached_usd)} | {m.cache_savings_pct*100:.0f}%{note} |"
             )
         lines.append(
             f"| **TOTAL** | **{sum(m.seats_total for m in self.per_model)}** | **{sum(m.est_calls for m in self.per_model)}** "
@@ -239,8 +300,14 @@ def estimate_tournament_cost(
     avg_prompt_tokens: int | None = None,
     avg_output_tokens: int = 45,
     cache_hit_rate: float = 0.78,
+    cacheable_prefix_tokens: int = DEFAULT_CACHEABLE_PREFIX_TOKENS,
 ) -> TournamentCostEstimate:
-    """Estimate USD cost for a single match or full Duplicate-Bridge tournament before spending API budget."""
+    """Estimate USD cost for a single match or full Duplicate-Bridge tournament before spending API budget.
+
+    Cache hits are only assumed when `cacheable_prefix_tokens` reaches the model's minimum cacheable prefix
+    (e.g. 4096 tokens for claude-haiku-4-5 / claude-opus-4-5, see `min_cacheable_prefix_tokens`); otherwise the
+    model is projected at full uncached input price. The harness never pads prompts to reach the minimum.
+    """
     rotations = num_players if duplicate_bridge else 1
     total_matches = num_seeds * rotations
     lineup = [models[i % len(models)] for i in range(num_players)]
@@ -281,9 +348,12 @@ def estimate_tournament_cost(
         total_in = calls * est_prompt_tok
         total_out = calls * avg_output_tokens
 
+        min_cache = min_cacheable_prefix_tokens(model_id, provider=provider)
+        cache_eligible = cacheable_prefix_tokens >= min_cache
         # Anthropic writes ~1 cache creation per round (~8 writes/seat)
-        cache_writes = seats * 8 * int(est_prompt_tok * 0.70) if provider == "anthropic" else 0
-        cache_reads = int(max(0, total_in - cache_writes) * cache_hit_rate)
+        is_anthropic = provider == "anthropic" or model_id.lower().split("/")[-1].startswith("claude")
+        cache_writes = seats * 8 * int(est_prompt_tok * 0.70) if (is_anthropic and cache_eligible) else 0
+        cache_reads = int(max(0, total_in - cache_writes) * cache_hit_rate) if cache_eligible else 0
         uncached_in = max(0, total_in - cache_reads - cache_writes)
 
         cached_cost = compute_cost_usd(
@@ -314,6 +384,7 @@ def estimate_tournament_cost(
                 est_calls=calls,
                 est_cost_usd=cached_cost,
                 est_cost_uncached_usd=uncached_cost,
+                cache_eligible=cache_eligible,
             )
         )
 
