@@ -529,3 +529,28 @@ def test_technology_secondary_offers_all_eligible_techs(monkeypatch: pytest.Monk
     assert opts is not None
     research = [o for o in opts if o.action.accept and o.action.params.get("tech_id")]
     assert len(research) == len(TECHNOLOGIES) > 10
+
+
+# ---------------------------------------------------------------------------
+# Integration: closed production packages must respect the engine's capacity rule
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed,players", [(7, 6), (42, 4)])
+def test_closed_production_options_never_exceed_capacity(tmp_path, capsys, seed: int, players: int) -> None:
+    """Offered OPT_X production packages (incl. Warfare secondary) must be legal under the capacity check.
+
+    Seed 7 / 6p reproduced 3 INSUFFICIENT_CAPACITY rejections of OPT_0 before the fix."""
+    import json
+
+    from tibench.cli import main
+
+    log_path = tmp_path / "m.jsonl"
+    assert main(["benchmark", "--players", str(players), "--seed", str(seed), "--default", "mock:heuristic", "--out", str(log_path)]) == 0
+    capsys.readouterr()
+    cap_errors = [
+        rec
+        for rec in map(json.loads, log_path.read_text().splitlines())
+        if (rec.get("validation_error") or {}).get("error") == "INSUFFICIENT_CAPACITY"
+    ]
+    assert cap_errors == []

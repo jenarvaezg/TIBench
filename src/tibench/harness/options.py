@@ -15,6 +15,7 @@ from tibench.engine.legal_domain import (
     compute_legal_domain,
     compute_production_domain,
     compute_reachable_sources,
+    space_capacity_overflow,
 )
 from tibench.engine.map_gen import count_player_plastic
 from tibench.engine.models import (
@@ -554,8 +555,13 @@ def _build_validated_unit_package(
     techs: set[str],
     wishlist: list[tuple[UnitType, int]],
 ) -> tuple[UnitBuild | None, int]:
-    """Greedily fill a Space Dock build strictly respecting cost, plastic, prod_cap, and fleet supply."""
+    """Greedily fill a Space Dock build strictly respecting cost, plastic, prod_cap, fleet supply and
+    space capacity (fighters must fit in docks/carriers, counting ships built in the same order)."""
     builds: dict[UnitType, int] = {}
+    system_id = next(
+        (sid for sid, sysm in sorted(state.systems.items()) if any(pl.planet_id == planet_id for pl in sysm.planets)),
+        None,
+    )
     units_built = 0
     rem_nf = nf_room
     final_cost = 0
@@ -572,6 +578,10 @@ def _build_validated_unit_package(
             continue
         trial = dict(builds)
         trial[utype] = trial.get(utype, 0) + cnt
+        if utype in SHIP_TYPES and system_id is not None:
+            space_extra = {u: c for u, c in trial.items() if u in SHIP_TYPES}
+            if space_capacity_overflow(state, pid, system_id, space_extra) > 0:
+                continue
         cost = production_cost(trial, pid, techs)
         if cost > 0 and select_planets_for_spend(state, pid, cost, "resources") is None:
             continue
@@ -990,10 +1000,8 @@ def build_closed_options(
             docks_on_board = count_player_plastic(state, pid, UnitType.SPACE_DOCK)
             pds_on_board = count_player_plastic(state, pid, UnitType.PDS)
             c_warn = _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
-            top_cands = sorted(mine, key=lambda x: x.resources, reverse=True)[:3]
-            mec_owned = next((p for p in mine if p.planet_id == "mecatol_rex"), None)
-            if mec_owned is not None and mec_owned not in top_cands:
-                top_cands.append(mec_owned)
+            # Offer every controlled planet (best resources first) so no legal placement is hidden.
+            top_cands = sorted(mine, key=lambda x: (-x.resources, x.planet_id))
             for p in top_cands:
                 if p.unit_count(UnitType.SPACE_DOCK) == 0 and docks_on_board < 3:
                     opts.append(
