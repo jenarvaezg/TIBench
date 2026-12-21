@@ -2,7 +2,8 @@
 // Uses periodic checkpoints (every 64 events) + LRU cache instead of cloning state on every event,
 // giving 30x lower RAM usage and <0.5ms random-access scrubbing across 5,000+ event logs.
 
-import { DEFAULT_FACTION_COLORS, UNIT_ABBR, UNIT_INFO } from "./catalog.js";
+import { UNIT_ABBR, UNIT_INFO } from "./catalog.js";
+import { sanitizeFactionColors } from "./sanitize.js";
 
 const CHECKPOINT_STRIDE = 64;
 
@@ -490,6 +491,16 @@ export function applyEvent(state, ev) {
       state.active_player_idx = p.active_player_idx;
       break;
 
+    // Deliberately not modelled: the viewer never displays decks or engine-internal queues and does not
+    // track the draws/pops that maintain them, so mirroring only these events would leave half-updated
+    // state. Listed explicitly so new engine events are a conscious decision, not a silent default.
+    case "SECONDARY_QUEUE_SET":
+    case "NEGOTIATION_QUEUE_UPDATED":
+    case "STATUS_SCORE_STEP_DONE":
+    case "ACTION_CARD_DECK_RESHUFFLED":
+    case "AGENDA_DECK_REORDERED":
+      break;
+
     case "SECONDARY_RESOLVED":
       if (p.spend_strategy_token && state.players[p.faction]) {
         state.players[p.faction].strategy_tokens -= 1;
@@ -593,6 +604,14 @@ export function applyEvent(state, ev) {
       }
       break;
     }
+
+    case "AGENDA_RIDER_ADDED":
+      // Imperial Rider resolved through the reactive stack (engine: events.py AGENDA_RIDER_ADDED).
+      if (p.faction) {
+        state.agenda_riders = state.agenda_riders || {};
+        state.agenda_riders[p.faction] = p.outcome;
+      }
+      break;
 
     case "AGENDA_BRIBERY_ADDED": {
       const f = p.faction;
@@ -767,15 +786,16 @@ export class MatchStore {
 
   reset() {
     this.matchHeader = null;
-    this.factionColors = { ...DEFAULT_FACTION_COLORS };
+    this.factionColors = sanitizeFactionColors(null);
     this.events = [];          // [{ event, focusSystems, category }]
     this.checkpoints = new Map(); // frameIdx -> deep cloned state
     this.stateCache = new Map();  // small LRU of recent frames
     this.liveState = null;
-    this.lastLoadedLineCount = 0;
+    this.lastLoadedLineCount = 0;  // lines consumed so far (incl. skipped corrupt ones)
+    this.skippedLines = 0;
     this.roundFirstIdx = new Map();
     this.messages = [];
-    this.seenMessageKeys = new Set();
+    this.seenMessageSeqs = new Set();
     this.llmTraces = [];       // [{ ...rec, frameIdx }]
     this.llmStats = {};
     this.tokensByRound = {};
@@ -826,23 +846,38 @@ export class MatchStore {
     return "normal";
   }
 
+  // Messages are mirrored as both a DIPLOMACY_MESSAGE_SENT event and a `message` record with the same
+  // event seq: dedupe on that seq (identical text sent twice is two real messages).
+  _addMessage(msg, dedupeSeq = msg.seq) {
+    if (dedupeSeq != null) {
+      if (this.seenMessageSeqs.has(dedupeSeq)) return;
+      this.seenMessageSeqs.add(dedupeSeq);
+    }
+    this.messages.push(msg);
+  }
+
+  // Ingest NEW complete .jsonl lines (the caller tracks what it has already passed in).
+  // A line that is not valid JSON is skipped with a warning instead of stalling the stream.
   ingestLines(lines, resetAll = false) {
     if (resetAll) this.reset();
     let added = false;
 
-    for (let li = this.lastLoadedLineCount; li < lines.length; li++) {
+    for (const line of lines) {
+      this.lastLoadedLineCount += 1;
       let rec;
       try {
-        rec = JSON.parse(lines[li]);
-      } catch {
-        break; // partial write in LIVE mode
+        rec = JSON.parse(line);
+      } catch (err) {
+        this.skippedLines += 1;
+        console.warn(`Skipping corrupt .jsonl line #${this.lastLoadedLineCount}: ${err.message}`);
+        continue;
       }
-      this.lastLoadedLineCount = li + 1;
+      if (!rec || typeof rec !== "object") continue;
       added = true;
 
       if (rec.record_type === "match_header") {
         this.matchHeader = rec;
-        this.factionColors = { ...DEFAULT_FACTION_COLORS, ...(rec.faction_colors || {}) };
+        this.factionColors = sanitizeFactionColors(rec.faction_colors);
         this.liveState = cloneObj(rec.initial_state);
         const startEv = { seq: 0, round: 1, phase: this.liveState.phase, event_type: "MATCH_START", actor: null, payload: {} };
         this.events.push({ event: startEv, focusSystems: [], category: "normal" });
@@ -917,20 +952,16 @@ export class MatchStore {
           }
         } else if (rec.event_type === "DIPLOMACY_MESSAGE_SENT") {
           const m = rec.payload?.message || rec.payload || {};
-          const key = `msg:${rec.round}:${m.sender}:${m.content}`;
-          if (!this.seenMessageKeys.has(key)) {
-            this.seenMessageKeys.add(key);
-            this.messages.push({
-              kind: "message",
-              seq: rec.seq,
-              frameIdx: idx,
-              round: rec.round,
-              sender: m.sender || rec.actor,
-              channel: m.channel || "public",
-              recipients: m.recipients || [],
-              content: m.content || "",
-            });
-          }
+          this._addMessage({
+            kind: "message",
+            seq: rec.seq,
+            frameIdx: idx,
+            round: rec.round,
+            sender: m.sender || rec.actor,
+            channel: m.channel || "public",
+            recipients: m.recipients || [],
+            content: m.content || "",
+          });
         } else if (
           rec.event_type === "TRANSACTION_PROPOSED" ||
           rec.event_type === "TRANSACTION_COUNTERED" ||
@@ -959,22 +990,21 @@ export class MatchStore {
         }
         this._recordRoundMetrics(this.liveState);
       } else if (rec.record_type === "message") {
-        const key = `msg:${rec.round}:${rec.sender}:${rec.content}`;
-        if (!this.seenMessageKeys.has(key)) {
-          this.seenMessageKeys.add(key);
-          const lastIdx = Math.max(0, this.events.length - 1);
-          const lastSeq = this.events[lastIdx]?.event?.seq || 0;
-          this.messages.push({
-            kind: "message",
-            seq: rec.seq ?? lastSeq,
-            frameIdx: lastIdx,
-            round: rec.round,
-            sender: rec.sender,
-            channel: rec.channel || "public",
-            recipients: rec.recipients || [],
-            content: rec.content || "",
-          });
-        }
+        const lastIdx = Math.max(0, this.events.length - 1);
+        const lastEv = this.events[lastIdx]?.event;
+        const lastSeq = lastEv?.seq || 0;
+        // Legacy records without seq: they mirror the DIPLOMACY_MESSAGE_SENT event just before them.
+        const dedupeSeq = rec.seq ?? (lastEv?.event_type === "DIPLOMACY_MESSAGE_SENT" ? lastSeq : null);
+        this._addMessage({
+          kind: "message",
+          seq: rec.seq ?? lastSeq,
+          frameIdx: lastIdx,
+          round: rec.round,
+          sender: rec.sender,
+          channel: rec.channel || "public",
+          recipients: rec.recipients || [],
+          content: rec.content || "",
+        }, dedupeSeq);
       } else if (rec.record_type === "llm_trace") {
         const frameIdx = Math.max(0, this.events.length - 1);
         this.llmTraces.push({ ...rec, frameIdx });
