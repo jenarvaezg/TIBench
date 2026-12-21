@@ -6,6 +6,7 @@ import random
 
 from tibench.bots.base import safe_fallback_action
 from tibench.engine.combat import auto_assign_hits
+from tibench.engine.legal_domain import remaining_fighter_capacity
 from tibench.engine.map_gen import can_ship_reach, count_player_plastic
 from tibench.engine.models import (
     ActionCommand,
@@ -324,8 +325,10 @@ class RandomBot:
 
             builds: list[UnitBuild] = []
             docks = [p for p in target_sys.planets if p.owner == pid and p.unit_count(UnitType.SPACE_DOCK) > 0]
-            if docks:
-                b = self._random_build(state, pid, target_id, docks[0].planet_id)
+            enemy_here = any(o != pid and efl.total_ships() > 0 for o, efl in target_sys.space_units.items())
+            if docks and not enemy_here:
+                # Ships arriving with `moves` consume fleet supply before production happens
+                b = self._random_build(state, pid, target_id, docks[0].planet_id, nf_room_override=nf_room)
                 if b is not None:
                     builds.append(b)
 
@@ -339,7 +342,12 @@ class RandomBot:
         return None
 
     def _random_build(
-        self, state: AuthoritativeState, pid: FactionId, system_id: str, planet_id: str
+        self,
+        state: AuthoritativeState,
+        pid: FactionId,
+        system_id: str,
+        planet_id: str,
+        nf_room_override: int | None = None,
     ) -> UnitBuild | None:
         pl = state.players[pid]
         techs = set(pl.technologies)
@@ -354,7 +362,8 @@ class RandomBot:
         existing_fl = sys.space_units.get(pid)
         existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
-        nf_room = max(0, fleet_lim - existing_nf)
+        nf_room = max(0, fleet_lim - existing_nf) if nf_room_override is None else max(0, nf_room_override)
+        fighter_room = remaining_fighter_capacity(state, pid, system_id)
 
         # Pick 1 affordable unit type (only Infantry if Space Dock is blockaded by enemy ships)
         is_blockaded = any(
@@ -373,6 +382,10 @@ class RandomBot:
             if u in NON_FIGHTER_SHIPS and nf_room <= 0:
                 continue
             cnt = 2 if spec.cost == 0.5 and prod_cap >= 2 else 1
+            if u == UnitType.FIGHTER:
+                cnt = min(cnt, fighter_room)
+                if cnt <= 0:
+                    continue
             cost = production_cost({u: cnt}, pid, techs)
             if cost <= budget and cnt <= prod_cap:
                 return UnitBuild(planet_id=planet_id, units={u: cnt})
