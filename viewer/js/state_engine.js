@@ -369,7 +369,8 @@ export function applyEvent(state, ev) {
       const pl = state.players[p.faction];
       if (pl) {
         if (!pl.technologies.includes(p.tech_id)) pl.technologies.push(p.tech_id);
-        (p.spent_planets || []).forEach(pid => {
+        // specialty_planets were exhausted to skip prerequisites (LRR 90.14)
+        [...(p.spent_planets || []), ...(p.specialty_planets || [])].forEach(pid => {
           const f = findPlanet(state, pid);
           if (f) f.planet.exhausted = true;
         });

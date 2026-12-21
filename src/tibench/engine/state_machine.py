@@ -11,7 +11,7 @@ Covers:
   Xxcha Quash, Barony Munitions Reserves, Hacan Wrath of Kenara, and Minister of Peace.
 - Atomic Transactions (`propose_transaction` / `respond_transaction`) with TradeBundle validation
   (neighbors + Hacan Guild Ships/Arbiters, max 1 tx/pair/turn, max 1 promissory note/side/tx).
-- Event-sourced Diplomacy messages (`send_message`, max 2/player/window, 400 chars).
+- Event-sourced Diplomacy messages (`send_message`, max 3/player/window, 400 chars).
 - Pure read-only `get_legal_domain(decision)` for Variant B harness & tools.
 """
 
