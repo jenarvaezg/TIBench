@@ -502,7 +502,8 @@ def test_openrouter_anthropic_requests_carry_cache_control(monkeypatch: pytest.M
     out = asyncio.run(ad.complete(blocks))
     sys_msg = captured["messages"][0]
     assert sys_msg["content"][0]["cache_control"] == {"type": "ephemeral"}
-    assert out.truncated and out.finish_reason == "length" and out.tool_name == "pass_turn"
+    # Truncated reply from a provider with native tool calling: the text is never executed as a call.
+    assert out.truncated and out.finish_reason == "length" and out.tool_name is None
 
 
 # ---------------------------------------------------------------------------
