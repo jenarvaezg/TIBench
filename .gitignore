@@ -9,6 +9,7 @@ __pycache__/
 .mypy_cache/
 .hypothesis/
 dist/
+*.whl
 build/
 *.egg-info/
 logs/*

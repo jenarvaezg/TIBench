@@ -20,11 +20,13 @@ Ver especificación completa y decisión arquitectónica **ADR-001 (Variant B)**
 - **Visualizador Galáctico 3D Interactivo (`viewer/index.html`) — [Ver Demo 3D en vivo en GitHub Pages](https://jenarvaezg.github.io/TIBench/)**:
   - Motor **WebGL2 Instanced + WebAssembly** con **miniaturas 3D esculpidas de TI4**, **Hangar 3D / cargador `.STL` y `.OBJ`** (global o por facción), seguimiento en directo (`🔴 LIVE`), pestaña **Fichas**, inspector de sistemas, telemetría LLM y **Chat** diplomático sincronizado.
 
-## Inicio Rápido (Python 3.15 + `uv`)
+## Inicio Rápido (Python ≥ 3.11 + `uv`; desarrollo con 3.15)
 
 ```powershell
-# Instalar dependencias
+# Instalar dependencias (motor, bots, viewer y tests)
 uv sync --extra dev
+# ...o, para modelos por API/Ollama (SDKs de OpenAI, Anthropic y Google; necesario para `benchmark`/`tournament` con LLMs):
+uv sync --extra dev --extra llm
 
 # 1. Simular partida rápida con bots deterministas
 uv run python -m tibench.cli simulate --players 6 --seed 42 --bots heuristic --out logs/demo_6p_42.jsonl
@@ -41,7 +43,8 @@ uv run python -m tibench.cli eval-diplomacy logs/v2_variantb_4x_qwen7b.jsonl
 # 5. Ejecutar un torneo Duplicate Bridge con ratings Plackett-Luce
 uv run python -m tibench.cli tournament --players 4 --seeds 42,7 --model mock:heuristic --model mock:random --model heuristic --model random --out-dir logs/tournament_demo
 
-# 6. Abrir el visualizador galáctico interactivo (soporta &live=1 para ver en directo)
+# 6. Abrir el visualizador galáctico interactivo (soporta &live=1 para ver en directo).
+#    Requiere un checkout del repo (sirve viewer/ y logs/ en 127.0.0.1); --log debe estar dentro de logs/.
 uv run python -m tibench.cli view --port 8765 --log logs/v2_variantb_4x_qwen7b.jsonl
 
 # 7. Lint y suite de tests

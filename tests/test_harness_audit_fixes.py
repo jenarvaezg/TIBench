@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import json
 import logging
@@ -24,6 +25,19 @@ from tibench.harness.metrics import FALLBACK_RATE_WARN_THRESHOLD, HarnessMatchRe
 from tibench.harness.options import build_closed_options
 from tibench.harness.runner import run_harness_match
 from tibench.rules import FactionId
+
+
+def _missing(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is None
+    except ModuleNotFoundError:  # parent package (e.g. `google`) absent
+        return True
+
+
+# Provider SDKs live in the optional `llm` extra (`uv sync --extra llm`).
+needs_anthropic = pytest.mark.skipif(_missing("anthropic"), reason="requires the `llm` extra (anthropic)")
+needs_openai = pytest.mark.skipif(_missing("openai"), reason="requires the `llm` extra (openai)")
+needs_genai = pytest.mark.skipif(_missing("google.genai"), reason="requires the `llm` extra (google-genai)")
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -86,6 +100,7 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+@needs_anthropic
 @pytest.mark.asyncio
 async def test_anthropic_request_is_accepted_by_sdk_and_uses_auto_tool_choice() -> None:
     from anthropic.resources.messages import AsyncMessages
@@ -122,6 +137,7 @@ async def test_anthropic_request_is_accepted_by_sdk_and_uses_auto_tool_choice() 
     assert body["tool_choice"]["type"] == "auto"
 
 
+@needs_anthropic
 @pytest.mark.asyncio
 async def test_anthropic_text_reply_is_parsed_with_fallback_extractor() -> None:
     import httpx2
@@ -147,6 +163,7 @@ def test_default_anthropic_model_is_priced() -> None:
 # ---------------------------------------------------------------------------
 
 
+@needs_anthropic
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "expected_requests"), [(400, 1), (401, 1), (404, 1), (429, 4), (500, 4), (529, 4)])
 async def test_anthropic_retries_only_transient_status(no_backoff: None, status: int, expected_requests: int) -> None:
@@ -167,6 +184,7 @@ async def test_anthropic_retries_only_transient_status(no_backoff: None, status:
     assert calls["n"] == expected_requests
 
 
+@needs_openai
 def test_openai_client_has_sdk_retries_disabled_and_predicate() -> None:
     import httpx2 as httpx
     import openai
@@ -333,6 +351,7 @@ async def test_engine_exception_is_treated_as_validation_error(monkeypatch: pyte
 # ---------------------------------------------------------------------------
 
 
+@needs_openai
 def test_openrouter_does_not_leak_openai_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-SECRET")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
@@ -346,6 +365,7 @@ def test_openrouter_does_not_leak_openai_key(monkeypatch: pytest.MonkeyPatch) ->
     assert "openrouter.ai" in str(a._client.base_url)
 
 
+@needs_openai
 def test_openai_key_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="OPENAI_API_KEY"):
@@ -363,6 +383,7 @@ def test_openai_key_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+@needs_genai
 def test_gemini_retry_predicate() -> None:
     from google.genai import errors
 
@@ -392,6 +413,7 @@ def test_gemini_retry_predicate() -> None:
 # ---------------------------------------------------------------------------
 
 
+@needs_genai
 def test_gemini_thinking_budget_defaults_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
     f = adapters_mod._default_gemini_thinking_budget
     assert f("gemini-2.5-flash-lite") == 0  # 256 is below Flash-Lite's 512 minimum
