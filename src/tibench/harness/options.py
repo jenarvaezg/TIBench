@@ -43,6 +43,7 @@ from tibench.engine.objectives import (
     can_score_objective,
     controlled_planets,
     ready_influence,
+    ready_resources,
     select_planets_for_spend,
 )
 from tibench.rules.cards import OBJECTIVES, STRATEGY_CARDS
@@ -579,6 +580,36 @@ def _build_validated_unit_package(
     return UnitBuild(planet_id=planet_id, units=builds), final_cost
 
 
+def _scoring_spend_warning(
+    state: AuthoritativeState,
+    pid: FactionId,
+    *,
+    res_cost: int = 0,
+    inf_cost: int = 0,
+) -> str:
+    """Warn if spending res_cost/inf_cost would drop player below an unscored Public spend objective."""
+    if res_cost <= 0 and inf_cost <= 0:
+        return ""
+    pl = state.players[pid]
+    scored = set(pl.scored_objectives)
+    cur_res = ready_resources(state, pid) + pl.trade_goods
+    cur_inf = ready_influence(state, pid) + pl.trade_goods
+    _RES_OBJS = (("erect_a_monument", 8), ("found_a_golden_age", 16))
+    _INF_OBJS = (("sway_the_council", 8), ("manipulate_galactic_law", 16))
+    warns: list[str] = []
+    if res_cost > 0:
+        for oid, req in _RES_OBJS:
+            if oid in state.revealed_public_objectives and oid not in scored:
+                if cur_res >= req > cur_res - res_cost:
+                    warns.append(f"{oid}({req}res)")
+    if inf_cost > 0:
+        for oid, req in _INF_OBJS:
+            if oid in state.revealed_public_objectives and oid not in scored:
+                if cur_inf >= req > cur_inf - inf_cost:
+                    warns.append(f"{oid}({req}inf)")
+    return f" [WARN: drops below {', '.join(warns)}!]" if warns else ""
+
+
 def _build_produce_units_options(
     state: AuthoritativeState, decision: PendingDecision
 ) -> list[ClosedOption]:
@@ -676,10 +707,11 @@ def _build_produce_units_options(
         if key not in seen:
             seen.add(key)
             u_str = ", ".join(f"{c}x {u.value}" for u, c in sorted(pkg.units.items(), key=lambda kv: kv[0].value))
+            warn = _scoring_spend_warning(state, pid, res_cost=cost)
             opts.append(
                 ClosedOption(
                     option_id=f"OPT_{len(opts)}",
-                    label=f"{tag} on {dock_pid} (cost {cost} res): {u_str}",
+                    label=f"{tag} on {dock_pid} (cost {cost} res): {u_str}{warn}",
                     action=act,
                 )
             )
@@ -825,10 +857,11 @@ def build_closed_options(
             max_tok = min(3, max_inf // 3)
             for k in range(1, max_tok + 1):
                 if select_planets_for_spend(state, pid, k * 3, "influence") is not None:
+                    warn = _scoring_spend_warning(state, pid, inf_cost=k * 3)
                     opts.append(
                         ClosedOption(
                             option_id=f"OPT_{len(opts)}",
-                            label=f"Accept Leadership secondary: spend {k * 3} influence for +{k} tactic token(s)",
+                            label=f"Accept Leadership secondary: spend {k * 3} influence for +{k} tactic token(s){warn}",
                             action=ResolveSecondaryAction(card_id=card, accept=True, params={"tokens": k}),
                         )
                     )
@@ -841,11 +874,12 @@ def build_closed_options(
                 if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
             ]
             cost_lbl = "FREE (Jol-Nar Brilliant)" if pid == FactionId.JOL_NAR else "1 strat token + 4 res"
+            tech_warn = "" if pid == FactionId.JOL_NAR else _scoring_spend_warning(state, pid, res_cost=4)
             for tid in elig:
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label=f"Accept Technology secondary ({cost_lbl}): research {tid}",
+                        label=f"Accept Technology secondary ({cost_lbl}): research {tid}{tech_warn}",
                         action=ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": tid}),
                     )
                 )
@@ -913,10 +947,11 @@ def build_closed_options(
                     if key not in seen_wf:
                         seen_wf.add(key)
                         u_str = ", ".join(f"{c}x {u.value}" for u, c in sorted(pkg.units.items(), key=lambda kv: kv[0].value))
+                        wf_warn = _scoring_spend_warning(state, pid, res_cost=cost)
                         opts.append(
                             ClosedOption(
                                 option_id=f"OPT_{len(opts)}",
-                                label=f"Accept Warfare secondary (1 strat token, {cost} res): {tag} on {dock_pid} [{u_str}]",
+                                label=f"Accept Warfare secondary (1 strat token, {cost} res): {tag} on {dock_pid} [{u_str}]{wf_warn}",
                                 action=act,
                             )
                         )

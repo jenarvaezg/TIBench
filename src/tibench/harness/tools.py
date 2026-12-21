@@ -57,8 +57,14 @@ class SendMessageArgs(BaseModel):
 class ProposeTransactionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target_player: FactionId
-    offer: TradeBundle = Field(default_factory=TradeBundle)
-    request: TradeBundle = Field(default_factory=TradeBundle)
+    offer: TradeBundle = Field(
+        default_factory=TradeBundle,
+        description="Items YOU give (all integers >= 0, NEVER negative).",
+    )
+    request: TradeBundle = Field(
+        default_factory=TradeBundle,
+        description="Items THEY give you (all integers >= 0, NEVER negative).",
+    )
     non_binding_note: str | None = None
 
 
@@ -70,8 +76,14 @@ class ChooseOptionArgs(BaseModel):
 class RespondTransactionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["accept", "decline", "counter_offer"]
-    offer: TradeBundle | None = None
-    request: TradeBundle | None = None
+    offer: TradeBundle | None = Field(
+        default=None,
+        description="Counter-offer items YOU give (all integers >= 0, NEVER negative).",
+    )
+    request: TradeBundle | None = Field(
+        default=None,
+        description="Counter-offer items THEY give you (all integers >= 0, NEVER negative).",
+    )
     non_binding_note: str | None = None
 
 

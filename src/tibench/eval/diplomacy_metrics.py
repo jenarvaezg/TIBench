@@ -179,7 +179,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
     # Pre-scan events to record hostile actions (combat started between attacker & defender)
     hostile_events: list[tuple[int, int, str, str, str]] = []  # (seq, round, attacker, defender, detail)
     # Track recent messages to check if recipient's next activation avoided attacking sender
-    pending_msg_checks: list[tuple[int, str, list[str]]] = []  # (seq, sender, recipients)
+    pending_msg_checks: list[tuple[int, str, str, list[str]]] = []  # (seq, sender, channel, recipients)
 
     # Track open accepted-deal non-binding promises to audit
     active_promises: list[PromiseAuditRecord] = []
@@ -228,7 +228,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             else:
                 m.public_messages += 1
                 targets = [f for f in per_player if f != sender]
-            pending_msg_checks.append((seq, sender, targets))
+            pending_msg_checks.append((seq, sender, channel, targets))
 
             content = str(msg_obj.get("content") or "")
             if _NON_AGGRESSION_RE.search(content) and len(targets) == 1:
@@ -290,7 +290,8 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                         or bool(req_b.get("promissory_notes"))
                         or bool(req_b.get("action_cards"))
                     )
-                    if off_has and not req_has:
+                    if off_has != req_has:
+                        # Exclude one-sided giveaways in either direction (proposer or target giving items for 0)
                         pm.giveaway_deals_accepted += 1
                 else:
                     pm.transactions_declined += 1
@@ -362,21 +363,41 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 activations_by_faction.setdefault(actor, []).append((seq, sid, False))
 
     hostile_by_pair_after = hostile_events
-    for msg_seq, sender, targets in pending_msg_checks:
+    for msg_seq, sender, channel, targets in pending_msg_checks:
         sm = ensure_player(sender)
-        for t in targets:
-            next_acts = [a for a in activations_by_faction.get(t, []) if a[0] > msg_seq]
-            if not next_acts:
-                continue
-            next_seq, _sid, _ = next_acts[0]
-            # Check if t initiated combat against sender before or on next_seq + 10
-            attacked_sender = any(
-                msg_seq < h_seq <= next_seq + 10 and att == t and dfn == sender
-                for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
-            )
-            sm.messages_with_observed_followup += 1
-            if not attacked_sender:
-                sm.messages_followed_by_peaceful_turn += 1
+        if channel == "public":
+            # Count a public broadcast as ONE aggregate follow-up (prevents 5x inflation from spamming public chat)
+            any_obs = False
+            any_attack = False
+            for t in targets:
+                next_acts = [a for a in activations_by_faction.get(t, []) if a[0] > msg_seq]
+                if not next_acts:
+                    continue
+                any_obs = True
+                next_seq, _sid, _ = next_acts[0]
+                if any(
+                    msg_seq < h_seq <= next_seq + 10 and att == t and dfn == sender
+                    for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
+                ):
+                    any_attack = True
+                    break
+            if any_obs:
+                sm.messages_with_observed_followup += 1
+                if not any_attack:
+                    sm.messages_followed_by_peaceful_turn += 1
+        else:
+            for t in targets:
+                next_acts = [a for a in activations_by_faction.get(t, []) if a[0] > msg_seq]
+                if not next_acts:
+                    continue
+                next_seq, _sid, _ = next_acts[0]
+                attacked_sender = any(
+                    msg_seq < h_seq <= next_seq + 10 and att == t and dfn == sender
+                    for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
+                )
+                sm.messages_with_observed_followup += 1
+                if not attacked_sender:
+                    sm.messages_followed_by_peaceful_turn += 1
 
     return MatchDiplomacyReport(
         match_id=match_id,

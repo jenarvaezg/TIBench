@@ -182,6 +182,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
     vp_live: dict[str, int] = {}
     mecatol_owner: str | None = None
     mecatol_counted_rounds: set[int] = set()
+    holy_planet_id: str | None = None
     # Track whether each player's most recent activation had a non-empty move, landing, or production
     open_activation_productive: dict[str, bool] = {}
 
@@ -258,8 +259,22 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     fid = p.get("faction")
                     if fid:
                         ensure(fid).planets_claimed += 1
-                        if p.get("planet_id") == "mecatol_rex":
+                        pid_c = p.get("planet_id")
+                        if pid_c == "mecatol_rex":
                             mecatol_owner = fid
+                        if holy_planet_id is not None and pid_c == holy_planet_id:
+                            prev_o = p.get("previous_owner")
+                            if prev_o and prev_o != fid:
+                                vp_live[prev_o] = max(0, vp_live.get(prev_o, 0) - 1)
+                                pprev = ensure(prev_o)
+                                pprev.vp_sources["agenda"] = max(0, pprev.vp_sources.get("agenda", 0) - 1)
+                                pprev.vp_by_round[rnd] = vp_live[prev_o]
+                            if prev_o != fid:
+                                vp_live[fid] = vp_live.get(fid, 0) + 1
+                                pnew = ensure(fid)
+                                pnew.vp_sources["agenda"] = pnew.vp_sources.get("agenda", 0) + 1
+                                pnew.vp_gain_rounds.append(rnd)
+                                pnew.vp_by_round[rnd] = vp_live[fid]
 
                 elif et == "CUSTODIANS_CLAIMED":
                     fid = p.get("faction")
@@ -345,6 +360,10 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     fid = p.get("faction")
                     if fid:
                         ensure(fid).action_cards_played += 1
+
+                elif et == "LAW_ENACTED":
+                    if p.get("agenda_id") == "holy_planet_of_ixth":
+                        holy_planet_id = str(p.get("elected_outcome") or "") or None
 
                 elif et == "AGENDA_RESOLVED":
                     agendas_resolved += 1

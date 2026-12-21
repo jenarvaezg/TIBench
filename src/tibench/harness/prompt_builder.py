@@ -355,7 +355,7 @@ def _decision_call_guide(
                     ex_call = 'respond_transaction({"decision": "counter_offer", "offer": {...}, "request": {...}})'
                 lines.append(
                     f"OR send 1 non-empty counter-offer via `{ex_call}` "
-                    f"(MUST include `decision`, do NOT include `target_player`! Never request trade_goods if partner has 0TG; requesting commodities gives you TG!). Balances: "
+                    f"(MUST include `decision`, NO `target_player`, all counts >= 0 NEVER negative! Requesting commodities gives you TG). Balances: "
                     f"you={my_tg}TG/{my_cm}Cm; {legal_domain.get('partner_faction')}={p_tg}TG/{p_cm}Cm; "
                     f"action_cards allowed={legal_domain.get('can_trade_action_cards', False)}."
                 )
@@ -390,7 +390,7 @@ def _decision_call_guide(
             ) or "none"
             lines.append(
                 f"BALANCES: You({decision.player_id.value})={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
-                f"Partners: {p_bal} | Requesting commodities gives you TG (never ask 0TG partner for TG)."
+                f"Partners: {p_bal} | All trade counts >= 0 (NEVER negative); requesting commodities gives you TG."
             )
             if leader and int(leader.get("vp", 0)) >= 7 and leader.get("faction") != decision.player_id.value:
                 lines.append(
@@ -682,6 +682,11 @@ class ThreeBlockPromptBuilder:
                     "d_mec": s["distance_to_mecatol"],
                     "unowned": s["unowned_planets"],
                     "enemy_ships": s["enemy_ships"],
+                    **(
+                        {"atk_pwr": s["atk_pwr"], "def_pwr": s["def_pwr"]}
+                        if s.get("enemy_ships", 0) > 0 and "atk_pwr" in s
+                        else {}
+                    ),
                     "dock": s["has_friendly_dock"],
                     "can_invade": s["can_carry_infantry"],
                 }

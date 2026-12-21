@@ -660,3 +660,53 @@ def test_auditor_fixes_ratings_bonus_objectives_chat_bot_rulebook() -> None:
     assert all(e["id"] != "sol" for e in res_combat["matches"])
     res_tie = lookup_rule("tiebreaker winner", max_results=2)
     assert any(e["id"] == "tiebreakers" for e in res_tie["matches"])
+
+
+def test_cycle3_force_ratio_scoring_guard_and_holy_planet_analytics(tmp_path: Path) -> None:
+    """Verify atk_pwr/def_pwr hints, spend-objective WARN labels, and holy_planet_of_ixth VP analytics."""
+    from tibench.engine.legal_domain import compute_activatable_systems
+    from tibench.engine.models import PendingDecision
+
+    eng = GameEngine.create("cycle3_rsi", seed=42, num_players=4)
+    st = eng.state
+    # 1. Force ratio: place enemy Cruiser adjacent to Sol home -> activatable_systems reports atk_pwr & def_pwr!
+    from tibench.engine.map_gen import get_adjacent_systems
+
+    adj_sid = next(
+        sid
+        for sid in get_adjacent_systems(st, "home_sol", include_wormholes=False)
+        if st.systems[sid].anomaly is None
+    )
+    st.systems[adj_sid].get_fleet(FactionId.BARONY).units[UnitType.CRUISER] = 1
+    acts = {a["system_id"]: a for a in compute_activatable_systems(st, FactionId.SOL)}
+    assert adj_sid in acts
+    assert acts[adj_sid]["atk_pwr"] > 0 and acts[adj_sid]["def_pwr"] > 0
+    # Peaceful home system must NOT include atk_pwr/def_pwr noise
+    assert "atk_pwr" not in acts["home_sol"]
+
+    # 2. Scoring guard WARN on produce_units when erect_a_monument (8 res) is unscored and spending drops below 8
+    st.revealed_public_objectives.append("erect_a_monument")
+    st.players[FactionId.SOL].trade_goods = 4  # Jord (4 res) + 4 TG = 8 res exact!
+    prod_dec = PendingDecision(
+        decision_id="prod_warn",
+        kind="produce_units",
+        player_id=FactionId.SOL,
+        context={"system_id": "home_sol"},
+    )
+    prod_opts = build_closed_options(st, prod_dec)
+    assert prod_opts is not None
+    assert any("WARN: drops below erect_a_monument" in o.label for o in prod_opts)
+
+    # 3. holy_planet_of_ixth capture VP shift tracked in match_analytics
+    log_p = tmp_path / "holy_ixth.jsonl"
+    recs = [
+        {"record_type": "match_header", "match_id": "h1", "seed": 1, "num_players": 4, "initial_state": {"players": {"sol": {}, "hacan": {}}}},
+        {"record_type": "event", "seq": 1, "round": 2, "event_type": "LAW_ENACTED", "actor": None, "payload": {"agenda_id": "holy_planet_of_ixth", "elected_outcome": "meer"}},
+        {"record_type": "event", "seq": 2, "round": 2, "event_type": "VP_CHANGED", "actor": "sol", "payload": {"faction": "sol", "delta": 1, "reason": "holy_planet_of_ixth"}},
+        {"record_type": "event", "seq": 3, "round": 3, "event_type": "PLANET_CLAIMED", "actor": "hacan", "payload": {"faction": "hacan", "planet_id": "meer", "previous_owner": "sol"}},
+    ]
+    log_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    rep = analyze_match(log_p)
+    assert rep.per_player["sol"].vp_final == 0
+    assert rep.per_player["hacan"].vp_final == 1
+    assert rep.per_player["hacan"].vp_sources.get("agenda") == 1

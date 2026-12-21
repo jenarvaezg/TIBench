@@ -147,30 +147,57 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
             for s in reach["reachable_sources"]
         )
         unowned_cnt = sum(1 for p in sys.planets if p.owner is None)
-        results.append(
-            {
-                "system_id": sid,
-                "distance_from_home": hex_distance(sys.coords, home_coords),
-                "distance_to_mecatol": hex_distance(sys.coords, (0, 0)),
-                "unowned_planets": unowned_cnt,
-                "has_friendly_dock": has_dock,
-                "reachable_source_count": len(reach["reachable_sources"]),
-                "max_reachable_capacity": max_cap,
-                "can_carry_infantry": can_carry_inf,
-                "enemy_ships": enemy_ships,
-                "planets": [
-                    {
-                        "planet_id": p.planet_id,
-                        "res": p.resources,
-                        "inf": p.influence,
-                        "owner": p.owner.value if p.owner else None,
-                        "infantry": p.unit_count(UnitType.INFANTRY),
-                        "pds": p.unit_count(UnitType.PDS),
-                    }
-                    for p in sys.planets
-                ],
-            }
-        )
+        atk_pwr = 0
+        def_pwr = 0
+        if enemy_ships > 0:
+            my_techs = set(pl.technologies)
+            for src in reach["reachable_sources"]:
+                cap_rem = int(src["max_possible_capacity"])
+                for u_str, info in src["reachable_ships"].items():
+                    ut = UnitType(u_str)
+                    spec = get_unit_spec(ut, faction, my_techs)
+                    cnt = int(info["max_count"])
+                    atk_pwr += cnt * (max(1, 11 - spec.combat) * spec.combat_dice + (3 if spec.sustain_damage else 0))
+                carry_f = min(int(src["fighters_in_space"]), cap_rem)
+                if carry_f > 0:
+                    fspec = get_unit_spec(UnitType.FIGHTER, faction, my_techs)
+                    atk_pwr += carry_f * max(1, 11 - fspec.combat) * fspec.combat_dice
+            for ef, efl in sys.space_units.items():
+                if ef == faction:
+                    continue
+                etechs = set(state.players[ef].technologies)
+                for ut, cnt in efl.units.items():
+                    if cnt <= 0 or ut == UnitType.INFANTRY:
+                        continue
+                    spec = get_unit_spec(ut, ef, etechs)
+                    undam = max(0, cnt - efl.damaged.get(ut, 0)) if spec.sustain_damage else 0
+                    def_pwr += cnt * max(1, 11 - spec.combat) * spec.combat_dice + undam * 3
+        entry_dict: dict[str, Any] = {
+            "system_id": sid,
+            "distance_from_home": hex_distance(sys.coords, home_coords),
+            "distance_to_mecatol": hex_distance(sys.coords, (0, 0)),
+            "unowned_planets": unowned_cnt,
+            "has_friendly_dock": has_dock,
+            "reachable_source_count": len(reach["reachable_sources"]),
+            "max_reachable_capacity": max_cap,
+            "can_carry_infantry": can_carry_inf,
+            "enemy_ships": enemy_ships,
+            "planets": [
+                {
+                    "planet_id": p.planet_id,
+                    "res": p.resources,
+                    "inf": p.influence,
+                    "owner": p.owner.value if p.owner else None,
+                    "infantry": p.unit_count(UnitType.INFANTRY),
+                    "pds": p.unit_count(UnitType.PDS),
+                }
+                for p in sys.planets
+            ],
+        }
+        if enemy_ships > 0:
+            entry_dict["atk_pwr"] = atk_pwr
+            entry_dict["def_pwr"] = def_pwr
+        results.append(entry_dict)
     # Sort naturally: non-home expansion targets first (nearest slice & unowned planets first), Home Space Dock last
     results.sort(
         key=lambda s: (

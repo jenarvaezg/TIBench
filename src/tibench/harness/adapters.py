@@ -653,8 +653,7 @@ class OllamaAdapter:
             "tools": _to_openai_tools(blocks.tools),
             "messages": [
                 {"role": "system", "content": blocks.static_system},
-                {"role": "user", "content": blocks.semi_static_context},
-                {"role": "user", "content": dyn_content},
+                {"role": "user", "content": blocks.semi_static_context + "\n\n" + dyn_content},
             ],
         }
         if self.think is not None:
@@ -981,7 +980,13 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
         # Keep 7B/8B models 100% in 8GB VRAM (6144 ctx) while giving CPU-only or <=4B models 8192 ctx
         default_ctx = (
             "8192"
-            if (num_gpu == 0 or any(tag in clean_model.lower() for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b")))
+            if (
+                num_gpu == 0
+                or any(
+                    tag in clean_model.lower()
+                    for tag in (":1b", ":1.5b", ":2b", ":3b", ":4b", "-3b", "-4b", "phi-4-mini")
+                )
+            )
             else "6144"
         )
         max_toks = 1600 if think_mode is True else 350
