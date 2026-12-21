@@ -345,7 +345,8 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         pl = state.players[faction]
         if p["tech_id"] not in pl.technologies:
             pl.technologies.append(p["tech_id"])
-        for pid in p.get("spent_planets", []):
+        # spent_planets pay the cost; specialty_planets were exhausted to skip prerequisites (LRR 90.14)
+        for pid in list(p.get("spent_planets", [])) + list(p.get("specialty_planets", [])):
             found = state.find_planet(pid)
             if found:
                 found[1].exhausted = True
