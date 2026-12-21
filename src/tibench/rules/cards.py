@@ -63,7 +63,7 @@ STRATEGY_CARDS: dict[StrategyCardId, StrategyCardDef] = {
         card_id=StrategyCardId.WARFARE,
         name="Warfare",
         initiative=6,
-        primary_summary="Remove 1 of your command tokens from the board and redistribute your command tokens.",
+        primary_summary="Remove 1 of your command tokens from the board and gain it in a pool of your choice; then redistribute your command tokens.",
         secondary_summary="Spend 1 strategy token to produce units in your Home System without activating it.",
     ),
     StrategyCardId.TECHNOLOGY: StrategyCardDef(
@@ -334,7 +334,7 @@ AGENDAS: dict[str, AgendaDef] = {
     ),
     "minister_of_commerce": AgendaDef(
         "minister_of_commerce", "Minister of Commerce", AgendaKind.LAW, AgendaOutcomeType.ELECT_PLAYER,
-        "After any player replenishes commodities, the elected player gains 1 trade good.",
+        "The elected player gains this card. After the owner of this card replenishes commodities, they gain 1 trade good for each player that is their neighbor.",
     ),
     "minister_of_peace": AgendaDef(
         "minister_of_peace", "Minister of Peace", AgendaKind.LAW, AgendaOutcomeType.ELECT_PLAYER,

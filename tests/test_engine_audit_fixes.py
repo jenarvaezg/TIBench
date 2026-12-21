@@ -496,12 +496,20 @@ def test_imperial_rider_can_be_sabotaged() -> None:
     rider, saboteur = fids[0], fids[1]
     st.players[rider].action_cards = ["imperial_rider"]
     st.players[saboteur].action_cards = ["sabotage"]
-    _start_agenda(eng, "mutiny")
+    # Reveal without auto-passing reactive windows (the rider window opens right after the reveal).
+    st.custodians_claimed = True
+    st.phase = Phase.AGENDA
+    st.agenda_remaining_in_phase = 1
+    st.agenda_deck = ["mutiny"]
+    eng._reveal_next_agenda()
     events = []
     seen_sabotage_window = False
     while (d := eng.get_pending_decision()) is not None and st.phase == Phase.AGENDA:
+        # Third audit (LRR 8.22): the rider is played in the after-agenda-revealed window, not on a vote turn.
         if d.kind == "vote_agenda":
-            act: Any = VoteAgendaAction(play_imperial_rider="for") if d.player_id == rider else VoteAgendaAction(outcome=None)
+            act: Any = VoteAgendaAction(outcome=None)
+        elif d.kind == "play_reactive" and "imperial_rider" in d.context["options"] and d.player_id == rider:
+            act = PlayReactiveAction(play=True, option_id="imperial_rider", params={"outcome": "for"})
         elif d.kind == "play_reactive" and "sabotage" in d.context["options"]:
             seen_sabotage_window = True
             act = PlayReactiveAction(play=True, option_id="sabotage")

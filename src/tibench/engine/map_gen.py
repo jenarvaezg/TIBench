@@ -8,7 +8,7 @@ from collections import deque
 from tibench.engine.models import AuthoritativeState, PlanetState, SpaceFleet, SystemState
 from tibench.rules.factions import FACTION_ORDER_4P, FACTION_ORDER_6P, FACTIONS
 from tibench.rules.tiles import BLUE_TILES, MECATOL_TILE, RED_TILES, TileDef
-from tibench.rules.types import AnomalyType, FactionId, UnitType, WormholeType
+from tibench.rules.types import AnomalyType, FactionId, UnitType
 
 # Axial neighbor direction vectors (pointy-top hex grid)
 HEX_DIRECTIONS: tuple[tuple[int, int], ...] = (
@@ -59,11 +59,38 @@ def _build_planet_states(tile: TileDef, owner: FactionId | None = None) -> list[
     ]
 
 
+def _tile_value(tile: TileDef) -> float:
+    """Heuristic slice value of a tile for balancing (planets' resources+influence, anomaly penalties)."""
+    v = float(tile.total_resources + tile.total_influence)
+    v += 0.5 * sum(1 for p in tile.planets if p.tech_specialty is not None)
+    if tile.anomaly == AnomalyType.SUPERNOVA:
+        v -= 2.0
+    elif tile.anomaly is not None:
+        v -= 1.0
+    if tile.wormhole is not None:
+        v += 1.0
+    return v
+
+
+_SLICE_WEIGHTS = {1: 1.0, 2: 0.5, 3: 0.25}
+_BALANCE_ITERATIONS = 400
+
+
 def generate_galaxy(
     seed: int,
     factions: list[FactionId],
 ) -> dict[str, SystemState]:
-    """Generate a deterministic, slice-balanced 4p (25-hex) or 6p (37-hex) galaxy."""
+    """Generate a deterministic, slice-balanced 4p (25-hex) or 6p (37-hex) galaxy.
+
+    Layout (fully symmetric for every seat):
+      - 6p: homes on the 6 corners of ring 3; every home has 3 exclusive adjacent hexes.
+      - 4p: homes on ring-3 positions 1, 5, 10, 14 (point- and mirror-symmetric); each home has 2 exclusive
+        adjacent hexes; the 2 extra outer hexes (ring-3 corners 3 and 12) sit equidistant (distance 2) between
+        two homes and receive 2 of the 4 most valuable blue tiles (SPEC: "sistemas de alto valor").
+    Tiles: both wormhole pairs (alpha, beta) are always present; no Supernova adjacent to a home. Tiles
+    are placed by a seeded hill-climb that minimises the spread between seats of (a) the value adjacent to
+    each home and (b) a distance-weighted slice value (weights 1 / 0.5 / 0.25 at distance 1 / 2 / 3).
+    """
     num_players = len(factions)
     if num_players not in (4, 6):
         raise ValueError(f"Unsupported player count: {num_players}. Expected 4 or 6.")
@@ -74,93 +101,92 @@ def generate_galaxy(
     ring2 = hex_ring(2)  # 12 hexes
     ring3 = hex_ring(3)  # 18 hexes
 
+    extra_outer: list[tuple[int, int]] = []
     if num_players == 6:
-        # 6 equidistant corners on ring 3: indices 0, 3, 6, 9, 12, 15
         home_coords = [ring3[i] for i in (0, 3, 6, 9, 12, 15)]
         non_home_coords = ring1 + ring2 + [c for c in ring3 if c not in home_coords]
-        # 30 non-home slots: 20 blue + 10 red
         n_blue, n_red = 20, 10
     else:
-        # 4p symmetric 25-hex galaxy: Mecatol (1) + ring1 (6) + ring2 (12) + 6 outer hexes (4 homes + 2 blue)
-        home_indices = (0, 4, 9, 13)
-        extra_outer_indices = (2, 11)
-        home_coords = [ring3[i] for i in home_indices]
-        extra_outer = [ring3[i] for i in extra_outer_indices]
+        home_coords = [ring3[i] for i in (1, 5, 10, 14)]
+        extra_outer = [ring3[i] for i in (3, 12)]
         non_home_coords = ring1 + ring2 + extra_outer
-        # 20 non-home slots: 14 blue + 6 red
         n_blue, n_red = 14, 6
 
     blue_pool = list(BLUE_TILES)
     red_pool = list(RED_TILES)
     rng.shuffle(blue_pool)
     rng.shuffle(red_pool)
-
-    # Guarantee at least one alpha and one beta wormhole on every map for strategic mobility
     selected_blue = blue_pool[:n_blue]
     selected_red = red_pool[:n_red]
-    chosen_tiles = selected_blue + selected_red
-    for req_wh in (WormholeType.ALPHA, WormholeType.BETA):
-        if not any(t.wormhole == req_wh for t in chosen_tiles):
-            # Pull a missing wormhole tile from the unselected red or blue pool
-            for pool_sel, pool_all in ((selected_red, red_pool), (selected_blue, blue_pool)):
-                cand = next((t for t in pool_all[len(pool_sel):] if t.wormhole == req_wh), None)
-                if cand is not None:
-                    # Swap out a non-wormhole tile from the same color pool
-                    swap_idx = next((i for i, t in enumerate(pool_sel) if t.wormhole is None), None)
-                    if swap_idx is not None:
-                        pool_sel[swap_idx] = cand
-                        chosen_tiles = selected_blue + selected_red
-                        break
 
-    # Ensure no home system is completely boxed in by Supernovas:
-    # place blue tiles preferentially adjacent to home systems, then fill remaining slots.
-    home_adjacent_coords: list[tuple[int, int]] = []
-    other_coords: list[tuple[int, int]] = []
-    for c in non_home_coords:
-        if any(hex_distance(c, hc) == 1 for hc in home_coords):
-            home_adjacent_coords.append(c)
+    # Every map carries both wormhole pairs (alpha and beta): the original generator guaranteed at least one of
+    # each for strategic mobility, and a lone wormhole connects nothing. Missing wormhole tiles replace the last
+    # non-wormhole tile of their colour.
+    for wh_tile in [t for t in BLUE_TILES + RED_TILES if t.wormhole is not None]:
+        sel = selected_blue if wh_tile.kind == "blue" else selected_red
+        if wh_tile in sel:
+            continue
+        swap_idx = next((i for i in range(len(sel) - 1, -1, -1) if sel[i].wormhole is None), None)
+        if swap_idx is not None:
+            sel[swap_idx] = wh_tile
+
+    tiles = selected_blue + selected_red
+    values = [_tile_value(t) for t in tiles]
+    n_tiles = len(tiles)
+    assert n_tiles == len(non_home_coords)
+
+    # Precomputed geometry
+    dist = [[hex_distance(c, h) for h in home_coords] for c in non_home_coords]
+    adj_home = [any(d == 1 for d in row) for row in dist]
+    extra_idx = [non_home_coords.index(c) for c in extra_outer]
+
+    def score(perm: list[int]) -> float:
+        adj_v = [0.0] * num_players
+        w_v = [0.0] * num_players
+        penalty = 0.0
+        for ci, ti in enumerate(perm):
+            v = values[ti]
+            row = dist[ci]
+            if adj_home[ci] and tiles[ti].anomaly == AnomalyType.SUPERNOVA:
+                penalty += 1000.0
+            for hi in range(num_players):
+                d = row[hi]
+                if d == 1:
+                    adj_v[hi] += v
+                w = _SLICE_WEIGHTS.get(d)
+                if w:
+                    w_v[hi] += w * v
+        return (max(adj_v) - min(adj_v)) * 2.0 + (max(w_v) - min(w_v)) + penalty
+
+    # Initial assignment: tile i on coord perm-position; 4p extras take 2 of the top-4 blue tiles.
+    order = list(range(n_tiles))
+    rng.shuffle(order)
+    perm = [-1] * n_tiles
+    if extra_idx:
+        top_blue = sorted(
+            (i for i, t in enumerate(tiles) if t.kind == "blue" and t.wormhole is None),
+            key=lambda i: (-values[i], tiles[i].tile_id),
+        )[:4]
+        rng.shuffle(top_blue)
+        for ci, ti in zip(extra_idx, top_blue[:2], strict=True):
+            perm[ci] = ti
+            order.remove(ti)
+    free_coords = [ci for ci in range(n_tiles) if perm[ci] < 0]
+    for ci, ti in zip(free_coords, order, strict=True):
+        perm[ci] = ti
+
+    # Hill-climb on pairwise swaps between free coordinates (extras stay high-value)
+    best = score(perm)
+    for _ in range(_BALANCE_ITERATIONS):
+        a, b = rng.sample(free_coords, 2)
+        perm[a], perm[b] = perm[b], perm[a]
+        sc = score(perm)
+        if sc <= best:
+            best = sc
         else:
-            other_coords.append(c)
+            perm[a], perm[b] = perm[b], perm[a]
 
-    # Sort blue tiles by total value and snake-draft them across home-adjacent coords for fairness
-    rng.shuffle(chosen_tiles)
-    safe_tiles = [t for t in chosen_tiles if t.anomaly != AnomalyType.SUPERNOVA]
-    supernovas = [t for t in chosen_tiles if t.anomaly == AnomalyType.SUPERNOVA]
-
-    # Put at least 1 blue planet tile adjacent to each home system
-    blue_for_homes = [t for t in safe_tiles if t.kind == "blue"]
-    blue_for_homes.sort(key=lambda t: (t.total_resources + t.total_influence, t.tile_id), reverse=True)
-    assigned: dict[tuple[int, int], TileDef] = {}
-    used_ids: set[str] = set()
-
-    # Give each home system 2 good blue tiles adjacent (1 in 4p if overlapping)
-    for hc in home_coords:
-        adj = [c for c in home_adjacent_coords if hex_distance(c, hc) == 1 and c not in assigned]
-        rng.shuffle(adj)
-        for slot in adj[:2]:
-            for bt in blue_for_homes:
-                if bt.tile_id not in used_ids:
-                    assigned[slot] = bt
-                    used_ids.add(bt.tile_id)
-                    break
-
-    remaining_coords = [c for c in non_home_coords if c not in assigned]
-    remaining_tiles = [t for t in safe_tiles if t.tile_id not in used_ids] + supernovas
-    rng.shuffle(remaining_coords)
-    rng.shuffle(remaining_tiles)
-
-    # Avoid putting Supernova directly adjacent to a Home System
-    for t in remaining_tiles:
-        if t.anomaly == AnomalyType.SUPERNOVA:
-            target_idx = next(
-                (i for i, c in enumerate(remaining_coords) if all(hex_distance(c, hc) > 1 for hc in home_coords)),
-                0,
-            )
-            c = remaining_coords.pop(target_idx)
-            assigned[c] = t
-        else:
-            c = remaining_coords.pop(0)
-            assigned[c] = t
+    assigned: dict[tuple[int, int], TileDef] = {non_home_coords[ci]: tiles[ti] for ci, ti in enumerate(perm)}
 
     systems: dict[str, SystemState] = {}
 
@@ -223,11 +249,18 @@ def get_adjacent_systems(
     state: AuthoritativeState,
     system_id: str,
     include_wormholes: bool = True,
+    *,
+    for_movement: bool = False,
 ) -> list[str]:
-    """Return sorted list of system_ids adjacent to system_id (geometric + optional wormholes)."""
+    """Return sorted list of system_ids adjacent to system_id (geometric + optional wormholes).
+
+    Enforced Travel Ban (SPEC §3.1: wormholes do not connect systems *for movement*) only removes wormhole
+    adjacency when `for_movement=True` (ship movement, retreats); neighbours, space cannon range,
+    objectives etc. still see wormhole adjacency.
+    """
     origin = state.systems[system_id]
     oq, or_ = origin.coords
-    travel_ban = any(law.agenda_id == "enforced_travel_ban" for law in state.active_laws)
+    travel_ban = for_movement and any(law.agenda_id == "enforced_travel_ban" for law in state.active_laws)
     use_wormholes = include_wormholes and not travel_ban and origin.wormhole is not None
 
     adj: list[str] = []
@@ -268,14 +301,20 @@ def can_ship_reach(
     from_system: str,
     to_system: str,
     move_value: int,
+    *,
+    bonus: int = 0,
 ) -> tuple[bool, int]:
     """BFS movement check respecting anomalies and enemy ships.
+
+    `move_value` is the ship's printed move; `bonus` are abilities that increase it (Flank Speed, Gravity
+    Drive). LRR 59.2: a ship starting in a nebula treats its move value as 1, and other abilities can still
+    increase that number (so the bonus is added after the nebula cap).
 
     Returns (reachable, gravity_rifts_exited).
     """
     if from_system == to_system:
         return False, 0
-    if move_value <= 0:
+    if move_value + bonus <= 0:
         return False, 0
 
     origin = state.systems[from_system]
@@ -295,6 +334,7 @@ def can_ship_reach(
     effective_move = move_value
     if origin.anomaly == AnomalyType.NEBULA and not shared_research:
         effective_move = 1
+    effective_move += bonus
 
     # BFS state: (current_sys_id, remaining_move, gravity_rifts_crossed)
     # Explore all reachable paths and prefer minimum Gravity Rifts crossed (never detour through a lethal rift!)
@@ -311,7 +351,7 @@ def can_ship_reach(
             continue
         if best_target_rifts is not None and rifts >= best_target_rifts:
             continue
-        for nxt in get_adjacent_systems(state, curr, include_wormholes=True):
+        for nxt in get_adjacent_systems(state, curr, include_wormholes=True, for_movement=True):
             nsys = state.systems[nxt]
             if nsys.anomaly == AnomalyType.SUPERNOVA:
                 continue

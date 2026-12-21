@@ -106,15 +106,19 @@ def test_atomic_tactical_flow_and_legal_domain() -> None:
     )
     assert r2.ok
 
-    # Step 3: commit_ground_forces (legal domain lists ONLY planets inside target_sid)
+    # Step 3: commit_ground_forces (legal domain lists ONLY planets inside target_sid). A system with a single
+    # unowned planet is auto-landed by the engine (0 decisions), so the decision only appears for multi-planet targets.
     dec3 = eng.get_pending_decision()
-    assert dec3 is not None and dec3.kind == "commit_ground_forces"
-    land_dom = eng.get_legal_domain(dec3)
-    assert land_dom is not None
-    assert target_pid in [p["planet_id"] for p in land_dom["planets"]]
-
-    r3 = eng.step(pid, CommitGroundForcesAction(landings=[Landing(planet_id=target_pid, infantry=1)]))
-    assert r3.ok
+    assert dec3 is not None
+    if len(target_info["planets"]) == 1:
+        assert dec3.kind == "action_turn"
+    else:
+        assert dec3.kind == "commit_ground_forces"
+        land_dom = eng.get_legal_domain(dec3)
+        assert land_dom is not None
+        assert target_pid in [p["planet_id"] for p in land_dom["planets"]]
+        r3 = eng.step(pid, CommitGroundForcesAction(landings=[Landing(planet_id=target_pid, infantry=1)]))
+        assert r3.ok
     assert eng.state.systems[target_sid].get_planet(target_pid).owner == pid  # type: ignore[union-attr]
 
     # No Space Dock in newly captured system -> produce_units automatically skipped!
@@ -695,6 +699,7 @@ def test_trade_refresh_negotiation_window_and_quick_wash(tmp_path: Path) -> None
 
     with MatchLogger(log_path) as logger:
         logger.write_header(st)
+        eng.reset_event_chain()  # header written mid-game: the schema-2.0 hash chain starts from this state
         r_tr = eng.step(FactionId.HACAN, StrategicAction(card_id=StrategyCardId.TRADE, params={}))
         assert r_tr.ok
         for ev in r_tr.events:
@@ -736,7 +741,7 @@ def test_trade_refresh_negotiation_window_and_quick_wash(tmp_path: Path) -> None
         for ev in r_acc.events:
             logger.write_event(ev)
 
-    # Verify bit-for-bit SHA-256 replay of the negotiation sequence!
-    replayed, ev_cnt = replay_match(log_path, verify_hashes=True)
+    # Verify bit-for-bit SHA-256 replay of the negotiation sequence (a partial log: no GAME_ENDED)!
+    replayed, ev_cnt = replay_match(log_path, verify_hashes=True, allow_partial=True)
     assert ev_cnt > 0
     assert replayed.compute_state_hash() == eng.state.compute_state_hash()
