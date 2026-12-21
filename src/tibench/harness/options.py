@@ -832,7 +832,9 @@ def build_closed_options(
         wctx = decision.context.get("window_context", {})
         for opt_name in decision.context.get("options", []):
             if opt_name == "bribery":
-                for amt in sorted({1, min(2, pl.trade_goods), pl.trade_goods}):
+                # Every legal amount 1..TG (engine accepts any); bounded so huge TG piles stay compact
+                amts = set(range(1, min(pl.trade_goods, 10) + 1)) | {pl.trade_goods}
+                for amt in sorted(amts):
                     if amt <= 0:
                         continue
                     b_warn = _scoring_spend_warning(state, pid, tg_cost=amt)
@@ -929,7 +931,7 @@ def build_closed_options(
         opts = []
         if card == StrategyCardId.LEADERSHIP:
             max_inf = ready_influence(state, pid) + pl.trade_goods
-            max_tok = min(3, max_inf // 3)
+            max_tok = max_inf // 3  # engine has no cap: offer every affordable token count
             for k in range(1, max_tok + 1):
                 if select_planets_for_spend(state, pid, k * 3, "influence") is not None:
                     warn = _scoring_spend_warning(state, pid, inf_cost=k * 3)
@@ -1070,6 +1072,23 @@ def build_closed_options(
                                 action=act,
                             )
                         )
+        elif card == StrategyCardId.DIPLOMACY:
+            # Ready the 2 most valuable exhausted planets (engine default is just the first two listed)
+            exh = sorted(
+                (p for p in controlled_planets(state, pid) if p.exhausted),
+                key=lambda p: (-(p.resources + p.influence), p.planet_id),
+            )[:2]
+            ready_ids = [p.planet_id for p in exh]
+            d_warn = _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Accept diplomacy secondary (1 strat token): ready {ready_ids or 'nothing'}{d_warn}",
+                    action=ResolveSecondaryAction(
+                        card_id=card, accept=True, params={"ready_planets": ready_ids} if ready_ids else {}
+                    ),
+                )
+            )
         else:
             is_free_trade = card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN)
             free_note = " (FREE)" if is_free_trade else " (1 strat token)"

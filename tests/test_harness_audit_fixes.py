@@ -218,7 +218,8 @@ async def test_api_errors_are_retried_and_not_counted_as_illegal() -> None:
     dec = eng.get_pending_decision()
     assert dec is not None
     broken = _BrokenAdapter()
-    agent = LLMAgent(dec.player_id, broken, eng.state, max_retries=3)
+    # Legacy mode (second audit: the default now raises HarnessInfraError instead of making a fallback move)
+    agent = LLMAgent(dec.player_id, broken, eng.state, max_retries=3, raise_on_infra_error=False)
     res, _ = await agent.act(eng, dec)
     assert res.ok
     m = agent.metrics
@@ -258,7 +259,8 @@ async def test_dead_adapter_match_is_flagged_invalid() -> None:
     parts: dict[FactionId, Any] = {}
     for i, f in enumerate(factions):
         ad = _BrokenAdapter() if i == 0 else adapters_mod.create_adapter("mock:heuristic", seed=i)
-        parts[f] = LLMAgent(f, ad, eng.state)
+        # Legacy fallback-on-infra mode: by default a dead adapter now aborts the match with HarnessInfraError
+        parts[f] = LLMAgent(f, ad, eng.state, raise_on_infra_error=False)
     rep = await run_harness_match(eng, parts)
     dead = rep.per_player[factions[0]]
     assert dead.rule_compliance is None

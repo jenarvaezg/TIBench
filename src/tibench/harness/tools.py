@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tibench.engine.models import (
     ActionCommand,
     ActivateSystemAction,
+    AuthoritativeState,
     CombatDecisionAction,
     CommitGroundForcesAction,
     ComponentAction,
@@ -17,9 +18,11 @@ from tibench.engine.models import (
     Landing,
     MoveShipsAction,
     PassTurnAction,
+    PendingDecision,
     ProduceUnitsAction,
     ProposeTransactionAction,
     RedistributeTokensAction,
+    ResolveSecondaryAction,
     RespondTransactionAction,
     SendMessageAction,
     StrategicAction,
@@ -29,7 +32,16 @@ from tibench.engine.models import (
     ValidationErrorDetail,
     VoteAgendaAction,
 )
+from tibench.engine.objectives import (
+    available_tech_specialties,
+    can_score_objective,
+    controlled_planets,
+    ready_influence,
+    ready_resources,
+    select_planets_for_spend,
+)
 from tibench.harness.options import ClosedOption
+from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import FactionId, StrategyCardId
 
 # ---------------------------------------------------------------------------
@@ -39,106 +51,144 @@ from tibench.rules.types import FactionId, StrategyCardId
 
 class InspectSystemArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    system_id: str
+    system_id: str = Field(description="System id, e.g. 18_mecatol.")
 
 
 class LookupRuleArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    query: str = Field(min_length=1, max_length=100)
+    query: str = Field(min_length=1, max_length=100, description="Rule/tech/card/faction id or keyword.")
 
 
 class SendMessageArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    channel: Literal["public", "private"] = "public"
-    recipients: list[FactionId] = Field(default_factory=list)
-    content: str = Field(min_length=1, max_length=400)
+    channel: Literal["public", "private"] = Field("public", description="public=all players; private=recipients only.")
+    recipients: list[FactionId] = Field(default_factory=list, description="Faction ids (private channel only).")
+    content: str = Field(min_length=1, max_length=400, description="Message text (<=400 chars).")
 
 
 class ProposeTransactionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    target_player: FactionId
+    target_player: FactionId = Field(description="Faction in this match (not you).")
     offer: TradeBundle = Field(
         default_factory=TradeBundle,
-        description="Items YOU give (all integers >= 0, NEVER negative).",
+        description="YOU give (counts >= 0).",
     )
     request: TradeBundle = Field(
         default_factory=TradeBundle,
-        description="Items THEY give you (all integers >= 0, NEVER negative).",
+        description="THEY give you (counts >= 0).",
     )
-    non_binding_note: str | None = None
+    non_binding_note: str | None = Field(None, description="Non-binding promise.")
 
 
 class ChooseOptionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    option_id: str  # Exact OPT_X from the OPTIONS table
+    option_id: str = Field(description="Exact OPT_X id from LEGAL OPTIONS.")
 
 
 class RespondTransactionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    decision: Literal["accept", "decline", "counter_offer"]
+    decision: Literal["accept", "decline", "counter_offer"] = Field(description="Your answer to the pending deal.")
     offer: TradeBundle | None = Field(
         default=None,
-        description="Counter-offer items YOU give (all integers >= 0, NEVER negative).",
+        description="Counter: YOU give (counts >= 0).",
     )
     request: TradeBundle | None = Field(
         default=None,
-        description="Counter-offer items THEY give you (all integers >= 0, NEVER negative).",
+        description="Counter: THEY give (counts >= 0).",
     )
-    non_binding_note: str | None = None
+    non_binding_note: str | None = Field(None, description="Non-binding promise.")
 
 
 class ActivateSystemArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    system_id: str
+    system_id: str = Field(description="System to activate (no token of yours in it).")
 
 
 class MoveShipsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    moves: list[UnitMove] = Field(default_factory=list)
+    moves: list[UnitMove] = Field(
+        default_factory=list,
+        description="One entry per source system; units={type:count}; pickup_infantry={own_planet:count}. [] = no move.",
+    )
 
 
 class CommitGroundForcesArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    landings: list[Landing] = Field(default_factory=list)
+    landings: list[Landing] = Field(default_factory=list, description="Planets in the active system + infantry count. [] = none.")
 
 
 class ProduceUnitsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    builds: list[UnitBuild] = Field(default_factory=list)
-    spend_planets: list[str] | None = None
+    builds: list[UnitBuild] = Field(default_factory=list, description="planet_id with your Space Dock + units={type:count}. [] = none.")
+    spend_planets: list[str] | None = Field(
+        None, description="Planets to exhaust for resources. Omit both spend fields to auto-pay."
+    )
+    spend_trade_goods: int = Field(0, ge=0, description="Trade goods to spend (1 TG = 1 resource).")
+
+
+class TokenSplit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tactic: int = Field(0, ge=0)
+    fleet: int = Field(0, ge=0)
+    strategy: int = Field(0, ge=0)
 
 
 class PlayStrategyCardArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    card_id: StrategyCardId
-    target: str | None = None  # tech_id / new_speaker / system_id / planet_id / objective_id
-    extra: str | None = None   # second_tech_id / structure ("space_dock"|"pds") / free_player
+    card_id: StrategyCardId = Field(description="Your unexhausted strategy card.")
+    target: str | None = Field(
+        None,
+        description=(
+            "technology: tech_id (REQUIRED); politics: new speaker; diplomacy: system_id; "
+            "construction: planet_id; warfare: system_id to lift your token from; imperial: objective_id; "
+            "trade: one faction for free secondary."
+        ),
+    )
+    extra: str | None = Field(
+        None, description="technology: 2nd tech_id (+6 resources); construction: space_dock|pds (default space_dock)."
+    )
+    pds_planet: str | None = Field(None, description="construction: planet_id for the bonus PDS (default target).")
+    planets: list[str] | None = Field(None, description="diplomacy: up to 2 exhausted planet_ids to ready.")
+    players: list[FactionId] | None = Field(None, description="trade: factions that get the secondary free.")
+    agenda_order: list[Literal["top", "bottom"]] | None = Field(
+        None, description="politics: top|bottom for each of the next 2 agendas."
+    )
+    tokens: TokenSplit | None = Field(
+        None,
+        description="leadership: tokens gained per pool; total = 3 + extra bought at 3 influence each (default 2/0/1).",
+    )
 
 
 class PlayComponentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    component_id: str
-    target: str | None = None  # planet_id / system_id / tech_id
+    component_id: str = Field(description="orbital_drop or a COMPONENT action card id in your hand.")
+    target: str | None = Field(
+        None,
+        description="orbital_drop: planet_id; focused_research: tech_id; unexpected_action/uprising/signal_jamming: system_id.",
+    )
+    target_faction: FactionId | None = Field(None, description="signal_jamming: faction that receives the token.")
 
 
 class AssignCombatHitsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    assign_hits: list[HitAssignment] = Field(default_factory=list)
-    use_shields_holding: bool = False
+    assign_hits: list[HitAssignment] = Field(default_factory=list, description="Sustain/destroy entries covering every hit.")
+    use_shields_holding: bool = Field(False, description="Play Shields Holding (cancel up to 2 hits).")
 
 
 class RedistributeTokensArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    tactic: int = Field(ge=0)
-    fleet: int = Field(ge=0)
-    strategy: int = Field(ge=0)
+    tactic: int = Field(ge=0, description="Tactic pool.")
+    fleet: int = Field(ge=0, description="Fleet pool (<= max_fleet).")
+    strategy: int = Field(ge=0, description="Strategy pool.")
 
 
 class VoteAgendaArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    outcome: str | None = None  # None = abstain
-    votes: int = Field(default=0, ge=0)
-    play_imperial_rider: str | None = None
+    outcome: str | None = Field(None, description="Outcome to vote for; null = abstain.")
+    votes: int | None = Field(
+        None, ge=0, description="REQUIRED (>=1) with an outcome: influence to spend (planets auto-exhausted)."
+    )
+    play_imperial_rider: str | None = Field(None, description="Predicted outcome for Imperial Rider (instead of voting).")
 
 
 class PassTurnArgs(BaseModel):
@@ -166,7 +216,7 @@ TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
     "activate_system": (ActivateSystemArgs, "TERM: Spend 1 Tactic Token to activate a system."),
     "move_ships": (MoveShipsArgs, "TERM: Move reachable ships/infantry into active system."),
     "commit_ground_forces": (CommitGroundForcesArgs, "TERM: Land carried infantry on planets in active system."),
-    "produce_units": (ProduceUnitsArgs, "TERM: Produce units at Space Dock(s) in active system."),
+    "produce_units": (ProduceUnitsArgs, "TERM: Produce at Space Dock(s) in active system (or home dock for Warfare secondary)."),
     "play_strategy_card": (PlayStrategyCardArgs, "TERM: Exhaust an unexhausted Strategy Card Primary."),
     "play_component": (PlayComponentArgs, "TERM: Play Sol orbital_drop or a COMPONENT Action Card."),
     "assign_combat_hits": (AssignCombatHitsArgs, "TERM: Assign combat hits via sustain/destroy."),
@@ -178,7 +228,7 @@ TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
 ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
     "select_strategy_card": ("choose_option", "inspect_system", "lookup_rule", "send_message"),
     "play_reactive": ("choose_option",),
-    "resolve_secondary": ("choose_option",),
+    "resolve_secondary": ("choose_option", "produce_units"),
     "score_objective": ("choose_option",),
     "combat_retreat": ("choose_option",),
     "respond_transaction": ("choose_option", "respond_transaction"),
@@ -265,42 +315,193 @@ def get_game_tool_specs() -> list[ToolSpec]:
     return list(_CACHED_TOOL_SPECS)
 
 
+def _eligible_techs(state: AuthoritativeState, pid: FactionId) -> list[str]:
+    owned = set(state.players[pid].technologies)
+    specs = available_tech_specialties(state, pid)
+    return [
+        tid
+        for tid in TECHNOLOGIES
+        if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+    ]
+
+
+def _arg_error(detail: str, hint: str | None = None) -> ValidationErrorDetail:
+    return ValidationErrorDetail(error="INVALID_TOOL_ARGS", detail=detail, hint=hint)
+
+
+def _short_list(items: list[str], limit: int = 12) -> str:
+    return str(items[:limit]) + (f" (+{len(items) - limit} more)" if len(items) > limit else "")
+
+
 def _translate_strategy_params(args: PlayStrategyCardArgs) -> dict[str, Any]:
+    """Map flat play_strategy_card args to the engine's per-card `StrategicAction.params` keys."""
     params: dict[str, Any] = {}
     c = args.card_id
-    if args.target:
-        if c == StrategyCardId.TECHNOLOGY:
+    if c == StrategyCardId.TECHNOLOGY:
+        if args.target:
             params["tech_id"] = args.target
-            if args.extra:
-                params["second_tech_id"] = args.extra
-        elif c == StrategyCardId.POLITICS:
+        if args.extra:
+            params["second_tech_id"] = args.extra
+    elif c == StrategyCardId.POLITICS:
+        if args.target:
             params["new_speaker"] = args.target
-        elif c == StrategyCardId.DIPLOMACY:
+        if args.agenda_order:
+            params["agenda_order"] = list(args.agenda_order)
+    elif c == StrategyCardId.DIPLOMACY:
+        if args.target:
             params["system_id"] = args.target
-        elif c == StrategyCardId.CONSTRUCTION:
+        if args.planets:
+            params["ready_planets"] = list(args.planets)
+    elif c == StrategyCardId.CONSTRUCTION:
+        if args.target:
             params["planet_id"] = args.target
-            if args.extra in ("space_dock", "pds"):
-                params["structure"] = args.extra
-        elif c == StrategyCardId.WARFARE:
+        if args.extra in ("space_dock", "pds"):
+            params["structure"] = args.extra
+        if args.pds_planet:
+            params["pds_planet_id"] = args.pds_planet
+    elif c == StrategyCardId.WARFARE:
+        if args.target:
             params["remove_token_system"] = args.target
-        elif c == StrategyCardId.IMPERIAL:
+    elif c == StrategyCardId.IMPERIAL:
+        if args.target:
             params["objective_id"] = args.target
-        elif c == StrategyCardId.TRADE:
-            params["free_players"] = [args.target]
+    elif c == StrategyCardId.TRADE:
+        free = [f.value for f in (args.players or [])]
+        if args.target and args.target not in free:
+            free.insert(0, args.target)
+        if free:
+            params["free_players"] = free
+    elif c == StrategyCardId.LEADERSHIP and args.tokens is not None:
+        t = args.tokens
+        params["extra_tokens"] = max(0, t.tactic + t.fleet + t.strategy - 3)
+        params["add_tactic"] = t.tactic
+        params["add_strategy"] = t.strategy
     return params
 
 
+def _validate_strategy_args(
+    state: AuthoritativeState, pid: FactionId, args: PlayStrategyCardArgs
+) -> ValidationErrorDetail | None:
+    """Reject args the engine would otherwise silently replace with a default (no silent substitutions)."""
+    c = args.card_id
+    mine = {p.planet_id: p for p in controlled_planets(state, pid)}
+    others = sorted(f.value for f in state.players if f != pid)
+    if c == StrategyCardId.TECHNOLOGY:
+        elig = _eligible_techs(state, pid)
+        if elig and not args.target:
+            return _arg_error("technology needs `target` = the tech_id to research.", f"Eligible: {_short_list(elig)}")
+        if args.target and args.target not in elig:
+            return _arg_error(f"Tech '{args.target}' is not researchable now.", f"Eligible: {_short_list(elig)}")
+        if args.extra:
+            if args.extra not in TECHNOLOGIES or args.extra == args.target:
+                return _arg_error(f"Second tech '{args.extra}' is invalid.")
+            if ready_resources(state, pid) + state.players[pid].trade_goods < 6:
+                return _arg_error("Second tech costs 6 resources; you cannot afford it.", "Omit `extra`.")
+    elif c == StrategyCardId.POLITICS:
+        valid = sorted(f.value for f in state.players if f != state.speaker)
+        if args.target and args.target not in valid:
+            return _arg_error(f"New speaker '{args.target}' is invalid.", f"Choose from {valid}")
+        if args.agenda_order and len(args.agenda_order) > 2:
+            return _arg_error("agenda_order takes at most 2 entries (top|bottom).")
+    elif c == StrategyCardId.DIPLOMACY:
+        if args.target:
+            sys = state.systems.get(args.target)
+            if sys is None or args.target == "18_mecatol" or not any(p.owner == pid for p in sys.planets):
+                return _arg_error(
+                    f"Diplomacy target '{args.target}' must be a non-Mecatol system containing your planet."
+                )
+        exhausted = [pl for pl, obj in mine.items() if obj.exhausted]
+        bad = [pl for pl in (args.planets or []) if pl not in exhausted]
+        if bad or len(args.planets or []) > 2:
+            return _arg_error(f"planets must be <=2 of your exhausted planets; invalid: {bad}", f"Exhausted: {exhausted}")
+    elif c == StrategyCardId.CONSTRUCTION:
+        if args.target and args.target not in mine:
+            return _arg_error(f"'{args.target}' is not a planet you control.", f"Yours: {_short_list(sorted(mine))}")
+        if args.extra and args.extra not in ("space_dock", "pds"):
+            return _arg_error("construction `extra` must be 'space_dock' or 'pds'.")
+        if args.pds_planet and args.pds_planet not in mine:
+            return _arg_error(f"pds_planet '{args.pds_planet}' is not a planet you control.")
+    elif c == StrategyCardId.WARFARE:
+        if args.target:
+            tok = sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
+            if args.target not in tok:
+                return _arg_error(f"No command token of yours in '{args.target}'.", f"Systems with your tokens: {tok}")
+    elif c == StrategyCardId.IMPERIAL:
+        if args.target:
+            scorable = [o for o in state.revealed_public_objectives if can_score_objective(state, pid, o)]
+            if args.target not in scorable:
+                return _arg_error(f"Objective '{args.target}' is not scorable now.", f"Scorable: {scorable}")
+    elif c == StrategyCardId.TRADE:
+        bad = [f for f in ([args.target] if args.target else []) + [f.value for f in (args.players or [])] if f not in others]
+        if bad:
+            return _arg_error(f"Invalid trade players {bad}.", f"Choose from {others}")
+    elif c == StrategyCardId.LEADERSHIP and args.tokens is not None:
+        t = args.tokens
+        total = t.tactic + t.fleet + t.strategy
+        if total < 3:
+            return _arg_error(f"Leadership grants at least 3 tokens; your split totals {total}.")
+        extra = total - 3
+        if extra > 0 and select_planets_for_spend(state, pid, extra * 3, "influence") is None:
+            afford = (ready_influence(state, pid) + state.players[pid].trade_goods) // 3
+            return _arg_error(
+                f"{extra} extra token(s) cost {extra * 3} influence; you can afford {afford}.",
+                f"Make tactic+fleet+strategy <= {3 + afford}.",
+            )
+    return None
+
+
 def _translate_component_params(args: PlayComponentArgs) -> dict[str, Any]:
-    if not args.target:
-        return {}
     cid = args.component_id
-    if cid == "orbital_drop":
-        return {"planet_id": args.target}
-    if cid in ("unexpected_action", "uprising", "signal_jamming"):
-        return {"system_id": args.target}
-    if cid == "focused_research":
-        return {"tech_id": args.target}
-    return {"target": args.target}
+    params: dict[str, Any] = {}
+    if args.target:
+        if cid == "orbital_drop":
+            params["planet_id"] = args.target
+        elif cid in ("unexpected_action", "uprising", "signal_jamming"):
+            params["system_id"] = args.target
+        elif cid == "focused_research":
+            params["tech_id"] = args.target
+        else:
+            params["target"] = args.target
+    if args.target_faction is not None:
+        params["target_faction"] = args.target_faction.value
+    return params
+
+
+def _validate_component_args(
+    state: AuthoritativeState, pid: FactionId, args: PlayComponentArgs
+) -> ValidationErrorDetail | None:
+    cid = args.component_id
+    if cid == "focused_research" and args.target:
+        elig = _eligible_techs(state, pid)
+        if args.target not in elig:
+            return _arg_error(f"Tech '{args.target}' is not researchable now.", f"Eligible: {_short_list(elig)}")
+    if cid == "signal_jamming":
+        others = sorted(f.value for f in state.players if f != pid)
+        if args.target_faction is None or args.target_faction.value not in others:
+            return _arg_error("signal_jamming needs `target_faction` (a rival).", f"Choose from {others}")
+        if args.target:
+            sys = state.systems.get(args.target)
+            if sys is None or sys.kind == "home":
+                return _arg_error(f"signal_jamming target '{args.target}' must be a non-home system.")
+    elif args.target_faction is not None:
+        return _arg_error("`target_faction` is only used by signal_jamming.")
+    if cid == "orbital_drop" and args.target:
+        mine = {p.planet_id for p in controlled_planets(state, pid)}
+        if args.target not in mine:
+            return _arg_error(f"'{args.target}' is not a planet you control.")
+    if cid == "unexpected_action" and args.target:
+        tok = sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
+        if args.target not in tok:
+            return _arg_error(f"No command token of yours in '{args.target}'.", f"Systems with your tokens: {tok}")
+    if cid == "uprising" and args.target:
+        cands = sorted(
+            sid
+            for sid, s in state.systems.items()
+            if s.kind != "home" and any(p.owner not in (None, pid) and not p.exhausted for p in s.planets)
+        )
+        if args.target not in cands:
+            return _arg_error(f"uprising target '{args.target}' has no ready rival planet.", f"Valid: {_short_list(cands)}")
+    return None
 
 
 def parse_tool_call(
@@ -311,10 +512,14 @@ def parse_tool_call(
     closed_options: list[ClosedOption] | None = None,
     pending_transaction_id: str | None = None,
     aux_budget_remaining: int = 4,
+    state: AuthoritativeState | None = None,
+    decision: PendingDecision | None = None,
 ) -> tuple[str | None, ActionCommand | dict[str, Any] | None, ValidationErrorDetail | None]:
     """Parse a raw LLM tool call into either an auxiliary request or a terminal ActionCommand.
 
     Returns `(call_kind, parsed_payload, error)` where `call_kind` is `"inspect"`, `"aux_action"`, or `"terminal"`.
+    When `state` and `decision` are given, per-card/per-target arguments are validated up front so the engine
+    never silently substitutes a default target (e.g. Technology researching the first eligible tech).
     """
     allowed = ALLOWED_TOOLS_BY_DECISION.get(decision_kind, ())
     if not tool_name:
@@ -322,6 +527,13 @@ def parse_tool_call(
             error="NO_TOOL_CALL",
             detail="You did not invoke any tool. Call exactly one allowed tool.",
             hint=f"Allowed tool(s) for '{decision_kind}': {list(allowed)}",
+        )
+    if tool_name == "__AMBIGUOUS__":
+        names = (tool_args or {}).get("tools", [])
+        return None, None, ValidationErrorDetail(
+            error="AMBIGUOUS_TOOL_CALL",
+            detail=f"Your reply contains several different tool calls {names}; only one may be executed.",
+            hint="Reply with exactly ONE tool call (use the native tool-calling interface).",
         )
     if tool_name == "__MALFORMED_JSON__":
         raw_t = (tool_args or {}).get("raw_tool", "unknown")
@@ -336,6 +548,17 @@ def parse_tool_call(
             error="UNKNOWN_TOOL",
             detail=f"Unknown tool '{tool_name}'.",
             hint=f"Allowed tool(s) for '{decision_kind}': {list(allowed)}",
+        )
+    if (
+        tool_name == "produce_units"
+        and decision_kind == "resolve_secondary"
+        and decision is not None
+        and decision.context.get("card_id") != StrategyCardId.WARFARE.value
+    ):
+        return None, None, ValidationErrorDetail(
+            error="WRONG_PHASE",
+            detail="produce_units is only valid for the Warfare secondary.",
+            hint="Use choose_option with an exact OPT id.",
         )
     if allowed and tool_name not in allowed:
         return None, None, ValidationErrorDetail(
@@ -381,6 +604,15 @@ def parse_tool_call(
             None,
         )
     if isinstance(parsed, ProposeTransactionArgs):
+        if state is not None:
+            me = decision.player_id if decision is not None else None
+            valid_t = sorted(f.value for f in state.players if f != me)
+            if parsed.target_player.value not in valid_t:
+                return None, None, ValidationErrorDetail(
+                    error="INVALID_TOOL_ARGS",
+                    detail=f"target_player '{parsed.target_player.value}' is not another player in this match.",
+                    hint=f"Choose from {valid_t}",
+                )
         return (
             "aux_action",
             ProposeTransactionAction(
@@ -449,14 +681,39 @@ def parse_tool_call(
     if isinstance(parsed, CommitGroundForcesArgs):
         return "terminal", CommitGroundForcesAction(landings=parsed.landings), None
     if isinstance(parsed, ProduceUnitsArgs):
+        if decision_kind == "resolve_secondary":
+            # Custom Warfare secondary build at the home Space Dock (closed options only list a few templates)
+            return (
+                "terminal",
+                ResolveSecondaryAction(
+                    card_id=StrategyCardId.WARFARE,
+                    accept=True,
+                    spend_planets=parsed.spend_planets or [],
+                    spend_trade_goods=parsed.spend_trade_goods,
+                    params={"builds": [b.model_dump(mode="json") for b in parsed.builds]},
+                ),
+                None,
+            )
         return (
             "terminal",
-            ProduceUnitsAction(builds=parsed.builds, spend_planets=parsed.spend_planets or []),
+            ProduceUnitsAction(
+                builds=parsed.builds,
+                spend_planets=parsed.spend_planets or [],
+                spend_trade_goods=parsed.spend_trade_goods,
+            ),
             None,
         )
     if isinstance(parsed, PlayStrategyCardArgs):
+        if state is not None and decision is not None:
+            v_err = _validate_strategy_args(state, decision.player_id, parsed)
+            if v_err is not None:
+                return None, None, v_err
         return "terminal", StrategicAction(card_id=parsed.card_id, params=_translate_strategy_params(parsed)), None
     if isinstance(parsed, PlayComponentArgs):
+        if state is not None and decision is not None:
+            c_err = _validate_component_args(state, decision.player_id, parsed)
+            if c_err is not None:
+                return None, None, c_err
         return "terminal", ComponentAction(component_id=parsed.component_id, params=_translate_component_params(parsed)), None
     if isinstance(parsed, AssignCombatHitsArgs):
         return (
@@ -471,11 +728,24 @@ def parse_tool_call(
             None,
         )
     if isinstance(parsed, VoteAgendaArgs):
+        if parsed.play_imperial_rider is None:
+            if parsed.outcome is not None and not parsed.votes:
+                return None, None, ValidationErrorDetail(
+                    error="INVALID_TOOL_ARGS",
+                    detail=f"Voting for '{parsed.outcome}' requires `votes` >= 1 (influence to spend).",
+                    hint='To abstain call vote_agenda({"outcome": null}).',
+                )
+            if parsed.outcome is None and parsed.votes:
+                return None, None, ValidationErrorDetail(
+                    error="INVALID_TOOL_ARGS",
+                    detail=f"You set votes={parsed.votes} but no `outcome`.",
+                    hint='Set "outcome" to a valid outcome, or abstain with {"outcome": null}.',
+                )
         return (
             "terminal",
             VoteAgendaAction(
                 outcome=parsed.outcome,
-                votes=parsed.votes,
+                votes=parsed.votes if parsed.outcome is not None else None,
                 play_imperial_rider=parsed.play_imperial_rider,
             ),
             None,
