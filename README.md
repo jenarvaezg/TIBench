@@ -11,7 +11,7 @@ Ver especificación completa y decisión arquitectónica **ADR-001 (Variant B)**
   - **Acción Táctica Atómica (Variant B)**: `activate_system` → ventanas reactivas → `move_ships` → *Space Cannon* / Combate Espacial → `commit_ground_forces` (con *auto-landing* en sistemas neutrales de 1 planeta) → Invasión → `produce_units`.
   - **Event Sourcing puro**: cada partida se persiste en `.jsonl` con hash SHA-256 por evento, verificable bit a bit con `verify-replay`.
 - **AgentHarness Variant B (`src/tibench/harness/`)**:
-  - **15 tools estáticas planas** (3 auxiliares: `inspect_system`, `send_message`, `propose_transaction` con *Turn Budget = 4*; 12 terminales incluyendo `choose_option(OPT_X)` para dominios finitos cerrados, `respond_transaction` con hasta 1 contraoferta y `vote_agenda(outcome, votes)` con agotado automático de planetas).
+  - **16 tools estáticas planas** (4 auxiliares: `inspect_system`, `lookup_rule`, `send_message`, `propose_transaction` con *Turn Budget = 4*; 12 terminales incluyendo `choose_option(OPT_X)` para dominios finitos cerrados, `respond_transaction` con hasta 1 contraoferta y `vote_agenda(outcome, votes)` con agotado automático de planetas).
   - **Prompt Caching en 3 bloques** (Bloque 1 y Bloque 2 compartidos byte a byte entre todos los asientos) y adaptadores para **OpenAI, Anthropic, Google Gemini/Vertex, OpenRouter, Ollama local GPU y Mock determinista**.
 - **Evaluación de Diplomacia (`src/tibench/eval/`)**:
   - Calcula `Diplomacy Initiative` y audita promesas no vinculantes (`Deal Reliability`) directamente desde los logs `.jsonl`.
@@ -52,6 +52,6 @@ uv run pytest -k "not soak_1000" -v
 ## Estado del Roadmap
 
 - **Fase 1 (Completada):** Motor determinista 100% TI4-Lite v1, Event Sourcing SHA-256, bots y visualizador hexagonal interactivo.
-- **Fase 2 (Completada):** `AgentHarness` Variant B (15 tools planas, `choose_option`, `legal_domain`, *Turn Budget = 4*, *Prompt Caching* compartido en 3 bloques, adaptadores multi-proveedor y Ollama nativo `/api/chat`).
+- **Fase 2 (Completada):** `AgentHarness` Variant B (16 tools planas, `choose_option`, `legal_domain`, *Turn Budget = 4*, *Prompt Caching* compartido en 3 bloques, adaptadores multi-proveedor y Ollama nativo `/api/chat`).
 - **Fase 3 (Completada):** `DiplomacyBus` (mensajes públicos/privados máx. 3/ventana, transacciones atómicas con hasta 1 contraoferta, vista de chat y tratos en el visualizador, evaluador `Diplomacy Initiative` + `Deal Reliability`).
 - **Fase 4 (Completada):** `TournamentRunner` con rotación *duplicate bridge*, ratings multijugador Plackett-Luce y exportación automática a `leaderboard.json` / `leaderboard.md`.
