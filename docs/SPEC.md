@@ -2,13 +2,13 @@
 
 ## 1. Stack Tecnológico
 
-- **Runtime & Packaging:** **Python 3.15** (o la versión más reciente con soporte completo de wheels de `pydantic-core` gestionada automáticamente vía **`uv`**) + `pyproject.toml` + `uv.lock`.
+- **Runtime & Packaging:** **Python ≥ 3.11** (`requires-python`; desarrollo con la 3.15 fijada en `.python-version`, CI en 3.11 y 3.15) gestionado vía **`uv`** + `pyproject.toml` + `uv.lock`. Los SDKs de proveedores LLM son el extra opcional `llm`.
 - **Modelos y Validación:** **Pydantic v2** (`frozen=True` para eventos e inmutabilidad, JSON Schema estricto para *tool calling*).
 - **Concurrencia:** `asyncio` + `tenacity`.
 - **Adaptadores LLM:** SDKs oficiales (`openai`, `anthropic`, `google-genai`) con telemetría explícita de *prompt caching* y coste.
 - **Rating y Estadísticas:** implementación propia de Plackett-Luce (MM por lotes, Hunter 2004) en `tibench.tournament.ratings` para rankings de 4–6 jugadores; no depende de la librería `openskill`.
-- **Calidad y Testing:** `pytest`, `hypothesis`, `ruff`, `pyright`.
-- **Visualizador Interactivo (Fase 1):** Aplicación web estática zero-build (`viewer/index.html`) en SVG/Canvas que carga directamente cualquier archivo `.jsonl` (mapa hexagonal, flotas, planetas, tokens, PV, objetivos, dados de combate, timeline y chat diplomático).
+- **Calidad y Testing:** `pytest`, `pytest-asyncio`, `hypothesis`, `ruff` (CI: GitHub Actions).
+- **Visualizador Interactivo:** Aplicación web estática zero-build (`viewer/index.html`) con render **WebGL2 instanciado + WebAssembly** (módulo inline generado por `viewer/build_wasm.py`, modelos 3D en `viewer/models/`) que carga directamente cualquier archivo `.jsonl` y lo reconstruye con un *state engine* JS propio (`viewer/js/state_engine.js`): mapa hexagonal, flotas, planetas, tokens, PV, objetivos, leyes y *riders*, dados de combate, timeline, telemetría LLM y chat diplomático; modo en directo (`&live=1`). Servido en local por `tibench view` (solo `viewer/` y `logs/`, en 127.0.0.1).
 
 ---
 
@@ -113,7 +113,7 @@ MatchOrchestrator (asyncio loop, ventanas paralelas, logging .jsonl)
   - *Action Phase (5):* *Destroy Their Greatest Ship* (Flagship rival), *Spark a Rebellion*, *Make an Example of Their World*, *Turn Their Fleets to Dust*, *Unveil Flagship*.
   - *Status Phase (5):* *Become the Gatekeeper*, *Control the Region*, *Occupy the Seat of the Empire*, *Learn the Secrets of the Cosmos* (naves en 3 sistemas con/adyacentes a anomalías), *Form a Spy Network* (≥5 Action Cards en mano).
 - **15 Agendas (7 Leyes + 8 Directivas):**
-  - *Leyes:* *Anti-Intellectual Revolution*, *Fleet Regulations*, *Holy Planet of Ixth*, *Minister of Commerce*, *Minister of Peace*, *Publicize Weapon Schematics* (en v1: Dreadnoughts pierden Bombardment o +1 coste? Mejor: *Enforced Travel Ban* — wormholes no conectan para movimiento, 100% fiel a TI4 sin depender de War Suns!), *Shared Research*.
+  - *Leyes:* *Anti-Intellectual Revolution*, *Fleet Regulations*, *Holy Planet of Ixth*, *Minister of Commerce*, *Minister of Peace*, *Enforced Travel Ban* (los agujeros de gusano no conectan sistemas para el movimiento; sustituye a *Publicize Weapon Schematics*, que depende de War Suns, ausentes en TI4-Lite), *Shared Research*.
   - *Directivas:* *Economic Equality*, *Incentive Program*, *Mutiny*, *Seed of an Empire*, *Subsidized Studies*, *Arms Reduction*, *Core Mining*, *Colonial Redistribution*.
 
 ---
