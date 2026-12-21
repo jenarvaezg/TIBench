@@ -147,18 +147,10 @@ def _format_live_table_standings(state: AuthoritativeState) -> str:
 
 
 def _format_compact_board(state: AuthoritativeState) -> str:
-    """Ultra-compact, deterministic, privacy-safe public board & round-start standings (with public techs)."""
-    standings = " ".join(
-        f"{fid.value}:{pl.vp}VP,{pl.trade_goods}TG,{pl.commodities}Cm,"
-        f"sc=[{','.join(c.value for c in pl.strategy_cards)}],"
-        f"tech=[{','.join(pl.technologies)}]"
-        for fid, pl in sorted(state.players.items(), key=lambda kv: kv[0].value)
-    )
+    """Ultra-compact, deterministic, privacy-safe public board snapshot."""
     header = (
-        f"R{state.round} spk={state.speaker.value} cust={'Y' if state.custodians_claimed else 'N'} "
-        f"pub=[{','.join(state.revealed_public_objectives)}]"
+        f"R{state.round} spk={state.speaker.value} cust={'Y' if state.custodians_claimed else 'N'}"
         + (f" laws=[{','.join(law.agenda_id + ':' + law.elected_outcome for law in state.active_laws)}]" if state.active_laws else "")
-        + f"\nPLAYERS: {standings}"
     )
 
     lines = [header, "MAP:"]
@@ -622,7 +614,7 @@ class ThreeBlockPromptBuilder:
         static_parts: list[str] = []
         if self._completed_round_summaries:
             static_parts.append("=== PREVIOUS ROUNDS ===")
-            static_parts.extend(self._completed_round_summaries)
+            static_parts.extend(self._completed_round_summaries[-3:])
         static_parts.append(f"=== ROUND {self._current_round} START (PUBLIC) ===")
         static_parts.append(self._round_start_snapshot)
         round_static = "\n".join(static_parts)
@@ -739,16 +731,17 @@ class ThreeBlockPromptBuilder:
         for o in view["public_objectives"]:
             scored_by = o.get("scored_by", [])
             you_scored = self.faction.value in scored_by
+            if you_scored:
+                compact_pub_objs.append({"id": o["id"], "vp": o["vp"], "you_scored": True})
+                continue
             entry: dict[str, Any] = {
                 "id": o["id"],
                 "vp": o["vp"],
                 "scorable": o["scorable_now_by_you"],
-                "you_scored": you_scored,
+                "prog": o.get("progress", ""),
             }
-            if not you_scored:
-                entry["prog"] = o.get("progress", "")
-                if not omit_pub_desc:
-                    entry["desc"] = o["description"]
+            if not omit_pub_desc:
+                entry["desc"] = (o.get("description") or "")[:68]
             if scored_by:
                 entry["scored_by"] = scored_by
             compact_pub_objs.append(entry)
