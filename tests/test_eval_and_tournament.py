@@ -135,8 +135,8 @@ def test_diplomacy_metrics_and_promise_reliability_audit(tmp_path: Path) -> None
 def test_duplicate_bridge_schedule_rotates_every_model_across_all_seats() -> None:
     models = ["m1", "m2", "m3", "m4"]
     sched = build_duplicate_bridge_schedule(models, seeds=[42, 7], num_players=4, duplicate_bridge=True)
-    assert len(sched) == 8  # 2 seeds * 4 rotations
-    # On seed 42, each model plays every faction exactly once
+    assert len(sched) == 16  # 2 seeds * (4 forward + 4 mirrored-order rotations)
+    # On seed 42, each model plays every faction (exactly twice: once per block)
     seed42 = [s for s in sched if s.seed == 42]
     for m in models:
         factions_played = {fid for s in seed42 for fid, spec in s.seat_specs.items() if spec == m}
@@ -152,6 +152,7 @@ async def test_mini_duplicate_bridge_tournament_end_to_end(tmp_path: Path) -> No
         num_players=4,
         max_rounds=3,
         duplicate_bridge=True,
+        mirror_seating=False,  # forward block only: 4 matches
         out_dir=out_dir,
     )
     runner = TournamentRunner(cfg)
@@ -258,6 +259,7 @@ async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path, monkeyp
         duplicate_bridge=True,
         concurrency=2,
         resume=True,
+        mirror_seating=False,
         out_dir=out_dir,
     )
     report1 = await TournamentRunner(cfg).run()
@@ -273,7 +275,8 @@ async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path, monkeyp
         (m.model_spec, round(m.pl_ordinal, 4)) for m in report1.leaderboard
     ]
 
-    # Budget cap test: tiny budget stops cleanly after first paid match!
+    # Budget cap test: tiny budget stops cleanly after first paid match! (The per-match reservation is
+    # pinned tiny so the first match is allowed to start; its actual spend then exhausts the cap.)
     # Mock adapters are free ($0) by design, so simulate a paid model by pricing every call at $0.001.
     import tibench.harness.agent as agent_mod
 
@@ -288,6 +291,8 @@ async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path, monkeyp
         concurrency=1,
         resume=False,
         max_budget_usd=0.0001,
+        match_cost_estimate_usd=0.00001,
+        mirror_seating=False,
         out_dir=budget_dir,
     )
     report_b = await TournamentRunner(cfg_budget).run()
@@ -301,7 +306,7 @@ def test_six_player_schedule_and_heuristic_v2_counter_offer() -> None:
     # 1. 6-player duplicate bridge schedule rotates every model across all 6 base factions (including Jol-Nar & Sardakk)
     models = ["m1", "m2", "m3", "m4", "m5", "m6"]
     sched = build_duplicate_bridge_schedule(models, seeds=[42], num_players=6, duplicate_bridge=True)
-    assert len(sched) == 6
+    assert len(sched) == 12  # 6 forward + 6 mirrored-order rotations
     all_factions = {fid for entry in sched for fid in entry.seat_specs}
     assert FactionId.JOL_NAR in all_factions and FactionId.SARDAKK in all_factions
     for m in models:
