@@ -656,6 +656,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },
+    { name = "tenacity" },
 ]
 
 [package.optional-dependencies]
@@ -669,7 +670,6 @@ llm = [
     { name = "anthropic" },
     { name = "google-genai" },
     { name = "openai" },
-    { name = "tenacity" },
 ]
 
 [package.metadata]
@@ -682,7 +682,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.25.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.11.0" },
-    { name = "tenacity", marker = "extra == 'llm'", specifier = ">=9.0.0" },
+    { name = "tenacity", specifier = ">=9.0.0" },
 ]
 provides-extras = ["llm", "dev"]
 

@@ -6,7 +6,7 @@
 - **Modelos y Validación:** **Pydantic v2** (`frozen=True` para eventos e inmutabilidad, JSON Schema estricto para *tool calling*).
 - **Concurrencia:** `asyncio` + `tenacity`.
 - **Adaptadores LLM:** SDKs oficiales (`openai`, `anthropic`, `google-genai`) con telemetría explícita de *prompt caching* y coste.
-- **Rating y Estadísticas:** `openskill` (Plackett-Luce para rankings de 4–6 jugadores).
+- **Rating y Estadísticas:** implementación propia de Plackett-Luce (MM por lotes, Hunter 2004) en `tibench.tournament.ratings` para rankings de 4–6 jugadores; no depende de la librería `openskill`.
 - **Calidad y Testing:** `pytest`, `hypothesis`, `ruff`, `pyright`.
 - **Visualizador Interactivo (Fase 1):** Aplicación web estática zero-build (`viewer/index.html`) en SVG/Canvas que carga directamente cualquier archivo `.jsonl` (mapa hexagonal, flotas, planetas, tokens, PV, objetivos, dados de combate, timeline y chat diplomático).
 
@@ -149,4 +149,4 @@ Decisión arquitectónica cerrada para maximizar la fidelidad estratégica a TI4
    - *DoD:* 1.000 partidas simuladas (4p y 6p) sin crashes ni bucles, *replay* 100% idéntico por `state_hash`, invariantes con `hypothesis` en verde, `HeuristicBot` vence consistentemente a `RandomBot`, y partidas inspeccionables visualmente paso a paso en el navegador.
 2. **Fase 2 — Agent Harness sin Diplomacia:** Adaptadores OpenAI/Anthropic/Google, 3-Block Prompt Caching, `PlayerView`, retry loop con métricas de `Rule Compliance` y `Cache Hit Rate`.
 3. **Fase 3 — `DiplomacyBus` y Negociación:** Canales público/privado, presupuestos anti-bucle, transacciones atómicas y evaluador `Deal Reliability` (también visible en el panel de chat del visualizador).
-4. **Fase 4 — Tournament Runner y Evaluación:** Ejecución paralela *duplicate bridge*, ratings Plackett-Luce (`openskill`), dashboard comparativo y reportes de benchmark.
+4. **Fase 4 — Tournament Runner y Evaluación:** Ejecución paralela *duplicate bridge*, ratings Plackett-Luce (implementación propia), dashboard comparativo y reportes de benchmark.

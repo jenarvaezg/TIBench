@@ -172,6 +172,9 @@ def cmd_tournament(args: argparse.Namespace) -> int:
     return 0
 
 
+_VIEWER_SERVED_DIRS = frozenset({"viewer", "logs"})
+
+
 def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandler]:
     class ViewerHTTPHandler(http.server.SimpleHTTPRequestHandler):
         extensions_map = {
@@ -194,8 +197,36 @@ def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandle
             self.send_header("Cache-Control", "no-store")
             super().end_headers()
 
+        def _is_allowed_path(self, url_path: str) -> bool:
+            """Only expose the viewer bundle and match logs, never the project root (.env, .git)."""
+            from urllib.parse import unquote
+
+            parts = [p for p in unquote(url_path).split("/") if p]
+            if not parts or parts[0] not in _VIEWER_SERVED_DIRS:
+                return False
+            if any(p.startswith(".") for p in parts):
+                return False
+            # Reject symlinks/.. that resolve outside the allowed directory.
+            resolved = Path(self.translate_path(url_path)).resolve()
+            return resolved.is_relative_to((root / parts[0]).resolve())
+
+        def do_HEAD(self) -> None:
+            if not self._is_allowed_path(self.path.split("?", 1)[0]):
+                self.send_error(404)
+                return
+            super().do_HEAD()
+
         def do_GET(self) -> None:
-            if self.path.split("?", 1)[0] == "/api/logs":
+            url_path = self.path.split("?", 1)[0]
+            if url_path in ("", "/"):
+                self.send_response(302)
+                self.send_header("Location", "/viewer/index.html")
+                self.end_headers()
+                return
+            if url_path != "/api/logs" and not self._is_allowed_path(url_path):
+                self.send_error(404)
+                return
+            if url_path == "/api/logs":
                 logs_dir = root / "logs"
                 items: list[dict[str, object]] = []
                 if logs_dir.is_dir():
