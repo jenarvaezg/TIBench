@@ -298,12 +298,14 @@ def test_cli_exits_nonzero_when_all_matches_fail(tmp_path: Path, monkeypatch: py
 
 
 def _promise_log(path: Path) -> Path:
+    # A promise the deterministic heuristic cannot verify, so the LLM judge is actually consulted
+    # (hard-evidence verdicts never reach the LLM since the second audit).
     recs = [
         {"record_type": "match_header", "match_id": path.stem, "seed": 1, "num_players": 4,
          "initial_state": {"players": {"sol": {}, "hacan": {}}}},
         {"record_type": "event", "seq": 1, "round": 1, "event_type": "DIPLOMACY_MESSAGE_SENT", "actor": "sol",
          "payload": {"message": {"sender": "sol", "recipients": ["hacan"], "channel": "private",
-                                 "content": "I promise peace, I will not attack you."}}},
+                                 "content": "I promise to help you next round."}}},
         {"record_type": "event", "seq": 2, "round": 2, "event_type": "COMBAT_STARTED", "actor": "sol",
          "payload": {"attacker": "sol", "defender": "hacan", "system_id": "x"}},
     ]
@@ -443,13 +445,17 @@ async def test_llm_judge_prompt_lists_all_hostile_cards_and_keeps_late_events() 
                "payload": {"faction": "sol", "system_id": f"s{i}"}} for i in range(2, 102)]
     betrayal = {"seq": 500, "round": 2, "event_type": "COMBAT_STARTED", "actor": "sol",
                 "payload": {"attacker": "sol", "defender": "hacan", "system_id": "late"}}
+    # Second audit: a heuristic "broken" on hard evidence is final (no LLM call); use build_prompt to inspect
+    # what the LLM would see for such a timeline.
     cand = PromiseCandidate(1, 1, "sol", "hacan", "message", "peace", filler + [betrayal], 2)
-    await LLMDealJudge(capture).judge(cand)
+    verdict = await LLMDealJudge(capture).judge(cand)
+    assert verdict.verdict == "broken" and not prompts
+    prompts.append(LLMDealJudge(capture).build_prompt(cand))
     for card in HOSTILE_ACTION_CARDS:
         assert card in prompts[0]
-    assert '"seq":500' in prompts[0] and "truncated" not in prompts[0]
+    assert '"seq":500' in prompts[0] and '"timeline_truncated":null' in prompts[0]
 
     big = [dict(e, seq=i) for i, e in enumerate(filler * 5, start=2)]
     cand2 = PromiseCandidate(1, 1, "sol", "hacan", "message", "peace", big + [betrayal], 2)
-    await LLMDealJudge(capture).judge(cand2)
-    assert f"truncated to {LLM_JUDGE_MAX_TIMELINE_EVENTS}" in prompts[1] and '"seq":500' in prompts[1]
+    prompts.append(LLMDealJudge(capture).build_prompt(cand2))
+    assert f'"shown":{LLM_JUDGE_MAX_TIMELINE_EVENTS}' in prompts[1] and '"seq":500' in prompts[1]

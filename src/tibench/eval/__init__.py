@@ -7,6 +7,7 @@ from tibench.eval.diplomacy_metrics import (
     analyze_match_diplomacy,
 )
 from tibench.eval.judge import (
+    JUDGE_PROMPT_VERSION,
     DealJudgeReport,
     HeuristicPromiseJudge,
     JudgeVerdict,
@@ -15,6 +16,9 @@ from tibench.eval.judge import (
     PromiseJudgeBackend,
     evaluate_deal_reliability,
     extract_promise_candidates,
+    heuristic_verdict,
+    judge_cache_identity,
+    uncached_candidate_count,
 )
 from tibench.eval.match_analytics import (
     MatchAnalyticsReport,
@@ -23,6 +27,7 @@ from tibench.eval.match_analytics import (
 )
 
 __all__ = [
+    "JUDGE_PROMPT_VERSION",
     "DealJudgeReport",
     "HeuristicPromiseJudge",
     "JudgeVerdict",
@@ -38,4 +43,7 @@ __all__ = [
     "analyze_match_diplomacy",
     "evaluate_deal_reliability",
     "extract_promise_candidates",
+    "heuristic_verdict",
+    "judge_cache_identity",
+    "uncached_candidate_count",
 ]
