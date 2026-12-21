@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -33,6 +36,8 @@ class PlayerStrategicProfile:
     llm_calls: int = 0
     illegal_attempts: int = 0
     fallbacks_used: int = 0
+    api_errors: int = 0
+    cost_unknown_calls: int = 0  # model calls whose trace had cost_usd=null (unknown pricing)
     input_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
@@ -61,15 +66,20 @@ class PlayerStrategicProfile:
         return sum(self.vp_gain_rounds) / len(self.vp_gain_rounds)
 
     @property
-    def rule_compliance(self) -> float:
+    def rule_compliance(self) -> float | None:
+        """Share of model responses that were legal; ``None`` when the seat produced no model responses."""
         if self.llm_calls <= 0:
-            return 1.0
+            return None
         return max(0.0, 1.0 - (self.illegal_attempts / self.llm_calls))
 
     @property
     def cache_hit_rate(self) -> float:
         tot = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
         return self.cache_read_tokens / tot if tot > 0 else 0.0
+
+    @property
+    def cost_known(self) -> bool:
+        return self.cost_unknown_calls == 0
 
     @property
     def avg_latency_ms(self) -> float:
@@ -104,9 +114,11 @@ class PlayerStrategicProfile:
             "llm_calls": self.llm_calls,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
-            "rule_compliance": round(self.rule_compliance, 4),
+            "api_errors": self.api_errors,
+            "rule_compliance": round(self.rule_compliance, 4) if self.rule_compliance is not None else None,
             "cache_hit_rate": round(self.cache_hit_rate, 4),
             "cost_usd": round(self.cost_usd, 6),
+            "cost_known": self.cost_known,
             "avg_latency_ms": round(self.avg_latency_ms, 1),
         }
 
@@ -124,6 +136,13 @@ class MatchAnalyticsReport:
     agendas_resolved: int
     total_combats: int
     per_player: dict[str, PlayerStrategicProfile] = field(default_factory=dict)
+    # "replay" = VPs reconstructed via engine apply_event (authoritative); "events" = best-effort mirror
+    vp_authority: str = "events"
+    vp_discrepancies: list[str] = field(default_factory=list)
+
+    @property
+    def vp_consistent(self) -> bool:
+        return not self.vp_discrepancies
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +156,9 @@ class MatchAnalyticsReport:
             "final_rankings": list(self.final_rankings),
             "agendas_resolved": self.agendas_resolved,
             "total_combats": self.total_combats,
+            "vp_authority": self.vp_authority,
+            "vp_consistent": self.vp_consistent,
+            "vp_discrepancies": list(self.vp_discrepancies),
             "per_player": {k: v.to_dict(self.rounds_played) for k, v in self.per_player.items()},
         }
 
@@ -146,6 +168,10 @@ class MatchAnalyticsReport:
             "",
             f"- **Seed:** {self.seed} | **Players:** {self.num_players} | **Rounds:** {self.rounds_played} | **Winner:** `{self.winner}`",
             f"- **Events:** {self.total_events} | **Combats:** {self.total_combats} | **Agendas Resolved:** {self.agendas_resolved}",
+        ]
+        if self.vp_discrepancies:
+            lines.append(f"- **VP accounting discrepancies ({self.vp_authority}):** " + "; ".join(self.vp_discrepancies))
+        lines += [
             "",
             "| Rank | Faction | Agent | VP | Tempo | Planets | Tactic Eff. | Combat W% | Techs | Rule Comp. | Cost ($) |",
             "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -155,17 +181,95 @@ class MatchAnalyticsReport:
             tempo = f"R{p.objective_tempo:.1f}" if p.objective_tempo is not None else "—"
             teff = f"{p.tactic_efficiency * 100:.0f}%" if p.tactic_efficiency is not None else "—"
             cwr = f"{p.combat_win_rate * 100:.0f}%" if p.combat_win_rate is not None else "—"
+            rc = f"{p.rule_compliance * 100:.1f}%" if p.rule_compliance is not None else "—"
             lines.append(
                 f"| {p.rank or '-'} | `{p.faction}` | `{p.agent_label or '-'}` | {p.vp_final} | {tempo} "
                 f"| {p.planets_claimed} | {teff} | {cwr} | {p.techs_researched} "
-                f"| {p.rule_compliance * 100:.1f}% | ${p.cost_usd:.4f} |"
+                f"| {rc} | ${p.cost_usd:.4f} |"
             )
         lines.append("")
         return "\n".join(lines)
 
 
+_SUPPORT_NOTE_SUFFIX = ":support_for_the_throne"
+
+
+class _VPLedger:
+    """Per-player VP accounting that keeps `vp_sources` and running totals strictly in sync."""
+
+    def __init__(self) -> None:
+        self.vp: dict[str, int] = {}
+        self.sources: dict[str, dict[str, int]] = {}
+        self.gain_rounds: dict[str, list[int]] = {}
+        self.by_round: dict[str, dict[int, int]] = {}
+
+    def ensure(self, fid: str) -> None:
+        if fid not in self.vp:
+            self.vp[fid] = 0
+            self.sources[fid] = {}
+            self.gain_rounds[fid] = []
+            self.by_round[fid] = {}
+
+    def credit(self, fid: str, src: str, delta: int, rnd: int) -> None:
+        """Apply an engine-style VP delta (floored at 0 like `apply_event`) and attribute the real change."""
+        if delta == 0:
+            return
+        self.ensure(fid)
+        old = self.vp[fid]
+        new = max(0, old + delta)
+        self.record(fid, src, new - old, rnd)
+
+    def record(self, fid: str, src: str, actual_delta: int, rnd: int) -> None:
+        """Record an already-applied VP change (no flooring)."""
+        if actual_delta == 0:
+            return
+        self.ensure(fid)
+        self.vp[fid] += actual_delta
+        self.sources[fid][src] = self.sources[fid].get(src, 0) + actual_delta
+        if actual_delta > 0:
+            self.gain_rounds[fid].extend([rnd] * actual_delta)
+        self.by_round[fid][rnd] = self.vp[fid]
+
+    def snapshot_round(self, rnd: int) -> None:
+        for fid, v in self.vp.items():
+            self.by_round[fid][rnd] = v
+
+
+def _vp_source_for_event(et: str, payload: dict[str, Any]) -> str:
+    if et == "OBJECTIVE_SCORED":
+        from tibench.rules.cards import OBJECTIVES
+
+        odef = OBJECTIVES.get(str(payload.get("objective_id") or ""))
+        return odef.stage.value if odef is not None else "objective"
+    if et == "CUSTODIANS_CLAIMED":
+        return "custodians"
+    if et in ("TRANSACTION_RESOLVED", "PROMISSORY_NOTE_RETURNED"):
+        return "support"
+    if et == "PLANET_CLAIMED":
+        return "agenda"  # Holy Planet of Ixth changes hands
+    if et == "VP_CHANGED":
+        reason = str(payload.get("reason") or "other")
+        if "rider" in reason:
+            return "action_card"
+        if "imperial" in reason:
+            return "imperial"
+        return "agenda"
+    return "other"
+
+
 def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
-    """Compute detailed strategic, tactical, and telemetry analytics from any TI4-Bench .jsonl log."""
+    """Compute detailed strategic, tactical, and telemetry analytics from any TI4-Bench .jsonl log.
+
+    VP accounting is authoritative: when the header carries a full ``initial_state`` the log is
+    replayed through the engine's own ``apply_event`` and every per-player VP delta is attributed to a
+    source, so ``vp_final`` always equals the replayed state's VP and ``sum(vp_sources) == vp_final``.
+    For partial/synthetic logs where replay is impossible a best-effort event-stream mirror of the
+    engine rules is used instead (``vp_authority == "events"``). Any mismatch between ``vp_sources``,
+    the running total, and the ``GAME_ENDED`` VPs is logged and listed in ``vp_discrepancies``.
+    """
+    from tibench.engine.events import apply_event
+    from tibench.engine.models import AuthoritativeState, EventEnvelope
+
     path = Path(log_path)
     match_id = path.stem
     seed = 0
@@ -177,20 +281,48 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
     final_rankings: list[str] = []
     agendas_resolved = 0
     total_combats = 0
+    game_end_vps: dict[str, int] | None = None
 
     profiles: dict[str, PlayerStrategicProfile] = {}
-    vp_live: dict[str, int] = {}
+    # Event-stream mirror of the engine VP rules (fallback when replay is impossible)
+    heur = _VPLedger()
+    heur_support_from: dict[str, set[str]] = {}
+    pending_tx: dict[str, Any] | None = None
+    holy_planet_id: str | None = None
+    # Authoritative replay ledger
+    replay = _VPLedger()
+    replay_state: AuthoritativeState | None = None
+    replay_error: str | None = None
+
     mecatol_owner: str | None = None
     mecatol_counted_rounds: set[int] = set()
-    holy_planet_id: str | None = None
     # Track whether each player's most recent activation had a non-empty move, landing, or production
     open_activation_productive: dict[str, bool] = {}
 
     def ensure(fid: str) -> PlayerStrategicProfile:
         if fid not in profiles:
             profiles[fid] = PlayerStrategicProfile(faction=fid)
-            vp_live[fid] = 0
+            heur.ensure(fid)
+            replay.ensure(fid)
         return profiles[fid]
+
+    def heur_support_transfer(sender: str, receiver: str, bundle: dict[str, Any], rnd: int) -> None:
+        # Mirrors tibench.engine.events._transfer_bundle Support-for-the-Throne handling
+        for note in bundle.get("promissory_notes") or []:
+            note_s = str(note)
+            if not note_s.endswith(_SUPPORT_NOTE_SUFFIX):
+                continue
+            issuer = note_s.split(":", 1)[0]
+            ensure(receiver)
+            ensure(sender)
+            r_sup = heur_support_from.setdefault(receiver, set())
+            s_sup = heur_support_from.setdefault(sender, set())
+            if receiver != issuer and issuer not in r_sup:
+                r_sup.add(issuer)
+                heur.credit(receiver, "support", 1, rnd)
+            elif receiver == issuer and issuer in s_sup:
+                s_sup.discard(issuer)
+                heur.credit(sender, "support", -1, rnd)
 
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -210,6 +342,17 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     prof = ensure(fid)
                     prof.agent_label = str(labels.get(fid, ""))
                     prof.vp_by_round[1] = 0
+                try:
+                    replay_state = AuthoritativeState.model_validate(init_state)
+                except Exception as exc:  # partial/synthetic header -> event-stream fallback
+                    replay_state = None
+                    replay_error = f"initial_state not replayable: {type(exc).__name__}"
+                else:
+                    for fid_e, pl in replay_state.players.items():
+                        ensure(fid_e.value)
+                        if pl.vp:
+                            replay.record(fid_e.value, "initial", pl.vp, 1)
+                            heur.record(fid_e.value, "initial", pl.vp, 1)
             elif rt == "event":
                 total_events += 1
                 et = rec.get("event_type")
@@ -217,12 +360,27 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                 rounds_played = max(rounds_played, rnd)
                 p = rec.get("payload") or {}
 
+                # --- Authoritative replay VP attribution ---
+                if replay_state is not None:
+                    try:
+                        before = {f.value: pl.vp for f, pl in replay_state.players.items()}
+                        apply_event(replay_state, EventEnvelope.model_validate(rec))
+                        src_k = _vp_source_for_event(str(et), p)
+                        for f, pl in replay_state.players.items():
+                            d = pl.vp - before.get(f.value, 0)
+                            if d:
+                                ensure(f.value)
+                                replay.record(f.value, src_k, d, rnd)
+                    except Exception as exc:
+                        replay_error = f"replay failed at seq={rec.get('seq')} ({et}): {type(exc).__name__}: {exc}"
+                        replay_state = None
+
                 if et == "PHASE_CHANGED":
                     new_rnd = int(p.get("round", rnd))
                     if new_rnd > rnd or p.get("phase") == "status":
                         # Snapshot VP at end of round / status
-                        for fid, vp_val in vp_live.items():
-                            ensure(fid).vp_by_round[rnd] = vp_val
+                        heur.snapshot_round(rnd)
+                        replay.snapshot_round(rnd)
                     if p.get("phase") == "status" and mecatol_owner is not None and rnd not in mecatol_counted_rounds:
                         mecatol_counted_rounds.add(rnd)
                         ensure(mecatol_owner).mecatol_control_rounds += 1
@@ -272,16 +430,10 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         if holy_planet_id is not None and pid_c == holy_planet_id:
                             prev_o = p.get("previous_owner")
                             if prev_o and prev_o != fid:
-                                vp_live[prev_o] = max(0, vp_live.get(prev_o, 0) - 1)
-                                pprev = ensure(prev_o)
-                                pprev.vp_sources["agenda"] = max(0, pprev.vp_sources.get("agenda", 0) - 1)
-                                pprev.vp_by_round[rnd] = vp_live[prev_o]
+                                ensure(prev_o)
+                                heur.credit(prev_o, "agenda", -1, rnd)
                             if prev_o != fid:
-                                vp_live[fid] = vp_live.get(fid, 0) + 1
-                                pnew = ensure(fid)
-                                pnew.vp_sources["agenda"] = pnew.vp_sources.get("agenda", 0) + 1
-                                pnew.vp_gain_rounds.append(rnd)
-                                pnew.vp_by_round[rnd] = vp_live[fid]
+                                heur.credit(fid, "agenda", 1, rnd)
 
                 elif et == "CUSTODIANS_CLAIMED":
                     fid = p.get("faction")
@@ -289,65 +441,48 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         prof = ensure(fid)
                         prof.mecatol_claimed = True
                         mecatol_owner = fid
-                        vp_live[fid] = vp_live.get(fid, 0) + 1
-                        prof.vp_sources["custodians"] = prof.vp_sources.get("custodians", 0) + 1
-                        prof.vp_gain_rounds.append(rnd)
-                        prof.vp_by_round[rnd] = vp_live[fid]
+                        heur.credit(fid, "custodians", 1, rnd)
 
                 elif et == "OBJECTIVE_SCORED":
                     fid = p.get("faction")
                     gain = int(p.get("vp_gained", 1))
-                    if fid and gain > 0:
-                        from tibench.rules.cards import OBJECTIVES
-
-                        prof = ensure(fid)
-                        oid = str(p.get("objective_id") or "")
-                        odef = OBJECTIVES.get(oid)
-                        src_k = odef.stage.value if odef is not None else "objective"
-                        prof.vp_sources[src_k] = prof.vp_sources.get(src_k, 0) + gain
-                        vp_live[fid] = vp_live.get(fid, 0) + gain
-                        prof.vp_gain_rounds.extend([rnd] * gain)
-                        prof.vp_by_round[rnd] = vp_live[fid]
+                    if fid and gain:
+                        ensure(fid)
+                        heur.credit(fid, _vp_source_for_event("OBJECTIVE_SCORED", p), gain, rnd)
 
                 elif et == "VP_CHANGED":
                     fid = p.get("faction")
                     delta = int(p.get("delta", 0))
                     if fid:
-                        prof = ensure(fid)
-                        vp_live[fid] = max(0, vp_live.get(fid, 0) + delta)
-                        reason = str(p.get("reason") or "other")
-                        if "rider" in reason:
-                            src_k = "action_card"
-                        elif "imperial" in reason:
-                            src_k = "imperial"
-                        else:
-                            src_k = "agenda"
-                        if delta != 0:
-                            prof.vp_sources[src_k] = max(0, prof.vp_sources.get(src_k, 0) + delta)
-                        if delta > 0:
-                            prof.vp_gain_rounds.extend([rnd] * delta)
-                        prof.vp_by_round[rnd] = vp_live[fid]
+                        ensure(fid)
+                        heur.credit(fid, _vp_source_for_event("VP_CHANGED", p), delta, rnd)
 
-                elif et == "TRANSACTION_RESOLVED" and p.get("accepted"):
-                    # Support for the Throne grants +1 VP to receiver
-                    for receiver_key, bundle_key in (("target", "offer"), ("proposer", "request")):
-                        rec_fid = p.get(receiver_key)
-                        notes = (p.get(bundle_key) or {}).get("promissory_notes") or []
-                        if rec_fid and any(str(n).endswith(":support_for_the_throne") for n in notes):
-                            vp_live[rec_fid] = vp_live.get(rec_fid, 0) + 1
-                            prof = ensure(rec_fid)
-                            prof.vp_sources["support"] = prof.vp_sources.get("support", 0) + 1
-                            prof.vp_gain_rounds.append(rnd)
-                            prof.vp_by_round[rnd] = vp_live[rec_fid]
+                elif et in ("TRANSACTION_PROPOSED", "TRANSACTION_COUNTERED"):
+                    tx = p.get("transaction")
+                    pending_tx = tx if isinstance(tx, dict) else None
+
+                elif et == "TRANSACTION_RESOLVED":
+                    # The engine applies the *pending* transaction's bundles (not the resolve payload).
+                    tx = pending_tx
+                    pending_tx = None
+                    if p.get("accepted"):
+                        if tx is None:
+                            tx = p  # Legacy logs: bundles echoed in the resolve payload
+                        prop = tx.get("proposer")
+                        targ = tx.get("target")
+                        if prop and targ:
+                            heur_support_transfer(prop, targ, tx.get("offer") or {}, rnd)
+                            heur_support_transfer(targ, prop, tx.get("request") or {}, rnd)
 
                 elif et == "PROMISSORY_NOTE_RETURNED":
-                    holder = p.get("holder") or p.get("from_faction")
-                    if holder and (p.get("revoke_support") or p.get("vp_penalty")):
-                        pen = int(p.get("vp_penalty", 1))
-                        vp_live[holder] = max(0, vp_live.get(holder, 0) - pen)
-                        prof = ensure(holder)
-                        prof.vp_sources["support"] = max(0, prof.vp_sources.get("support", 0) - pen)
-                        prof.vp_by_round[rnd] = vp_live[holder]
+                    holder = p.get("holder")
+                    issuer = p.get("issuer")
+                    if holder and issuer and p.get("revoke_support"):
+                        ensure(holder)
+                        sup = heur_support_from.setdefault(holder, set())
+                        if issuer in sup:
+                            sup.discard(issuer)
+                            heur.credit(holder, "support", -1, rnd)
 
                 elif et == "COMBAT_STARTED":
                     total_combats += 1
@@ -374,37 +509,54 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         ensure(fid).action_cards_played += 1
 
                 elif et == "LAW_ENACTED":
+                    # Legacy/synthetic logs only; the engine reports laws via AGENDA_RESOLVED.enacted_law
                     if p.get("agenda_id") == "holy_planet_of_ixth":
                         holy_planet_id = str(p.get("elected_outcome") or "") or None
 
+                elif et == "LAW_DISCARDED":
+                    if p.get("agenda_id") == "holy_planet_of_ixth":
+                        holy_planet_id = None
+
                 elif et == "AGENDA_RESOLVED":
                     agendas_resolved += 1
+                    law = p.get("enacted_law")
+                    if isinstance(law, dict) and law.get("agenda_id") == "holy_planet_of_ixth":
+                        holy_planet_id = str(law.get("elected_outcome") or "") or None
 
                 elif et == "GAME_ENDED":
                     completed = True
                     winner = p.get("winner")
                     final_rankings = list(p.get("final_rankings") or [])
                     if p.get("vps"):
-                        for fid, v in p["vps"].items():
-                            vp_live[fid] = int(v)
-                            ensure(fid).vp_by_round[rnd] = int(v)
+                        game_end_vps = {str(f): int(v) for f, v in p["vps"].items()}
 
             elif rt == "llm_trace":
                 fid = rec.get("player_id")
                 if not fid:
                     continue
                 prof = ensure(fid)
+                verr = rec.get("validation_error")
+                is_api_error = bool(rec.get("api_error")) or (
+                    isinstance(verr, dict) and verr.get("error") == "API_ERROR"
+                )
                 if rec.get("fallback_used"):
                     prof.fallbacks_used += 1
+                elif is_api_error:
+                    # Transport/provider failure: no model response, so not a rule-compliance sample
+                    prof.api_errors += 1
                 else:
                     prof.llm_calls += 1
-                    if rec.get("validation_error"):
+                    if verr:
                         prof.illegal_attempts += 1
-                    prof.input_tokens += int(rec.get("input_tokens") or 0)
-                    prof.cache_read_tokens += int(rec.get("cache_read_tokens") or 0)
-                    prof.cache_write_tokens += int(rec.get("cache_write_tokens") or 0)
-                    prof.output_tokens += int(rec.get("output_tokens") or 0)
+                prof.input_tokens += int(rec.get("input_tokens") or 0)
+                prof.cache_read_tokens += int(rec.get("cache_read_tokens") or 0)
+                prof.cache_write_tokens += int(rec.get("cache_write_tokens") or 0)
+                prof.output_tokens += int(rec.get("output_tokens") or 0)
+                if rec.get("cost_usd") is None and not rec.get("fallback_used") and not is_api_error:
+                    prof.cost_unknown_calls += 1  # unknown model price: cost is unknown, not $0
+                else:
                     prof.cost_usd += float(rec.get("cost_usd") or 0.0)
+                if not rec.get("fallback_used") and not is_api_error:
                     prof.total_latency_ms += float(rec.get("latency_ms") or 0.0)
 
     # Flush any final open activations
@@ -412,15 +564,51 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
         if prod and fid in profiles:
             profiles[fid].activations_productive += 1
 
+    use_replay = replay_state is not None
+    ledger = replay if use_replay else heur
+    authority = "replay" if use_replay else "events"
+    discrepancies: list[str] = []
+    if not use_replay and replay_error and "not replayable" not in replay_error:
+        discrepancies.append(replay_error)
+    for fid in profiles:
+        ledger.ensure(fid)
+        src_sum = sum(ledger.sources[fid].values())
+        if src_sum != ledger.vp[fid]:
+            discrepancies.append(f"{fid}: sum(vp_sources)={src_sum} != vp_final={ledger.vp[fid]}")
+        if use_replay:
+            st_vp = replay_state.players[_faction(fid)].vp if replay_state is not None else None
+            if st_vp is not None and st_vp != ledger.vp[fid]:
+                discrepancies.append(f"{fid}: ledger VP {ledger.vp[fid]} != replayed state VP {st_vp}")
+        if game_end_vps is not None and fid in game_end_vps and game_end_vps[fid] != ledger.vp[fid]:
+            discrepancies.append(
+                f"{fid}: GAME_ENDED vps={game_end_vps[fid]} != {authority} VP {ledger.vp[fid]}"
+            )
+    if discrepancies:
+        logger.warning("VP accounting discrepancies in %s (%s): %s", match_id, authority, "; ".join(discrepancies))
+
+    for fid, prof in profiles.items():
+        prof.vp_sources = {k: v for k, v in ledger.sources[fid].items() if v != 0}
+        prof.vp_gain_rounds = list(ledger.gain_rounds[fid])
+        prof.vp_by_round.update(ledger.by_round[fid])
+
+    if not use_replay and game_end_vps:
+        # Legacy behaviour for non-replayable logs: trust the engine's GAME_ENDED VPs (mismatch flagged above)
+        for fid, v in game_end_vps.items():
+            ensure(fid)
+            ledger.vp[fid] = v
+
     # Finalize VPs and rankings
     if not final_rankings:
-        final_rankings = sorted(profiles.keys(), key=lambda f: vp_live.get(f, 0), reverse=True)
+        final_rankings = sorted(profiles.keys(), key=lambda f: ledger.vp.get(f, 0), reverse=True)
     for rank_idx, fid in enumerate(final_rankings, start=1):
         prof = ensure(fid)
         prof.rank = rank_idx
-        prof.vp_final = vp_live.get(fid, 0)
+        prof.vp_final = ledger.vp.get(fid, 0)
         prof.won = (fid == winner) if winner is not None else (rank_idx == 1)
         prof.vp_by_round[rounds_played] = prof.vp_final
+    for fid, prof in profiles.items():
+        if fid not in final_rankings:
+            prof.vp_final = ledger.vp.get(fid, 0)
 
     return MatchAnalyticsReport(
         match_id=match_id,
@@ -434,4 +622,12 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
         agendas_resolved=agendas_resolved,
         total_combats=total_combats,
         per_player=profiles,
+        vp_authority=authority,
+        vp_discrepancies=discrepancies,
     )
+
+
+def _faction(fid: str) -> Any:
+    from tibench.rules.types import FactionId
+
+    return FactionId(fid)
