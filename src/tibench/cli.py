@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import http.server
+import importlib
 import json
+import logging
 import os
 import sys
 import webbrowser
@@ -13,7 +15,7 @@ from pathlib import Path
 
 from tibench.bots import AgentProtocol, HeuristicBot, RandomBot, run_match
 from tibench.engine import GameEngine, MatchLogger, replay_match
-from tibench.eval import analyze_match_diplomacy
+from tibench.eval import PromiseJudgeBackend, analyze_match_diplomacy, evaluate_deal_reliability
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
 from tibench.rules.types import FactionId
 from tibench.tournament import TournamentConfig, TournamentRunner
@@ -148,13 +150,43 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_judge(spec: str | None) -> PromiseJudgeBackend | None:
+    """`heuristic` (default, None) or `package.module:factory` returning a PromiseJudgeBackend."""
+    if spec is None or spec.strip().lower() in ("", "heuristic"):
+        return None
+    if ":" not in spec:
+        raise ValueError(f"--judge must be 'heuristic' or 'package.module:factory', got '{spec}'")
+    mod_name, attr = spec.split(":", 1)
+    obj = getattr(importlib.import_module(mod_name), attr)
+    judge = obj() if callable(obj) and not hasattr(obj, "judge") else obj
+    if not hasattr(judge, "judge") or not hasattr(judge, "name"):
+        raise ValueError(f"--judge '{spec}' did not produce a PromiseJudgeBackend (needs .name and async .judge())")
+    return judge
+
+
 def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
     report = analyze_match_diplomacy(args.log)
-    print(json.dumps(report.to_dict(), indent=2))
+    payload = report.to_dict()
+    # Two different Deal Reliability metrics exist; label them so they are never confused.
+    payload["deal_reliability_method"] = (
+        "regex_promise_audit (tibench.eval.diplomacy_metrics): per_player[*].deal_reliability below. "
+        "NOT the metric used by the tournament leaderboard (see judge_deal_reliability / --judge)."
+    )
+    if args.judge is not None:
+        judge = _load_judge(args.judge)
+        jrep = asyncio.run(evaluate_deal_reliability(args.log, judge))
+        payload["judge_deal_reliability"] = {
+            "method": "promise judge (tibench.eval.judge) - same metric as the tournament leaderboard 'Deal Rel.'",
+            "judge_name": jrep.judge_name,
+            "per_player": {k: (round(v, 4) if v is not None else None) for k, v in jrep.per_player_reliability.items()},
+            "verdicts": [v.to_dict() for v in jrep.verdicts],
+        }
+    print(json.dumps(payload, indent=2))
     return 0
 
 
 def cmd_tournament(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     cfg = TournamentConfig(
         models=list(args.model),
@@ -163,12 +195,31 @@ def cmd_tournament(args: argparse.Namespace) -> int:
         max_rounds=args.max_rounds,
         duplicate_bridge=not args.no_rotate,
         max_retries=args.max_retries,
+        concurrency=max(1, args.concurrency),
+        resume=not args.no_resume,
+        max_budget_usd=args.max_budget_usd,
+        match_cost_estimate_usd=args.match_cost_estimate_usd,
+        judge=_load_judge(args.judge),
+        mirror_seating=not args.no_mirror,
+        verbose=args.verbose,
         out_dir=Path(args.out_dir),
     )
     runner = TournamentRunner(cfg)
-    report = asyncio.run(runner.run())
+    try:
+        report = asyncio.run(runner.run())
+    except ValueError as exc:  # invalid schedule / unverifiable budget configuration
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(report.to_markdown())
     print(f"Saved JSON & Markdown reports to: {cfg.out_dir}")
+    if report.failed_matches:
+        print(
+            f"WARNING: {report.failed_matches} match(es) failed; tracebacks in {cfg.out_dir / 'errors.jsonl'}",
+            file=sys.stderr,
+        )
+        if report.matches_played == 0:
+            print("ERROR: every attempted match failed.", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -321,6 +372,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_diplo = sub.add_parser("eval-diplomacy", help="Compute Diplomacy Initiative & Deal Reliability from a .jsonl log")
     p_diplo.add_argument("log", type=str, help="Path to .jsonl match log")
+    p_diplo.add_argument(
+        "--judge",
+        type=str,
+        default=None,
+        help="Also compute the leaderboard's judge-based Deal Reliability: 'heuristic' or 'package.module:factory'",
+    )
     p_diplo.set_defaults(func=cmd_eval_diplomacy)
 
     p_tourn = sub.add_parser("tournament", help="Run a duplicate-bridge rotated tournament with Plackett-Luce ratings")
@@ -334,7 +391,32 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_tourn.add_argument("--max-rounds", type=int, default=9)
     p_tourn.add_argument("--max-retries", type=int, default=3)
-    p_tourn.add_argument("--no-rotate", action="store_true", help="Disable duplicate-bridge Latin-square rotation")
+    p_tourn.add_argument(
+        "--no-rotate",
+        action="store_true",
+        help="Disable seat rotation: one fixed lineup per seed (requires #models to divide --players)",
+    )
+    p_tourn.add_argument(
+        "--no-mirror",
+        action="store_true",
+        help="Skip the mirrored (reversed seating order) block; halves matches but neighbours never change",
+    )
+    p_tourn.add_argument("--concurrency", type=int, default=1, help="Matches run in parallel")
+    p_tourn.add_argument("--max-budget-usd", type=float, default=None, help="Hard spend cap (models + LLM judge)")
+    p_tourn.add_argument(
+        "--match-cost-estimate-usd",
+        type=float,
+        default=None,
+        help="Per-match cost reserved against --max-budget-usd before starting (default: pricing-table estimate)",
+    )
+    p_tourn.add_argument(
+        "--judge",
+        type=str,
+        default="heuristic",
+        help="Deal Reliability judge: 'heuristic' (free, default) or 'package.module:factory' returning a judge",
+    )
+    p_tourn.add_argument("--no-resume", action="store_true", help="Re-run every match even if a verified log exists")
+    p_tourn.add_argument("--verbose", action="store_true", help="Print per-match progress and INFO logs")
     p_tourn.add_argument("--out-dir", type=str, default="logs/tournament")
     p_tourn.set_defaults(func=cmd_tournament)
 

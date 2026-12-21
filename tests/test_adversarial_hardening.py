@@ -395,9 +395,9 @@ async def test_ratings_mirror_no_inflation_and_tournament_5_models_4p_no_drop(tm
     # 2. 5 models in 4P tournament must schedule ALL 5 models equally (zero silent dropping!)
     models5 = ["m1", "m2", "m3", "m4", "m5"]
     sched = build_duplicate_bridge_schedule(models5, seeds=[42], num_players=4, duplicate_bridge=True)
-    assert len(sched) == 5
+    assert len(sched) == 10  # 5 forward + 5 mirrored-order rotations
     counts = {m: sum(1 for e in sched for sp in e.seat_specs.values() if sp == m) for m in models5}
-    assert all(c == 4 for c in counts.values())
+    assert all(c == 8 for c in counts.values())
 
     # 3. Different lineup in same out_dir MUST NOT collide on resume=True!
     out_dir = tmp_path / "no_collide"

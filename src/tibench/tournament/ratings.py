@@ -115,7 +115,9 @@ class PlackettLuceModel:
                     continue
                 p_iq = exp_scores[i] / sum_q[q]
                 a_q = rank_counts[rq]
-                if rq == ri:
+                # Weng & Lin (2011) Alg. 4 / OpenSkill: the "(1 - p)" term applies only to q == i itself;
+                # every other q ranked at or above i (including tied teammates) contributes -p_iq.
+                if q == i:
                     omega_sum += (1.0 - p_iq) / a_q
                 else:
                     omega_sum += (-p_iq) / a_q
