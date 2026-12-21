@@ -6,6 +6,7 @@ import random
 
 from tibench.bots.base import safe_fallback_action
 from tibench.engine.combat import auto_assign_hits
+from tibench.engine.legal_domain import remaining_fighter_capacity
 from tibench.engine.map_gen import can_ship_reach, count_player_plastic, get_neighbors, hex_distance
 from tibench.engine.models import (
     ActionCommand,
@@ -386,9 +387,13 @@ class HeuristicBot:
                     params["planet_id"] = best_p.planet_id
                     params["structure"] = UnitType.SPACE_DOCK.value
                 else:
-                    best_p = max(mine, key=lambda p: p.resources + p.influence)
-                    params["planet_id"] = best_p.planet_id
-                    params["structure"] = UnitType.PDS.value
+                    pds_spec = get_unit_spec(UnitType.PDS, pid, set(state.players[pid].technologies))
+                    pds_room = pds_spec.plastic_limit is None or count_player_plastic(state, pid, UnitType.PDS) < pds_spec.plastic_limit
+                    pds_ok = [p for p in mine if p.unit_count(UnitType.PDS) < 2] if pds_room else []
+                    if pds_ok:
+                        best_p = max(pds_ok, key=lambda p: p.resources + p.influence)
+                        params["planet_id"] = best_p.planet_id
+                        params["structure"] = UnitType.PDS.value
         elif card == StrategyCardId.DIPLOMACY:
             # Protect most valuable non-Mecatol system we control
             best_sid = None
@@ -719,7 +724,13 @@ class HeuristicBot:
         try_add(UnitType.DESTROYER, 1)
         if try_add(UnitType.INFANTRY, 2):
             pass
-        try_add(UnitType.FIGHTER, 2)
+        # Fighters need capacity: Space Docks here + existing ships + ships built in this same build
+        new_cap = sum(get_unit_spec(u, pid, techs).capacity * c for u, c in builds.items() if u in NON_FIGHTER_SHIPS)
+        fighter_room = remaining_fighter_capacity(state, pid, system_id) + new_cap
+        if fighter_room >= 2:
+            try_add(UnitType.FIGHTER, 2)
+        elif fighter_room == 1:
+            try_add(UnitType.FIGHTER, 1)
 
         if not builds:
             return None

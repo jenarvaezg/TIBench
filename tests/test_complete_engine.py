@@ -164,7 +164,8 @@ def test_lifo_single_and_double_sabotage() -> None:
     assert any(e.event_type == "ACTION_CARD_CANCELLED" for e in res_sab.events)
     assert eng.state.players[p0].trade_goods == tg_before  # Mining Initiative was cancelled!
 
-    # 2. Double Sabotage: p0 counter-sabotages p1's Sabotage -> Mining Initiative SUCCEEDS!
+    # 2. Sabotage cannot be sabotaged (official text: "...other than Sabotage"): no counter window,
+    #    Mining Initiative stays cancelled even though p0 also holds Sabotage.
     eng2 = GameEngine.create("sab_2", seed=10, num_players=4)
     _advance_to_action_phase(eng2)
     dec2 = eng2.get_pending_decision()
@@ -181,12 +182,10 @@ def test_lifo_single_and_double_sabotage() -> None:
     assert d_s1 is not None and d_s1.player_id == p1
     assert eng2.step(p1, PlayReactiveAction(play=True, option_id="sabotage")).ok
 
-    # Counter-sabotage window opens for p0!
     d_s2 = eng2.get_pending_decision()
-    assert d_s2 is not None and d_s2.kind == "play_reactive" and d_s2.player_id == p0
-    res_counter = eng2.step(p0, PlayReactiveAction(play=True, option_id="sabotage"))
-    assert res_counter.ok
-    assert eng2.state.players[p0].trade_goods > tg_before  # Mining Initiative succeeded!
+    assert d_s2 is not None and d_s2.kind != "play_reactive"
+    assert "sabotage" in eng2.state.players[p0].action_cards  # p0 could not counter
+    assert eng2.state.players[p0].trade_goods == tg_before  # Mining Initiative stays cancelled
 
 
 def test_public_disgrace_forces_repick() -> None:

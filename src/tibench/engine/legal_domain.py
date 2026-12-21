@@ -24,6 +24,7 @@ from tibench.rules.factions import FACTIONS
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
+    SHIP_TYPES,
     FactionId,
     ObjectiveStage,
     StrategyCardId,
@@ -233,6 +234,46 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
     return results
 
 
+def space_capacity_overflow(
+    state: AuthoritativeState,
+    faction: FactionId,
+    system_id: str,
+    extra_space_units: dict[UnitType, int] | None = None,
+) -> int:
+    """Units in space exceeding capacity (same rule as the engine's capacity enforcement).
+
+    Fighters are covered first by friendly Space Docks in the system (3 each), then by ship capacity;
+    infantry in space always need ship capacity. `extra_space_units` hypothetically adds units to space.
+    """
+    sys = state.systems[system_id]
+    fleet = sys.space_units.get(faction)
+    units: dict[UnitType, int] = dict(fleet.units) if fleet else {}
+    for utype, cnt in (extra_space_units or {}).items():
+        if cnt:
+            units[utype] = max(0, units.get(utype, 0) + cnt)
+    techs = set(state.players[faction].technologies)
+    cap = sum(
+        get_unit_spec(utype, faction, techs).capacity * cnt
+        for utype, cnt in sorted(units.items(), key=lambda kv: kv[0].value)
+        if utype in SHIP_TYPES and cnt > 0
+    )
+    dock_support = sum(3 for p in sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0)
+    fighters = units.get(UnitType.FIGHTER, 0)
+    infantry = units.get(UnitType.INFANTRY, 0)
+    return max(0, fighters - dock_support) + infantry - cap
+
+
+def remaining_fighter_capacity(state: AuthoritativeState, faction: FactionId, system_id: str) -> int:
+    """How many extra fighters could be placed in space in `system_id` without exceeding capacity
+    (not counting capacity added by ships produced in the same production)."""
+    room = 0
+    while space_capacity_overflow(state, faction, system_id, {UnitType.FIGHTER: room + 1}) <= 0:
+        room += 1
+        if room >= 100:
+            break
+    return room
+
+
 def compute_production_domain(
     state: AuthoritativeState, faction: FactionId, system_id: str
 ) -> dict[str, Any]:
@@ -266,6 +307,11 @@ def compute_production_domain(
         "total_budget": ready_resources(state, faction) + pl.trade_goods,
         "sarween_tools_discount": 1 if "sarween_tools" in techs else 0,
         "remaining_fleet_supply_room": fleet_room,
+        "remaining_fighter_capacity": remaining_fighter_capacity(state, faction, system_id),
+        "capacity_note": (
+            "Fighters are placed in space and need capacity (3 per Space Dock here + ship capacity); "
+            "ships produced in the same build add their capacity. Infantry are placed on the Space Dock planet."
+        ),
         "remaining_plastic": remaining_plastic,
     }
 
