@@ -69,6 +69,7 @@ def build_static_system_prompt(
     num_players: int = 6,
     max_rounds: int = 9,
     vp_to_win: int = 10,
+    max_aux_calls_per_turn: int = 4,
 ) -> str:
     """Build Block 1 (Static): concise, shared byte-for-byte across ALL seats for maximum KV-cache reuse."""
     del faction
@@ -93,7 +94,7 @@ def build_static_system_prompt(
             "PHASES: Strategy->Action->Status->Agenda(after Mecatol Custodians: 6 Inf -> +1 VP).",
             f"Strategy: {'2 cards/player (4p)' if num_players == 4 else '1 card/player'}; unpicked +1 TG. Must exhaust all Strategy Cards before pass_turn.",
             "TACTICAL FLOW: 1) activate_system -> 2) move_ships (respect capacity & fleet_supply) -> 3) Space Cannon/Combat -> 4) commit_ground_forces -> 5) produce_units at Space Dock.",
-            "DIPLOMACY: Up to 4 aux calls/turn (inspect_system, lookup_rule, send_message, propose_transaction). Trades are binding; non_binding_note promises are non-binding.",
+            f"DIPLOMACY: Up to {max_aux_calls_per_turn} aux calls/turn (inspect_system, lookup_rule, send_message, propose_transaction). Trades are binding; non_binding_note promises are non-binding.",
             "OPTIONS: When Block 3 shows LEGAL OPTIONS, call choose_option(option_id) with an exact listed ID.",
             "ANOMALIES: Supernova=blocked; Asteroid=needs antimass_deflectors; Nebula=stops move/+1 def; Rift=+1 mv(1-3 loss). Scoring Public Obj requires controlling Home.",
             "UNITS: " + " | ".join(unit_lines),
@@ -156,44 +157,68 @@ def _format_compact_board(state: AuthoritativeState) -> str:
             tags += f",{sys.anomaly.value}"
         if sys.wormhole:
             tags += f",wh:{sys.wormhole.value[0]}"
-        parts = [f"{sid}({tags}) adj:{adj}"]
-
-        if sys.planets:
-            p_strs = []
-            for p in sys.planets:
-                u_str = ",".join(
-                    f"{c}{UNIT_SHORT.get(u.value, u.value)}"
-                    for u, c in sorted(p.units.items(), key=lambda kv: kv[0].value)
-                    if c > 0
-                )
-                own = p.owner.value if p.owner else "-"
-                meta_tags = []
-                if p.trait is not None:
-                    meta_tags.append(p.trait.value[0].upper())
-                if p.tech_specialty is not None:
-                    meta_tags.append("T:" + p.tech_specialty.value[0].upper())
-                if u_str:
-                    meta_tags.append(u_str)
-                extra = ("," + ",".join(meta_tags)) if meta_tags else ""
-                p_strs.append(f"{p.planet_id}({p.resources}R/{p.influence}I,{own}{extra})")
-            parts.append("P:" + ";".join(p_strs))
-
-        ship_strs = []
-        for fid, fl in sorted(sys.space_units.items(), key=lambda kv: kv[0].value):
-            if fl.is_empty():
-                continue
-            u_str = ",".join(
-                f"{c}{UNIT_SHORT.get(u.value, u.value)}"
-                for u, c in sorted(fl.units.items(), key=lambda kv: kv[0].value)
-                if c > 0
-            )
-            ship_strs.append(f"{fid.value}[{u_str}]")
-        if ship_strs:
-            parts.append("S:" + " ".join(ship_strs))
-
+        parts = [f"{sid}({tags}) adj:{adj}", *_system_state_parts(sys)]
         lines.append(" | ".join(parts))
 
     return "\n".join(lines)
+
+
+def _fmt_units(units: dict[Any, int]) -> str:
+    return ",".join(
+        f"{c}{UNIT_SHORT.get(getattr(u, 'value', u), getattr(u, 'value', u))}"
+        for u, c in sorted(units.items(), key=lambda kv: str(getattr(kv[0], "value", kv[0])))
+        if c > 0
+    )
+
+
+def _system_state_parts(sys: Any, *, with_static: bool = True) -> list[str]:
+    """Public planet (owner/units) and space-fleet parts of one system's compact board line."""
+    parts: list[str] = []
+    if sys.planets:
+        p_strs = []
+        for p in sys.planets:
+            u_str = _fmt_units(p.units)
+            own = p.owner.value if p.owner else "-"
+            meta_tags = []
+            if with_static and p.trait is not None:
+                meta_tags.append(p.trait.value[0].upper())
+            if with_static and p.tech_specialty is not None:
+                meta_tags.append("T:" + p.tech_specialty.value[0].upper())
+            if u_str:
+                meta_tags.append(u_str)
+            extra = ("," + ",".join(meta_tags)) if meta_tags else ""
+            res = f"{p.resources}R/{p.influence}I," if with_static else ""
+            p_strs.append(f"{p.planet_id}({res}{own}{extra})")
+        parts.append("P:" + ";".join(p_strs))
+
+    ship_strs = []
+    for fid, fl in sorted(sys.space_units.items(), key=lambda kv: kv[0].value):
+        if fl.is_empty():
+            continue
+        ship_strs.append(f"{fid.value}[{_fmt_units(fl.units)}]")
+    if ship_strs:
+        parts.append("S:" + " ".join(ship_strs))
+    return parts
+
+
+def _board_state_by_system(state: AuthoritativeState) -> dict[str, str]:
+    """Compact per-system public state (owners, ground units, ships) used to diff the board mid-round."""
+    return {
+        sid: " | ".join(_system_state_parts(sys, with_static=False)) or "empty"
+        for sid, sys in sorted(state.systems.items())
+    }
+
+
+MAX_BOARD_DELTA_SYSTEMS = 14
+
+
+def _format_board_delta(start: dict[str, str], now: dict[str, str]) -> list[str]:
+    """Systems whose public state changed since the round-start snapshot (current state shown)."""
+    changed = [f"{sid}: {now[sid]}" for sid in sorted(now) if start.get(sid) != now[sid]]
+    if len(changed) > MAX_BOARD_DELTA_SYSTEMS:
+        extra = len(changed) - MAX_BOARD_DELTA_SYSTEMS
+        changed = changed[:MAX_BOARD_DELTA_SYSTEMS] + [f"+{extra} more changed (use inspect_system)"]
+    return changed
 
 
 def _format_public_event_line(event: EventEnvelope) -> str | None:
@@ -219,7 +244,6 @@ def _format_public_event_line(event: EventEnvelope) -> str | None:
         "UNITS_REPAIRED",
         "UNIT_DAMAGED",
         "UNITS_LANDED",
-        "UNITS_DESTROYED",
         "STRATEGY_CARDS_RETURNED",
         "COMMAND_TOKENS_CLEARED",
         "COMBAT_STARTED",
@@ -256,9 +280,33 @@ def _format_public_event_line(event: EventEnvelope) -> str | None:
     if t == "SYSTEM_ACTIVATED":
         return f"#{event.seq} {p['faction']} act [{p['system_id']}]"
     if t == "SHIPS_MOVED":
+        moved: dict[str, int] = {}
+        for m in p.get("moves", []):
+            for u, c in (m.get("units") or {}).items():
+                moved[u] = moved.get(u, 0) + int(c)
+            for c in (m.get("pickup_infantry") or {}).values():
+                moved["infantry"] = moved.get("infantry", 0) + int(c)
         srcs = sorted({m.get("from_system", "?") for m in p.get("moves", [])})
         src_note = f" from {','.join(srcs)}" if srcs else ""
-        return f"#{event.seq} {p['faction']} moved->[{p['to_system']}]{src_note}"
+        u_note = f" {_fmt_units(moved)}" if moved else ""
+        return f"#{event.seq} {p['faction']} moved{u_note}->[{p['to_system']}]{src_note}"
+    if t == "UNITS_DESTROYED":
+        where = p.get("planet_id") or p.get("system_id", "?")
+        return f"#{event.seq} {p.get('faction', event.actor)} lost {_fmt_units(p.get('units') or {})}@{where}"
+    if t == "ACTION_CARD_PLAYED":
+        prm = p.get("params") or {}
+        tgt = [
+            f"{k}={prm[k]}"
+            for k in ("system_id", "planet_id", "target_faction", "tech_id", "outcome", "trade_goods", "retreat_to")
+            if isinstance(prm.get(k), (str, int)) and str(prm.get(k))
+        ]
+        return f"#{event.seq} {p['faction']} played {p['card_id']}" + (f"({','.join(tgt)})" if tgt else "")
+    if t == "AGENDA_VOTED":
+        if p.get("rider"):
+            return f"#{event.seq} {p['faction']} imperial_rider on {p['rider']}"
+        if p.get("outcome") is None:
+            return f"#{event.seq} {p['faction']} abstained"
+        return f"#{event.seq} {p['faction']} voted {p.get('votes', 0)} for {p['outcome']}"
     if t == "PLANET_CLAIMED":
         return f"#{event.seq} {p['faction']} took {p['planet_id']}"
     if t == "CUSTODIANS_CLAIMED":
@@ -294,6 +342,14 @@ HYBRID_OPTION_DECISIONS: frozenset[str] = frozenset(
         "negotiation_window",
     }
 )
+
+
+def _hit_source_label(legal_domain: dict[str, Any]) -> str:
+    """Space Cannon hits can target a non-active player (LRR 77.2): say so instead of implying a combat turn."""
+    src = legal_domain.get("source")
+    if src == "space_cannon":
+        return "incoming Space Cannon (enemy PDS fire; you may not be the active player) "
+    return ""
 
 
 def _decision_call_guide(
@@ -363,7 +419,8 @@ def _decision_call_guide(
             )
         elif k == "combat_assign_hits":
             lines.append(
-                f"Must assign {legal_domain['hits']} hit(s) across `your_ships`. Prefer `choose_option` above (guaranteed legal)."
+                f"Must assign {legal_domain['hits']} {_hit_source_label(legal_domain)}hit(s) across `your_ships`. "
+                "Prefer `choose_option` above (guaranteed legal)."
             )
         elif k == "negotiation_window":
             reason = legal_domain.get("reason", "diplomacy")
@@ -425,7 +482,10 @@ def _decision_call_guide(
         if act_sys:
             lines.append('  -> Expand/attack/produce: activate_system({"system_id": "<choose_from_above>"})')
         if unex:
-            lines.append('  -> Play strategy card: play_strategy_card({"card_id": "<choose_from_unexhausted>"})')
+            lines.append(
+                '  -> Play strategy card: play_strategy_card({"card_id": "<choose_from_unexhausted>", ...}) '
+                "(per-card args in the tool schema; technology REQUIRES target=tech_id)"
+            )
         if comps:
             lines.append(f'  -> Playable components: {comps} via play_component({{"component_id": "<choose_component>"}})')
         if tx_partners and aux_budget_remaining > 0:
@@ -491,19 +551,19 @@ def _decision_call_guide(
             return (
                 header
                 + f"Valid outcomes: {outs} | Ready influence available: 0 (you CANNOT cast votes!).\n"
-                + f'Call abstain: vote_agenda({{"outcome": null, "votes": 0}}){rider_hint}'
+                + f'Call abstain: vote_agenda({{"outcome": null}}){rider_hint}'
             )
         return (
             header
             + f"Valid outcomes: {outs} | Ready influence available: {avail_inf} (max votes={avail_inf}) | Has Imperial Rider: {has_rider}.\n"
-            + f'Example vote: vote_agenda({{"outcome": "{outs[0]}", "votes": {min(avail_inf, max(1, avail_inf // 2))}}}) (planets auto-exhausted)\n'
-            + 'Example abstain: vote_agenda({"outcome": null, "votes": 0})'
+            + f'Example vote: vote_agenda({{"outcome": "{outs[0]}", "votes": {min(avail_inf, max(1, avail_inf // 2))}}}) (votes REQUIRED, planets auto-exhausted)\n'
+            + 'Example abstain: vote_agenda({"outcome": null})'
         )
 
     if k == "combat_assign_hits":
         hits = legal_domain.get("hits", 1)
         return (
-            f"Assign EXACTLY {hits} hit(s) across your ships in [{legal_domain['system_id']}].\n"
+            f"Assign EXACTLY {hits} {_hit_source_label(legal_domain)}hit(s) across YOUR ships in [{legal_domain['system_id']}].\n"
             'Example: assign_combat_hits({"assign_hits": [{"unit_type": "fighter", "action": "destroy", "count": 1}]})'
         )
 
@@ -524,13 +584,17 @@ def _decision_call_guide(
 class ThreeBlockPromptBuilder:
     """Per-agent Variant B prompt builder with shared cross-player Blocks 1+2 and bounded context."""
 
-    def __init__(self, faction: FactionId, initial_state: AuthoritativeState) -> None:
+    def __init__(
+        self, faction: FactionId, initial_state: AuthoritativeState, *, max_aux_calls_per_turn: int = 4
+    ) -> None:
         self.faction = faction
+        # Block 1 must be byte-identical across seats: max_aux_calls_per_turn is a global match setting.
         self._static_system = build_static_system_prompt(
             faction=None,
             num_players=initial_state.num_players,
             max_rounds=initial_state.max_rounds,
             vp_to_win=initial_state.vp_to_win,
+            max_aux_calls_per_turn=max_aux_calls_per_turn,
         )
         self._tools = get_game_tool_specs()
         fdef = FACTIONS[faction]
@@ -543,6 +607,7 @@ class ThreeBlockPromptBuilder:
         self._current_round = initial_state.round
         self._completed_round_summaries: list[str] = []
         self._round_start_snapshot = _format_compact_board(initial_state)
+        self._round_start_board = _board_state_by_system(initial_state)
         self._current_round_events: list[str] = []
         self._dropped_round_events: int = 0
         self._round_highlights: list[str] = []
@@ -559,6 +624,7 @@ class ThreeBlockPromptBuilder:
                 self._completed_round_summaries.append(f"R{self._current_round}: [{vp_line}] | {highlights}")
                 self._current_round = ev.payload["round"]
                 self._round_start_snapshot = _format_compact_board(state_after)
+                self._round_start_board = _board_state_by_system(state_after)
                 self._current_round_events = []
                 self._dropped_round_events = 0
                 self._round_highlights = []
@@ -636,6 +702,11 @@ class ThreeBlockPromptBuilder:
         ][-12:]
 
         allowed_all = list(ALLOWED_TOOLS_BY_DECISION.get(decision.kind, ()))
+        is_warfare_secondary = (
+            decision.kind == "resolve_secondary" and decision.context.get("card_id") == "warfare"
+        )
+        if decision.kind == "resolve_secondary" and not is_warfare_secondary:
+            allowed_all = [t for t in allowed_all if t != "produce_units"]
         if aux_budget_remaining <= 0:
             allowed_tools = [t for t in allowed_all if t not in AUXILIARY_TOOLS]
         else:
@@ -759,6 +830,10 @@ class ThreeBlockPromptBuilder:
             "public_objectives": compact_pub_objs,
             "legal_domain": compact_domain,
         }
+        board_delta = _format_board_delta(self._round_start_board, _board_state_by_system(state))
+        if board_delta:
+            # Block 2 MAP is the round-START snapshot; this is the CURRENT public state of every system changed since
+            dyn_payload["board_changed_since_round_start"] = board_delta
         if visible_msgs:
             dyn_payload["recent_diplomacy"] = visible_msgs
         if aux_results:
@@ -776,6 +851,11 @@ class ThreeBlockPromptBuilder:
         ]
         if guide:
             dyn_lines.append(guide)
+        if is_warfare_secondary:
+            dyn_lines.append(
+                'OR custom Warfare build at your home Space Dock: produce_units({"builds": [{"planet_id": "<home_dock_planet>", '
+                '"units": {"cruiser": 1}}]}) (costs 1 strat token + resources).'
+            )
         if retry_errors:
             dyn_lines.append("=== VALIDATION ERROR FROM PREVIOUS ATTEMPT (MUST FIX) ===")
             for idx, err in enumerate(retry_errors, start=1):
