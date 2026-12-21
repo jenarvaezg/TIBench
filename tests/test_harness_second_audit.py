@@ -298,16 +298,19 @@ def test_vote_agenda_outcome_requires_votes() -> None:
 
 
 def test_fallback_parser_rejects_mentions_and_prefers_last_code_block() -> None:
+    # Third audit: the text fallback is STRICT - only a reply that consists of exactly one call is accepted.
+    # Any prose around a call (mentions, reasoning, several calls) is never executed.
     name, args = _extract_fallback_tool_call('choose_option({"option_id":"OPT_1"}) ... I did not call pass_turn()')
-    assert name == "__AMBIGUOUS__" and set(args["tools"]) == {"choose_option", "pass_turn"}
+    assert name != "choose_option" and name != "pass_turn"
     _, _, err = parse_tool_call(name, args, "action_turn")
-    assert err is not None and err.error == "AMBIGUOUS_TOOL_CALL"
+    assert err is not None
 
     text = 'Option: pass_turn() is weak.\n```json\n{"name": "activate_system", "arguments": {"system_id": "27"}}\n```'
-    assert _extract_fallback_tool_call(text) == ("activate_system", {"system_id": "27"})
-    # Same call repeated (reasoning + final) is not ambiguous
+    assert _extract_fallback_tool_call(text) == (None, {})
+    fenced = '```json\n{"name": "activate_system", "arguments": {"system_id": "27"}}\n```'
+    assert _extract_fallback_tool_call(fenced) == ("activate_system", {"system_id": "27"})
     rep = 'I will call choose_option({"option_id": "OPT_0"}).\nchoose_option({"option_id": "OPT_0"})'
-    assert _extract_fallback_tool_call(rep) == ("choose_option", {"option_id": "OPT_0"})
+    assert _extract_fallback_tool_call(rep)[0] != "choose_option"
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +421,10 @@ def test_board_delta_and_public_event_rendering() -> None:
     sid = next(s for s, sy in eng.state.systems.items() if sy.kind != "home" and not sy.space_units)
     eng.state.systems[sid].get_fleet(pid).units[UnitType.CRUISER] = 2  # board changes mid-round
     blocks = {f: b.build_blocks(eng.state, dec) for f, b in builders.items()}
-    delta = json.loads(blocks[pid].dynamic_prompt.split("\n")[2])["board_changed_since_round_start"]
+    # Third audit: the changed system appears either in the seat's focus (home/decision/neighbours) or in the
+    # bounded "other systems changed" list (key renamed from board_changed_since_round_start).
+    payload = json.loads(blocks[pid].dynamic_prompt.split("\n")[2])
+    delta = payload.get("other_systems_changed_since_round_start", []) + payload["board_now_focus"]
     assert any(d.startswith(f"{sid}:") and f"S:{pid.value}[2CR]" in d for d in delta)
     assert len({(b.static_system, b.semi_static_context) for b in blocks.values()}) == 1
 

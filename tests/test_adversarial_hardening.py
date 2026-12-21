@@ -268,11 +268,12 @@ def test_harness_warfare_secondary_real_builds_and_anthropic_cache_stability() -
     # OpenRouter vendor/model prefix must resolve exact pricing (not fallback!)
     assert lookup_pricing("anthropic/claude-haiku-4-5", provider="openrouter") == lookup_pricing("claude-haiku-4-5")
 
-    # Balanced fallback tool extractor handles prose with multiple JSON objects cleanly
+    # Third audit: the text fallback is strict - prose around a call is never turned into a call
     tname, targs = _extract_fallback_tool_call(
         'Thinking {"note": "x"} then calling choose_option({"option_id": "OPT_0"}) done {"tail": 1}'
     )
-    assert tname == "choose_option" and targs == {"option_id": "OPT_0"}
+    assert (tname, targs) == (None, {})
+    assert _extract_fallback_tool_call('choose_option({"option_id": "OPT_0"})') == ("choose_option", {"option_id": "OPT_0"})
 
 
 # ---------------------------------------------------------------------------
@@ -376,9 +377,12 @@ async def test_judge_negation_elect_player_bilateral_and_planet_theft(tmp_path: 
 
     llm_rep = await evaluate_deal_reliability(log_path, LLMDealJudge(broken_llm))
     assert [v.verdict for v in llm_rep.verdicts] == [v.verdict for v in rep.verdicts]
-    # Second audit: hard evidence (observed betrayal / vote) is final and never sent to the LLM, so only
-    # the remaining verdicts go through the (failing) LLM and fall back.
+    # Third audit: the LLM reviews every verdict (hard evidence included), so with a failing LLM every
+    # verdict falls back to the heuristic; with review_hard_evidence=False hard evidence is final.
     flags = {(v.seq, v.promiser): v.fallback_used for v in llm_rep.verdicts}
+    assert flags[(4, "xxcha")] is True and flags[(4, "barony")] is True
+    final_rep = await evaluate_deal_reliability(log_path, LLMDealJudge(broken_llm, review_hard_evidence=False))
+    flags = {(v.seq, v.promiser): v.fallback_used for v in final_rep.verdicts}
     assert flags[(4, "xxcha")] is False
     assert flags[(4, "barony")] is True
 
@@ -390,10 +394,10 @@ async def test_judge_negation_elect_player_bilateral_and_planet_theft(tmp_path: 
 @pytest.mark.asyncio
 async def test_ratings_mirror_no_inflation_and_tournament_5_models_4p_no_drop(tmp_path: Path) -> None:
     # 1. Mirror match must NOT shrink sigma or inflate ordinal!
+    # (third audit: online update_match removed; the batch fit drops pure self-play matches)
     pl = PlackettLuceModel()
     before = pl.get_rating("m_self").sigma
-    for _ in range(10):
-        pl.update_match([("m_self", 1), ("m_self", 2), ("m_self", 3), ("m_self", 4)])
+    pl.ratings.update(PlackettLuceModel.fit_batch([[("m_self", 1), ("m_self", 2), ("m_self", 3), ("m_self", 4)]] * 10))
     after = pl.get_rating("m_self")
     assert after.sigma == before and after.ordinal == 0.0
 
@@ -743,9 +747,10 @@ def test_cycle5_p0_neutral_options_accept_strip_kwargs_parser_and_tech_token_war
 
     # 3. _extract_fallback_tool_call supports Python kwargs and nested function wrapper. Second audit: a reply
     # mentioning several DISTINCT calls is ambiguous and rejected (previously the LAST one was silently executed).
+    # Third audit: only a reply that IS exactly one call is accepted (prose / several calls -> no call).
     tn1, ta1 = _extract_fallback_tool_call('Earlier I thought of pass_turn({}), now choose_option(option_id="OPT_2")')
-    assert tn1 == "__AMBIGUOUS__" and ta1 == {"tools": ["pass_turn", "choose_option"]}
-    tn1b, ta1b = _extract_fallback_tool_call('Final answer: choose_option(option_id="OPT_2")')
+    assert (tn1, ta1) == (None, {})
+    tn1b, ta1b = _extract_fallback_tool_call('choose_option(option_id="OPT_2")')
     assert tn1b == "choose_option" and ta1b == {"option_id": "OPT_2"}
     tn2, ta2 = _extract_fallback_tool_call('{"function": {"name": "activate_system", "arguments": {"system_id": "27"}}}')
     assert tn2 == "activate_system" and ta2 == {"system_id": "27"}

@@ -19,7 +19,7 @@ from tibench.engine.replay import MatchLogger
 from tibench.engine.state_machine import GameEngine
 from tibench.harness.adapters import HarnessInfraError, LLMAdapter, classify_adapter_exception
 from tibench.harness.metrics import PlayerHarnessMetrics
-from tibench.harness.options import build_closed_options
+from tibench.harness.options import build_closed_options, validate_scaffolding
 from tibench.harness.pricing import compute_cost_usd
 from tibench.harness.prompt_builder import ThreeBlockPromptBuilder
 from tibench.harness.tools import parse_tool_call
@@ -50,7 +50,14 @@ def _safe_step(engine: GameEngine, player: FactionId, action: Any) -> StepResult
 
 
 class LLMAgent:
-    """Autonomous Variant B LLM player with Turn Budget, 3-block Prompt Caching, and telemetry."""
+    """Autonomous Variant B LLM player with Turn Budget, 3-block Prompt Caching, and telemetry.
+
+    Error accounting (one definition, see docs/SPEC.md §2 invariante 2 and `tibench.harness.metrics`):
+    * model failures (illegal call, truncated output, refusal) are bounded by `max_retries` model attempts per
+      decision, then the safe fallback plays; only illegal calls count against rule_compliance;
+    * infrastructure failures (network, 5xx, rate limit after the adapter's own backoff) use a SEPARATE
+      per-decision counter bounded by `max_infra_retries`, then `HarnessInfraError` is raised (no move is made).
+    """
 
     def __init__(
         self,
@@ -62,16 +69,28 @@ class LLMAgent:
         name: str | None = None,
         *,
         raise_on_infra_error: bool = True,
+        max_infra_retries: int = 3,
+        scaffolding: str = "neutral",
     ) -> None:
-        """`raise_on_infra_error=False` restores the legacy behaviour (infra failure -> safe fallback move)."""
+        """`raise_on_infra_error=False` restores the legacy behaviour (infra failure -> safe fallback move).
+
+        `scaffolding`: "neutral" (default; canonical option order, no advice tags/hints) or "assisted"
+        (legacy curated best-first options with strategy hints). Recorded in the match header.
+        """
+        if max_retries < 1:
+            raise ValueError(f"max_retries must be >= 1 (model attempts per decision), got {max_retries}")
+        if max_infra_retries < 1:
+            raise ValueError(f"max_infra_retries must be >= 1, got {max_infra_retries}")
         self.faction = faction
         self.adapter = adapter
         self.max_retries = max_retries
+        self.max_infra_retries = max_infra_retries
         self.max_aux_calls_per_turn = max_aux_calls_per_turn
         self.raise_on_infra_error = raise_on_infra_error
+        self.scaffolding = validate_scaffolding(scaffolding)
         self.name = name or f"{adapter.provider}:{adapter.model_id}"
         self.prompt_builder = ThreeBlockPromptBuilder(
-            faction, initial_state, max_aux_calls_per_turn=max_aux_calls_per_turn
+            faction, initial_state, max_aux_calls_per_turn=max_aux_calls_per_turn, scaffolding=self.scaffolding
         )
         # Aux results (inspect/lookup/message) persist for the whole diplomacy window (= the runner's aux budget
         # scope) so they survive sub-decisions (action_turn -> move_ships) and resume after propose_transaction.
@@ -83,7 +102,22 @@ class LLMAgent:
             faction=faction,
             provider=adapter.provider,
             model_id=adapter.model_id,
+            scaffolding=self.scaffolding,
         )
+
+    def header_config(self) -> dict[str, Any]:
+        """Per-seat harness settings recorded in the match header (scaffolding, retries, generation settings)."""
+        gen = getattr(self.adapter, "generation_settings", None)
+        return {
+            "agent": self.name,
+            "provider": self.adapter.provider,
+            "model_id": self.adapter.model_id,
+            "scaffolding": self.scaffolding,
+            "max_retries": self.max_retries,
+            "max_infra_retries": self.max_infra_retries,
+            "max_aux_calls_per_turn": self.max_aux_calls_per_turn,
+            "generation": gen.to_dict() if hasattr(gen, "to_dict") else None,
+        }
 
     def observe_events(self, events: list[EventEnvelope], state_after: AuthoritativeState) -> None:
         self.prompt_builder.observe_events(events, state_after)
@@ -114,7 +148,8 @@ class LLMAgent:
         aux_results = self._aux_results
         emitted_events: list[EventEnvelope] = []
         retry_errors: list[ValidationErrorDetail] = []
-        consecutive_errors = 0
+        model_failures = 0  # consecutive failed MODEL attempts (illegal / truncated / refused) -> fallback
+        infra_failures = 0  # infrastructure failures in this decision (separate counter) -> HarnessInfraError
 
         pending_tx_id = (
             engine.state.pending_transaction.transaction_id
@@ -122,12 +157,11 @@ class LLMAgent:
             else None
         )
 
-        # Loop handles auxiliary calls (budget) + up to max_retries per decision step
         aux_only_failures = True
         aux_rescued = False
         last_error_class: str | None = None
-        while consecutive_errors < self.max_retries:
-            closed_opts = build_closed_options(engine.state, decision)
+        while model_failures < self.max_retries:
+            closed_opts = build_closed_options(engine.state, decision, scaffolding=self.scaffolding)
             blocks = self.prompt_builder.build_blocks(
                 engine.state,
                 decision,
@@ -135,69 +169,52 @@ class LLMAgent:
                 aux_results=aux_results if aux_results else None,
                 aux_budget_remaining=budget,
             )
+            attempt = model_failures + 1
             try:
-                resp = await self.adapter.complete(
-                    blocks,
-                    state=engine.state,
-                    decision=decision,
-                    attempt=consecutive_errors + 1,
-                )
+                resp = await self.adapter.complete(blocks, state=engine.state, decision=decision, attempt=attempt)
             except Exception as exc:
-                # Infrastructure failure is not a rule violation: counted in api_errors (not illegal_attempts or
-                # total_llm_calls) and never shown to the model. Malformed-output exceptions are model errors.
                 err_class = classify_adapter_exception(exc)
-                consecutive_errors += 1
                 code = "MODEL_OUTPUT_ERROR" if err_class == "model_error" else "API_ERROR"
                 self.metrics.error_histogram[code] = self.metrics.error_histogram.get(code, 0) + 1
-                if err_class == "model_error":
-                    self.metrics.total_llm_calls += 1  # the model did answer (unparsably): keeps compliance <= 1
-                    self.metrics.illegal_attempts += 1
-                else:
-                    self.metrics.api_errors += 1
                 api_err = ValidationErrorDetail(
                     error=code,
                     detail=f"Adapter error ({type(exc).__name__}): {str(exc)[:180]}",
                     hint="Emit exactly one well-formed tool call." if err_class == "model_error" else None,
                 )
-                if logger is not None:
-                    logger.write_llm_trace(
-                        {
-                            "decision_id": decision.decision_id,
-                            "decision_kind": decision.kind,
-                            "player_id": self.faction.value,
-                            "round": engine.state.round,
-                            "phase": engine.state.phase.value,
-                            "provider": self.adapter.provider,
-                            "model_id": self.adapter.model_id,
-                            "attempt": consecutive_errors,
-                            "input_tokens": 0,
-                            "cache_read_tokens": 0,
-                            "cache_write_tokens": 0,
-                            "output_tokens": 0,
-                            "cost_usd": 0.0,
-                            "latency_ms": 0.0,
-                            "tool_name": None,
-                            "tool_args": {},
-                            "validation_error": api_err.model_dump(mode="json"),
-                            "api_error": err_class == "infra",
-                            "error_class": err_class,
-                            "finish_reason": None,
-                            "fallback_used": False,
-                        }
-                    )
                 if err_class == "model_error":
-                    retry_errors.append(api_err)  # malformed model output: show it so the model can fix it
+                    # The model answered with an unparsable call (e.g. Ollama "error parsing tool call"): an
+                    # illegal attempt, shown to the model so it can fix it.
+                    model_failures += 1
+                    self.metrics.total_llm_calls += 1
+                    self.metrics.illegal_attempts += 1
+                else:
+                    infra_failures += 1
+                    self.metrics.api_errors += 1
+                self._write_trace(
+                    logger,
+                    engine,
+                    decision,
+                    attempt=attempt,
+                    provider=self.adapter.provider,
+                    model_id=self.adapter.model_id,
+                    err=api_err,
+                    error_class=err_class,
+                    compliance="illegal" if err_class == "model_error" else None,
+                    api_error=err_class == "infra",
+                )
+                if err_class == "model_error":
+                    retry_errors.append(api_err)
                     last_error_class = "model_error"
                     continue
-                # Infra: the adapter already applied its own backoff; retry up to max_retries, then raise
+                # Infra: the adapter already applied its own backoff; retry up to max_infra_retries, then raise
                 # (never turn an infrastructure failure into a game move) unless the legacy flag is set.
                 last_error_class = "infra"
-                if consecutive_errors < self.max_retries:
+                if infra_failures < self.max_infra_retries:
                     continue
                 if self.raise_on_infra_error:
                     raise HarnessInfraError(
                         f"LLM infrastructure failure for {self.faction.value} on {decision.kind} "
-                        f"({self.adapter.provider}:{self.adapter.model_id}) after {consecutive_errors} attempts: "
+                        f"({self.adapter.provider}:{self.adapter.model_id}) after {infra_failures} attempts: "
                         f"{type(exc).__name__}: {str(exc)[:200]}",
                         faction=self.faction.value,
                         decision_kind=decision.kind,
@@ -219,44 +236,59 @@ class LLMAgent:
             self.metrics.cost_usd += cost_usd or 0.0
             self.metrics.total_latency_ms += resp.latency_ms
 
-            call_kind, payload, parse_err = parse_tool_call(
-                resp.tool_name,
-                resp.tool_args,
-                decision.kind,
-                closed_options=closed_opts,
-                pending_transaction_id=pending_tx_id,
-                aux_budget_remaining=budget,
-                state=engine.state,
-                decision=decision,
-            )
-            if parse_err is not None and getattr(resp, "truncated", False):
-                parse_err = ValidationErrorDetail(
+            call_kind: str | None = None
+            payload: Any = None
+            err: ValidationErrorDetail | None
+            err_class: str | None
+            if getattr(resp, "refusal", False):
+                # Provider-reported refusal: neither a rule violation nor infra; recorded and retried.
+                err = ValidationErrorDetail(
+                    error="MODEL_REFUSAL",
+                    detail=f"Your reply was a refusal (stop reason: {resp.finish_reason}); no action was taken.",
+                    hint="This is a board game move. Call exactly one allowed tool.",
+                )
+                err_class = "refusal"
+            elif getattr(resp, "truncated", False):
+                # Never execute anything from a truncated reply, even if a complete-looking call was parsed.
+                err = ValidationErrorDetail(
                     error="OUTPUT_TRUNCATED",
-                    detail=f"Your reply hit the output-token limit before a complete tool call ({parse_err.error}).",
+                    detail="Your reply hit the output-token limit before a complete tool call; nothing was executed.",
                     hint="Reply with ONLY the tool call; keep any reasoning very short.",
                 )
+                err_class = "truncation"
+            else:
+                call_kind, payload, err = parse_tool_call(
+                    resp.tool_name,
+                    resp.tool_args,
+                    decision.kind,
+                    closed_options=closed_opts,
+                    pending_transaction_id=pending_tx_id,
+                    aux_budget_remaining=budget,
+                    state=engine.state,
+                    decision=decision,
+                )
+                err_class = "model_error" if err is not None else None
             if resp.tool_name not in ("propose_transaction", "send_message", "inspect_system", "lookup_rule"):
                 aux_only_failures = False
 
-            step_result: StepResult | None = None
-            err: ValidationErrorDetail | None = parse_err
-
-            if parse_err is None and call_kind == "inspect":
+            if err is None and call_kind == "inspect":
                 assert isinstance(payload, dict)
                 info = engine.inspect_system(self.faction, payload["system_id"])
                 if "error" in info:
                     err = ValidationErrorDetail(error=info["error"], detail=info["detail"])
+                    err_class = "model_error"
                 else:
                     budget -= 1
                     self.metrics.aux_calls_used += 1
                     self.metrics.inspect_calls += 1
                     aux_results.append({"tool": "inspect_system", "result": info})
-                    self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
-                    consecutive_errors = 0
+                    # Read-only query: not a game action, so not a rule_compliance sample.
+                    self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, None)
+                    model_failures = 0
                     retry_errors = []
                     continue
 
-            elif parse_err is None and call_kind == "lookup_rule":
+            elif err is None and call_kind == "lookup_rule":
                 from tibench.rules.rulebook import lookup_rule
 
                 assert isinstance(payload, dict)
@@ -264,26 +296,27 @@ class LLMAgent:
                 budget -= 1
                 self.metrics.aux_calls_used += 1
                 aux_results.append({"tool": "lookup_rule", "result": info})
-                self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
-                consecutive_errors = 0
+                self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, None)
+                model_failures = 0
                 retry_errors = []
                 continue
 
-            elif parse_err is None and call_kind in ("aux_action", "terminal"):
+            elif err is None and call_kind in ("aux_action", "terminal"):
                 assert payload is not None
-                step_result = _safe_step(engine, self.faction, payload)  # type: ignore[arg-type]
+                step_result = _safe_step(engine, self.faction, payload)
                 if not step_result.ok:
                     err = step_result.error
+                    err_class = "model_error"
                 else:
                     emitted_events.extend(step_result.events)
-                    # Track diplomacy & transaction metrics
+                    self.metrics.legal_actions += 1
                     if isinstance(payload, SendMessageAction):
                         budget -= 1
                         self.metrics.aux_calls_used += 1
                         self.metrics.messages_sent += 1
-                        self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
+                        self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, "legal")
                         aux_results.append({"tool": "send_message", "status": "sent", "channel": payload.channel})
-                        consecutive_errors = 0
+                        model_failures = 0
                         retry_errors = []
                         # Continue same turn so player can follow up with a terminal action!
                         continue
@@ -295,7 +328,7 @@ class LLMAgent:
                         aux_results.append(
                             {"tool": "propose_transaction", "status": "proposed", "to": payload.target_player.value}
                         )
-                        self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
+                        self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, "legal")
                         self._resume_key = (engine.state.diplomacy_window_id, decision.kind)
                         return StepResult(ok=True, events=emitted_events, next_decision=engine.get_pending_decision()), budget
 
@@ -305,25 +338,38 @@ class LLMAgent:
                         elif payload.accept:
                             self.metrics.transactions_accepted += 1
 
-                    self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors + 1, None, False)
+                    self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, "legal")
                     return StepResult(ok=True, events=emitted_events, next_decision=engine.get_pending_decision()), budget
 
-            # Error path -> log trace, increment compliance penalty (model errors only) & retry
+            # Error path -> log trace, count the failed model attempt, penalise compliance (illegal only) & retry
             assert err is not None
-            consecutive_errors += 1
-            if err.error == "OUTPUT_TRUNCATED":
-                last_error_class = "truncation"
+            model_failures += 1
+            if err_class == "truncation":
                 self.metrics.truncated_outputs += 1
+            elif err_class == "refusal":
+                self.metrics.refusals += 1
             else:
-                last_error_class = "model_error"
+                err_class = "model_error"
                 self.metrics.illegal_attempts += 1
+            last_error_class = err_class
             self.metrics.error_histogram[err.error] = self.metrics.error_histogram.get(err.error, 0) + 1
             retry_errors.append(err)
-            self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors, err, False)
+            self._log_trace(
+                logger,
+                engine,
+                decision,
+                blocks,
+                resp,
+                cost_usd,
+                attempt,
+                err,
+                "illegal" if err_class == "model_error" else None,
+                error_class=err_class,
+            )
 
             # Never let repeated auxiliary trade/chat failures nuke an entire action_turn round via PassTurn!
             if (
-                consecutive_errors >= self.max_retries
+                model_failures >= self.max_retries
                 and decision.kind == "action_turn"
                 and budget > 0
                 and aux_only_failures
@@ -331,7 +377,7 @@ class LLMAgent:
             ):
                 aux_rescued = True
                 budget = 0
-                consecutive_errors = self.max_retries - 1
+                model_failures = self.max_retries - 1
                 retry_errors = [
                     ValidationErrorDetail(
                         error="AUXILIARY_DISABLED",
@@ -347,33 +393,69 @@ class LLMAgent:
         if not fb_res.ok:
             raise RuntimeError(f"Safe fallback failed for {self.faction.value} on {decision.kind}: {fb_res.error}")
         emitted_events.extend(fb_res.events)
-        if logger is not None:
-            fb_dump = fb_action.model_dump(mode="json")
-            logger.write_llm_trace(
-                {
-                    "decision_id": decision.decision_id,
-                    "decision_kind": decision.kind,
-                    "player_id": self.faction.value,
-                    "round": engine.state.round,
-                    "phase": engine.state.phase.value,
-                    "provider": self.adapter.provider,
-                    "model_id": self.adapter.model_id,
-                    "attempt": self.max_retries + 1,
-                    "input_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "output_tokens": 0,
-                    "cost_usd": 0.0,
-                    "latency_ms": 0.0,
-                    "tool_name": fb_dump.pop("action_type"),
-                    "tool_args": fb_dump,
-                    "validation_error": None,
-                    "error_class": last_error_class,
-                    "finish_reason": None,
-                    "fallback_used": True,
-                }
-            )
+        fb_dump = fb_action.model_dump(mode="json")
+        self._write_trace(
+            logger,
+            engine,
+            decision,
+            attempt=self.max_retries + 1,
+            provider=self.adapter.provider,
+            model_id=self.adapter.model_id,
+            err=None,
+            error_class=last_error_class,
+            compliance=None,
+            tool_name=fb_dump.pop("action_type"),
+            tool_args=fb_dump,
+            fallback_used=True,
+        )
         return StepResult(ok=True, events=emitted_events, next_decision=engine.get_pending_decision()), budget
+
+    def _write_trace(
+        self,
+        logger: MatchLogger | None,
+        engine: GameEngine,
+        decision: PendingDecision,
+        *,
+        attempt: int,
+        provider: str,
+        model_id: str,
+        err: ValidationErrorDetail | None,
+        error_class: str | None,
+        compliance: str | None,
+        api_error: bool = False,
+        tool_name: str | None = None,
+        tool_args: dict[str, Any] | None = None,
+        fallback_used: bool = False,
+    ) -> None:
+        """Trace for a call WITHOUT a model response (adapter exception) or for the safe fallback move."""
+        if logger is None:
+            return
+        logger.write_llm_trace(
+            {
+                "decision_id": decision.decision_id,
+                "decision_kind": decision.kind,
+                "player_id": self.faction.value,
+                "round": engine.state.round,
+                "phase": engine.state.phase.value,
+                "provider": provider,
+                "model_id": model_id,
+                "attempt": attempt,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "latency_ms": 0.0,
+                "tool_name": tool_name,
+                "tool_args": tool_args or {},
+                "validation_error": err.model_dump(mode="json") if err else None,
+                "api_error": api_error,
+                "error_class": error_class,
+                "compliance": compliance,
+                "finish_reason": None,
+                "fallback_used": fallback_used,
+            }
+        )
 
     def _log_trace(
         self,
@@ -385,8 +467,11 @@ class LLMAgent:
         cost_usd: float | None,
         attempt: int,
         err: ValidationErrorDetail | None,
-        fallback_used: bool,
+        compliance: str | None,
+        *,
+        error_class: str | None = None,
     ) -> None:
+        """Trace for a model response. `compliance`: "legal" | "illegal" | None (not a rule_compliance sample)."""
         if logger is None:
             return
         logger.write_llm_trace(
@@ -410,12 +495,10 @@ class LLMAgent:
                 "tool_name": resp.tool_name,
                 "tool_args": resp.tool_args,
                 "validation_error": err.model_dump(mode="json") if err else None,
-                "error_class": (
-                    None
-                    if err is None
-                    else ("truncation" if err.error == "OUTPUT_TRUNCATED" else "model_error")
-                ),
+                "error_class": error_class if err is not None else None,
+                "compliance": compliance,
                 "finish_reason": getattr(resp, "finish_reason", None),
-                "fallback_used": fallback_used,
+                "refusal": bool(getattr(resp, "refusal", False)),
+                "fallback_used": False,
             }
         )
