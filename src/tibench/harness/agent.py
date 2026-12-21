@@ -108,7 +108,7 @@ class LLMAgent:
     def header_config(self) -> dict[str, Any]:
         """Per-seat harness settings recorded in the match header (scaffolding, retries, generation settings)."""
         gen = getattr(self.adapter, "generation_settings", None)
-        return {
+        cfg: dict[str, Any] = {
             "agent": self.name,
             "provider": self.adapter.provider,
             "model_id": self.adapter.model_id,
@@ -118,6 +118,12 @@ class LLMAgent:
             "max_aux_calls_per_turn": self.max_aux_calls_per_turn,
             "generation": gen.to_dict() if hasattr(gen, "to_dict") else None,
         }
+        if self.adapter.provider == "ollama":
+            cfg["ollama"] = {
+                "think": getattr(self.adapter, "think", None),
+                "num_ctx": getattr(self.adapter, "num_ctx", None),
+            }
+        return cfg
 
     def observe_events(self, events: list[EventEnvelope], state_after: AuthoritativeState) -> None:
         self.prompt_builder.observe_events(events, state_after)

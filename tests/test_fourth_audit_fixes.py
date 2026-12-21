@@ -312,3 +312,24 @@ def test_resimulate_missing_initial_state_hash_raises_replay_error(tmp_path: Pat
     log_path.write_text(json.dumps(header) + "\n", encoding="utf-8")
     with pytest.raises(ReplayVerificationError):
         verify_log(log_path, verify_hashes=False, resimulate=True)
+
+
+def test_empty_unit_move_rejected_and_ollama_header_records_think_and_ctx() -> None:
+    from tibench.engine.models import ActivateSystemAction, MoveShipsAction, UnitMove
+    from tibench.harness.agent import LLMAgent
+
+    eng = _to_action_phase()
+    pid = eng.state.turn_order[0]
+    home_id = next(sid for sid, s in eng.state.systems.items() if s.home_faction == pid)
+    adj_id = get_adjacent_systems(eng.state, home_id)[0]
+    assert eng.step(pid, ActivateSystemAction(target_system=adj_id)).ok
+    # Advance past after_activation if needed
+    dec = eng.get_pending_decision()
+    assert dec is not None and dec.kind == "move_ships"
+    res = eng.step(pid, MoveShipsAction(moves=[UnitMove(from_system=home_id, units={})]))
+    assert not res.ok and res.error is not None and res.error.error == "EMPTY_MOVE"
+
+    ad = OllamaAdapter(model_id="qwen3-8b-fast", think=True, num_ctx=16384)
+    ag = LLMAgent(faction=pid, adapter=ad, initial_state=eng.state, scaffolding="neutral")
+    hc = ag.header_config()
+    assert hc["ollama"] == {"think": True, "num_ctx": 16384}
