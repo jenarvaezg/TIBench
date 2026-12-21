@@ -666,8 +666,9 @@ class ThreeBlockPromptBuilder:
         elif closed_opts is not None and decision.kind not in HYBRID_OPTION_DECISIONS:
             compact_domain = {"kind": decision.kind}
         elif decision.kind == "action_turn":
-            # Strip duplicate planet details (already in Block 2 MAP) and cap at 16,
-            # ALWAYS keeping player's Space Dock systems AND 18_mecatol so 6P never chops them off!
+            # Strip duplicate planet details (already in Block 2 MAP). EVERY legal activatable system is listed
+            # (6P can have 30+): hiding legal options would bias the benchmark. Compact `id[tags]` encoding with
+            # default-valued tags omitted keeps the token cost low; dock systems and Mecatol go last (recency).
             compact_domain = dict(legal_dom)
             if (
                 "technology" not in compact_domain.get("unexhausted_strategy_cards", [])
@@ -680,7 +681,7 @@ class ThreeBlockPromptBuilder:
             ]
             pinned_ids = {s["system_id"] for s in pinned_entries}
             other_entries = [s for s in all_act if s["system_id"] not in pinned_ids]
-            selected_act = other_entries[: max(0, 12 - len(pinned_entries))] + pinned_entries
+            selected_act = other_entries + pinned_entries
             compact_act: list[str] = []
             for s in selected_act:
                 tags = [f"d{s['distance_from_home']}", f"m{s['distance_to_mecatol']}"]

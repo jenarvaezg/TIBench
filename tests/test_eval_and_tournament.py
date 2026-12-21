@@ -248,7 +248,7 @@ async def test_match_analytics_and_deal_reliability_judge(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path) -> None:
+async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out_dir = tmp_path / "parallel_tourney"
     cfg = TournamentConfig(
         models=["mock:heuristic", "mock:random", "heuristic", "random"],
@@ -274,6 +274,10 @@ async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path) -> None
     ]
 
     # Budget cap test: tiny budget stops cleanly after first paid match!
+    # Mock adapters are free ($0) by design, so simulate a paid model by pricing every call at $0.001.
+    import tibench.harness.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "compute_cost_usd", lambda *a, **k: 0.001)
     budget_dir = tmp_path / "budget_tourney"
     cfg_budget = TournamentConfig(
         models=["mock:heuristic", "mock:random", "heuristic", "random"],

@@ -258,7 +258,7 @@ async def test_five_full_harness_matches_cache_hit_and_replay(tmp_path: Path) ->
         cache_rates.append(report.mean_cache_hit_rate)
         assert report.mean_cache_hit_rate >= 0.70, f"Cache hit rate too low: {report.mean_cache_hit_rate:.2%}"
         assert report.mean_rule_compliance >= 0.90, f"Rule compliance too low: {report.mean_rule_compliance:.2%}"
-        assert report.total_cost_usd > 0
+        assert report.total_cost_usd == 0.0 and report.cost_known  # mock adapters are free by design
 
         replayed, ev_cnt = replay_match(log_path, verify_hashes=True)
         assert ev_cnt == report.total_events

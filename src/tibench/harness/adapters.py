@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from tibench.bots.base import AgentProtocol
 from tibench.engine.models import AuthoritativeState, PendingDecision
@@ -41,6 +41,67 @@ class LLMAdapter(Protocol):
         decision: PendingDecision | None = None,
         attempt: int = 1,
     ) -> LLMResponse: ...
+
+
+# ---------------------------------------------------------------------------
+# Retry policy: tenacity is the ONLY retry layer (SDK clients are built with max_retries=0), and it retries
+# only transient failures (timeouts, connection errors, 408/409/429, 5xx) - never 400/401/403/404.
+# ---------------------------------------------------------------------------
+
+RETRY_ATTEMPTS = 4
+RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
+
+
+def _status_is_retryable(code: Any) -> bool:
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return False
+    return c in RETRYABLE_STATUS_CODES or c >= 500
+
+
+def _network_exception_types() -> tuple[type[BaseException], ...]:
+    """Transport-level exception classes from whichever HTTP stacks are installed (httpx, httpx2, aiohttp)."""
+    types_: list[type[BaseException]] = [TimeoutError, ConnectionError]
+    for mod_name in ("httpx", "httpx2"):
+        try:
+            mod = __import__(mod_name)
+        except ImportError:
+            continue
+        for attr in ("TransportError", "TimeoutException"):
+            cls = getattr(mod, attr, None)
+            if isinstance(cls, type):
+                types_.append(cls)
+    try:
+        import aiohttp
+
+        types_.append(aiohttp.ClientError)
+    except ImportError:
+        pass
+    return tuple(types_)
+
+
+def _is_retryable_sdk_error(exc: BaseException) -> bool:
+    """Retry predicate for the OpenAI-compatible and Anthropic SDKs (and raw transport errors)."""
+    if isinstance(exc, _network_exception_types()):
+        return True
+    name = type(exc).__name__
+    # APIConnectionError / APITimeoutError have no HTTP status; both SDKs share these class names.
+    if name in ("APIConnectionError", "APITimeoutError"):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        return _status_is_retryable(status)
+    return False
+
+
+def _sdk_retry() -> Any:
+    return retry(
+        retry=retry_if_exception(_is_retryable_sdk_error),
+        wait=wait_exponential(multiplier=1, min=1, max=20),
+        stop=stop_after_attempt(RETRY_ATTEMPTS),
+        reraise=True,
+    )
 
 
 def _estimate_tokens(text: str) -> int:
@@ -218,9 +279,24 @@ class OpenAIAdapter:
         self.max_tokens = max_tokens
         self._num_ctx = num_ctx
         self._strict_tool_choice = strict_tool_choice
+        resolved_key = api_key
+        if resolved_key is None:
+            if provider_name == "openai":
+                resolved_key = os.environ.get("OPENAI_API_KEY")
+            elif provider_name == "openrouter":
+                resolved_key = os.environ.get("OPENROUTER_API_KEY")
+            elif provider_name == "ollama":
+                resolved_key = "ollama"
+        if not resolved_key:
+            env_hint = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}.get(provider_name)
+            raise ValueError(
+                f"No API key for provider '{provider_name}'. "
+                + (f"Set {env_hint}." if env_hint else "Pass api_key= explicitly.")
+            )
         self._client = AsyncOpenAI(
-            api_key=api_key or os.environ.get("OPENAI_API_KEY") or ("ollama" if provider_name == "ollama" else None),
+            api_key=resolved_key,
             base_url=base_url,
+            max_retries=0,  # tenacity owns retries (see _sdk_retry)
         )
 
     async def complete(
@@ -231,14 +307,7 @@ class OpenAIAdapter:
         decision: PendingDecision | None = None,
         attempt: int = 1,
     ) -> LLMResponse:
-        from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
-
-        @retry(
-            retry=retry_if_exception_type((RateLimitError, APITimeoutError, APIConnectionError, InternalServerError)),
-            wait=wait_exponential(multiplier=1, min=1, max=20),
-            stop=stop_after_attempt(4),
-            reraise=True,
-        )
+        @_sdk_retry()
         async def _call() -> Any:
             low_model = self.model_id.lower().split("/")[-1]
             is_reasoning_model = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
@@ -248,7 +317,7 @@ class OpenAIAdapter:
                     {"role": "user", "content": blocks.semi_static_context},
                     {"role": "user", "content": blocks.dynamic_prompt},
                 ]
-                if self.provider == "openai"
+                if self.provider in ("openai", "openrouter")
                 else [
                     {"role": "system", "content": blocks.static_system},
                     {"role": "user", "content": blocks.semi_static_context + "\n\n" + blocks.dynamic_prompt},
@@ -338,21 +407,70 @@ def _to_anthropic_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
 
 
 class AnthropicAdapter:
+    """Claude via the Messages API.
+
+    Request shape notes (anthropic>=2.x SDK / current models):
+    - No sampling params: the 2.x SDK's `messages.create` has no `temperature`/`top_p`/`top_k`, and the
+      current API version rejects them on every model.
+    - `tool_choice={"type": "auto", "disable_parallel_tool_use": True}`: forced `any`/`tool` returns 400 on
+      the newest models (e.g. Opus 5.5 / Sonnet 5.5 / Fable 5.1+). The prompt requires exactly one tool call
+      and a text reply is still parsed with the same fallback extractor used for other providers.
+    - `max_tokens` defaults to 4096 because thinking is always on for some current models and counts
+      against `max_tokens`; only generated tokens are billed.
+    """
+
     provider = "anthropic"
 
     def __init__(
         self,
         model_id: str = "claude-haiku-4-5",
         api_key: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 800,
+        max_tokens: int = 4096,
     ) -> None:
         from anthropic import AsyncAnthropic
 
         self.model_id = model_id
-        self.temperature = temperature
         self.max_tokens = max_tokens
-        self._client = AsyncAnthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
+        # api_key=None lets the SDK resolve ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / `ant auth login` profile.
+        self._client = AsyncAnthropic(api_key=api_key, max_retries=0)  # tenacity owns retries
+
+    def _request_kwargs(self, blocks: PromptBlocks) -> dict[str, Any]:
+        # Split Block 2a (immutable all round -> Breakpoint 3) from Block 2b (mutating events, uncached)
+        # so mid-round public events NEVER force 1.25x cache_creation rewrites!
+        user_blocks: list[dict[str, Any]] = []
+        if blocks.round_static_context:
+            user_blocks.append(
+                {
+                    "type": "text",
+                    "text": blocks.round_static_context,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            )
+            if blocks.round_events_log:
+                user_blocks.append({"type": "text", "text": blocks.round_events_log})
+        else:
+            user_blocks.append(
+                {
+                    "type": "text",
+                    "text": blocks.semi_static_context,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            )
+        user_blocks.append({"type": "text", "text": blocks.dynamic_prompt})
+        return {
+            "model": self.model_id,
+            "max_tokens": self.max_tokens,
+            "system": [
+                {
+                    "type": "text",
+                    "text": blocks.static_system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "tools": _to_anthropic_tools(blocks.tools),
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+            "messages": [{"role": "user", "content": user_blocks}],
+        }
 
     async def complete(
         self,
@@ -362,58 +480,11 @@ class AnthropicAdapter:
         decision: PendingDecision | None = None,
         attempt: int = 1,
     ) -> LLMResponse:
-        from anthropic import (
-            APIConnectionError,
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-        )
+        kwargs = self._request_kwargs(blocks)
 
-        @retry(
-            retry=retry_if_exception_type((RateLimitError, APITimeoutError, APIConnectionError, InternalServerError)),
-            wait=wait_exponential(multiplier=1, min=1, max=20),
-            stop=stop_after_attempt(4),
-            reraise=True,
-        )
+        @_sdk_retry()
         async def _call() -> Any:
-            # Split Block 2a (immutable all round -> Breakpoint 3) from Block 2b (mutating events, uncached)
-            # so mid-round public events NEVER force 1.25x cache_creation rewrites!
-            user_blocks: list[dict[str, Any]] = []
-            if blocks.round_static_context:
-                user_blocks.append(
-                    {
-                        "type": "text",
-                        "text": blocks.round_static_context,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                )
-                if blocks.round_events_log:
-                    user_blocks.append({"type": "text", "text": blocks.round_events_log})
-            else:
-                user_blocks.append(
-                    {
-                        "type": "text",
-                        "text": blocks.semi_static_context,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                )
-            user_blocks.append({"type": "text", "text": blocks.dynamic_prompt})
-
-            return await self._client.messages.create(
-                model=self.model_id,
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-                system=[
-                    {
-                        "type": "text",
-                        "text": blocks.static_system,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-                tools=_to_anthropic_tools(blocks.tools),
-                tool_choice={"type": "any", "disable_parallel_tool_use": True},
-                messages=[{"role": "user", "content": user_blocks}],
-            )
+            return await self._client.messages.create(**kwargs)
 
         t0 = time.perf_counter()
         resp = await _call()
@@ -428,6 +499,8 @@ class AnthropicAdapter:
                 tool_args = blk.input if isinstance(blk.input, dict) else {}
             elif getattr(blk, "type", None) == "text":
                 text_parts.append(blk.text)
+        if tool_name is None and text_parts:
+            tool_name, tool_args = _extract_fallback_tool_call("\n".join(text_parts))
 
         u = resp.usage
         return LLMResponse(
@@ -473,6 +546,37 @@ def _sanitize_gemini_schema(node: Any) -> Any:
     return out
 
 
+def _default_gemini_thinking_budget(model_id: str) -> int | None:
+    """Per-model thinking budget that is valid for the model's allowed range.
+
+    Gemini 2.5 ranges: Pro 128-32768 (cannot disable), Flash 0-24576 (0 disables),
+    Flash-Lite 512-24576 or 0 (off by default). 256 keeps the historical cap for Pro/Flash; Flash-Lite
+    would reject 256, so it is disabled (0) - its own default. Other models: leave the provider default.
+    Override with GeminiAdapter(thinking_budget=...) or GEMINI_THINKING_BUDGET.
+    """
+    low = model_id.lower()
+    if "gemini-2.5-flash-lite" in low:
+        return 0
+    if "gemini-2.5-flash" in low or "gemini-2.5-pro" in low:
+        return 256
+    return None
+
+
+def _is_retryable_gemini_err(exc: BaseException) -> bool:
+    """Retry transport errors (httpx/httpx2/aiohttp timeouts & connection errors), 408/429 and 5xx."""
+    if isinstance(exc, _network_exception_types()):
+        return True
+    try:
+        from google.genai import errors
+    except ImportError:  # pragma: no cover
+        return False
+    if isinstance(exc, errors.ServerError):
+        return True
+    if isinstance(exc, errors.APIError):
+        return _status_is_retryable(getattr(exc, "code", None))
+    return False
+
+
 class GeminiAdapter:
     provider = "google"
 
@@ -485,12 +589,21 @@ class GeminiAdapter:
         location: str | None = None,
         temperature: float = 0.2,
         max_tokens: int = 800,
+        thinking_budget: int | None = None,
     ) -> None:
         from google import genai
 
         self.model_id = model_id
         self.temperature = temperature
         self.max_tokens = max_tokens
+        # Explicit arg > GEMINI_THINKING_BUDGET env > per-model default (see _default_gemini_thinking_budget)
+        env_budget = os.environ.get("GEMINI_THINKING_BUDGET", "").strip()
+        if thinking_budget is not None:
+            self.thinking_budget: int | None = thinking_budget
+        elif env_budget:
+            self.thinking_budget = int(env_budget)
+        else:
+            self.thinking_budget = _default_gemini_thinking_budget(model_id)
         if vertexai:
             self.provider = "vertex"
             resolved_project = project or os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT")
@@ -513,7 +626,7 @@ class GeminiAdapter:
         decision: PendingDecision | None = None,
         attempt: int = 1,
     ) -> LLMResponse:
-        from google.genai import errors, types
+        from google.genai import types
 
         decls = [
             types.FunctionDeclaration(
@@ -532,25 +645,15 @@ class GeminiAdapter:
                 function_calling_config=types.FunctionCallingConfig(mode="ANY")
             ),
         }
-        # Cap Gemini 2.5 thinking budget so thoughts never starve function_call output
-        if "2.5" in self.model_id and hasattr(types, "ThinkingConfig"):
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=256)
+        # Cap the thinking budget so thoughts never starve function_call output (None = model default)
+        if self.thinking_budget is not None and hasattr(types, "ThinkingConfig"):
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=self.thinking_budget)
         config = types.GenerateContentConfig(**config_kwargs)
-
-        def _is_retryable_gemini_err(exc: BaseException) -> bool:
-            if isinstance(exc, (TimeoutError, ConnectionError)):
-                return True
-            if isinstance(exc, errors.APIError):
-                code = getattr(exc, "code", None)
-                return code in (None, 408, 429, 500, 502, 503, 504)
-            return False
-
-        from tenacity import retry_if_exception
 
         @retry(
             retry=retry_if_exception(_is_retryable_gemini_err),
             wait=wait_exponential(multiplier=1, min=1, max=20),
-            stop=stop_after_attempt(4),
+            stop=stop_after_attempt(RETRY_ATTEMPTS),
             reraise=True,
         )
         async def _call() -> Any:
@@ -742,12 +845,9 @@ class OllamaAdapter:
         elif msg.get("content"):
             tool_name, tool_args = _extract_fallback_tool_call(str(msg["content"]))
 
-        # Ollama reports prompt_eval_count (delta tokens on KV-cache hit; full count on cold eval)
+        # Ollama reports prompt_eval_count (tokens actually evaluated) but NOT how many were reused from the KV
+        # cache, so cache reads are reported as 0 rather than estimated (no fabricated cache_hit_rate).
         eval_prompt = int(data.get("prompt_eval_count") or 0)
-        est_total = _estimate_tokens(
-            sys_content + blocks.semi_static_context + dyn_content + json.dumps(payload["tools"], separators=(",", ":"))
-        )
-        cached_est = max(0, est_total - eval_prompt) if eval_prompt > 0 else 0
         out_toks = int(data.get("eval_count") or 0)
 
         return LLMResponse(
@@ -756,7 +856,7 @@ class OllamaAdapter:
             raw_text=str(msg.get("content") or ""),
             usage=TokenUsage(
                 input_tokens=eval_prompt,
-                cache_read_tokens=cached_est,
+                cache_read_tokens=0,
                 cache_write_tokens=0,
                 output_tokens=out_toks,
             ),
@@ -1005,8 +1105,8 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
     if provider == "openrouter":
         return OpenAIAdapter(
             model_id=model_id,
-            api_key=os.environ.get("OPENROUTER_API_KEY"),
             base_url="https://openrouter.ai/api/v1",
+            provider_name="openrouter",
         )
     if provider == "ollama":
         # Support optional `/think` or `/nothink` suffix for reasoning models like qwen3:8b

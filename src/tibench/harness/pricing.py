@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,9 +32,23 @@ class TokenUsage:
         return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
 
 
-# Reference pricing table (USD / 1M tokens). Users can override via register_model_pricing().
+def _anthropic(input_per_m: float, output_per_m: float, cache_read_per_m: float | None = None) -> ModelPricing:
+    """Anthropic pricing: cache read = 0.1x input (unless stated), 5-minute cache write = 1.25x input."""
+    return ModelPricing(
+        input_per_m=input_per_m,
+        cache_read_per_m=cache_read_per_m if cache_read_per_m is not None else round(input_per_m * 0.1, 6),
+        cache_write_per_m=round(input_per_m * 1.25, 6),
+        output_per_m=output_per_m,
+    )
+
+
+_ZERO = ModelPricing(0.0, 0.0, 0.0, 0.0)
+
+# Reference pricing table (USD / 1M tokens). Only entries we are confident about are listed; anything else is
+# reported as *unknown cost* (None) rather than guessed. Users can add/override via register_model_pricing().
+# Keys are matched exactly, or with a trailing date snapshot suffix (see lookup_pricing).
 MODEL_PRICING: dict[str, ModelPricing] = {
-    # OpenAI
+    # OpenAI (cache write is not surcharged)
     "gpt-4o-mini": ModelPricing(0.15, 0.075, 0.15, 0.60),
     "gpt-4.1-mini": ModelPricing(0.40, 0.10, 0.40, 1.60),
     "gpt-4.1-nano": ModelPricing(0.10, 0.025, 0.10, 0.40),
@@ -39,31 +57,42 @@ MODEL_PRICING: dict[str, ModelPricing] = {
     "gpt-5-mini": ModelPricing(0.25, 0.025, 0.25, 2.00),
     "gpt-5-nano": ModelPricing(0.05, 0.005, 0.05, 0.40),
     "gpt-5": ModelPricing(1.25, 0.125, 1.25, 10.00),
-    # Anthropic
-    "claude-3-5-haiku-latest": ModelPricing(0.80, 0.08, 1.00, 4.00),
-    "claude-haiku-4-5": ModelPricing(1.00, 0.10, 1.25, 5.00),
-    "claude-sonnet-4-5": ModelPricing(3.00, 0.30, 3.75, 15.00),
-    "claude-sonnet-4-6": ModelPricing(3.00, 0.30, 3.75, 15.00),
-    "claude-opus-4-5": ModelPricing(5.00, 0.50, 6.25, 25.00),
-    "claude-opus-4-6": ModelPricing(15.00, 1.50, 18.75, 75.00),
-    # Google Gemini
+    # Anthropic (first-party API list prices)
+    "claude-fable-5-2": _anthropic(8.00, 40.00, cache_read_per_m=0.20),
+    "claude-opus-5-5": _anthropic(4.00, 20.00, cache_read_per_m=0.20),
+    "claude-opus-5": _anthropic(5.00, 25.00),
+    "claude-opus-4-8": _anthropic(5.00, 25.00),
+    "claude-opus-4-7": _anthropic(5.00, 25.00),
+    "claude-opus-4-6": _anthropic(5.00, 25.00),
+    "claude-opus-4-5": _anthropic(5.00, 25.00),
+    "claude-opus-4-1": _anthropic(15.00, 75.00),
+    "claude-opus-4": _anthropic(15.00, 75.00),
+    "claude-sonnet-5-5": _anthropic(2.00, 10.00, cache_read_per_m=0.10),
+    "claude-sonnet-4-6": _anthropic(3.00, 15.00),
+    "claude-sonnet-4-5": _anthropic(3.00, 15.00),
+    "claude-sonnet-4": _anthropic(3.00, 15.00),
+    "claude-haiku-4-5": _anthropic(1.00, 5.00),
+    # Google Gemini (<=200k-token prompts)
     "gemini-2.0-flash": ModelPricing(0.10, 0.025, 0.10, 0.40),
     "gemini-2.5-flash-lite": ModelPricing(0.10, 0.025, 0.10, 0.40),
     "gemini-2.5-flash": ModelPricing(0.30, 0.075, 0.30, 2.50),
     "gemini-2.5-pro": ModelPricing(1.25, 0.3125, 1.25, 10.00),
-    # DeepSeek / OpenRouter popular budget models
-    "deepseek-chat": ModelPricing(0.27, 0.07, 0.27, 1.10),
-    "deepseek-reasoner": ModelPricing(0.55, 0.14, 0.55, 2.19),
-    # Offline / Local / Mock
-    "ollama": ModelPricing(0.0, 0.0, 0.0, 0.0),
-    "heuristic": ModelPricing(0.0, 0.0, 0.0, 0.0),
-    "random": ModelPricing(0.0, 0.0, 0.0, 0.0),
-    "mock-heuristic": ModelPricing(0.10, 0.01, 0.10, 0.40),
-    "mock-random": ModelPricing(0.10, 0.01, 0.10, 0.40),
-    "mock-faulty": ModelPricing(0.10, 0.01, 0.10, 0.40),
+    # Offline / Local / Mock: free by definition
+    "ollama": _ZERO,
+    "heuristic": _ZERO,
+    "random": _ZERO,
+    "mock-heuristic": _ZERO,
+    "mock-random": _ZERO,
+    "mock-faulty": _ZERO,
 }
 
-DEFAULT_FALLBACK_PRICING = ModelPricing(0.50, 0.10, 0.50, 2.00)
+FREE_PROVIDERS = frozenset({"ollama", "local_bot", "mock"})
+
+# Snapshot suffixes accepted after an exact key: "-20251001" (Anthropic), "@20251001" (Vertex),
+# "-2025-04-14" (OpenAI).
+_DATED_SUFFIX_RE = re.compile(r"^(?:[-@]\d{8}|-\d{4}-\d{2}-\d{2})$")
+
+_warned_unknown_models: set[str] = set()
 
 
 def register_model_pricing(model_id: str, pricing: ModelPricing) -> None:
@@ -71,10 +100,15 @@ def register_model_pricing(model_id: str, pricing: ModelPricing) -> None:
     MODEL_PRICING[model_id] = pricing
 
 
-def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing:
-    """Match exact or prefix model pricing entry ($0 for local Ollama and heuristic/random bots)."""
-    if provider in ("ollama", "local_bot") or model_id in ("heuristic", "random"):
-        return MODEL_PRICING["ollama"]
+def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing | None:
+    """Return pricing for `model_id`, or None when the price is unknown.
+
+    Matching is exact, or exact-plus-dated-snapshot-suffix (e.g. "claude-haiku-4-5-20251001" ->
+    "claude-haiku-4-5"). Loose prefixes are NOT matched ("gpt-5.2" does not resolve to "gpt-5").
+    Local/offline providers (ollama, local bots, mock adapters) are always $0.
+    """
+    if provider in FREE_PROVIDERS or model_id in ("heuristic", "random") or model_id.startswith("mock-"):
+        return _ZERO
     # Strip OpenRouter / vendor prefix (e.g. "anthropic/claude-haiku-4-5" -> "claude-haiku-4-5")
     candidates = [model_id]
     if "/" in model_id:
@@ -82,16 +116,26 @@ def lookup_pricing(model_id: str, provider: str | None = None) -> ModelPricing:
     for cand in candidates:
         if cand in MODEL_PRICING:
             return MODEL_PRICING[cand]
-    # Prefix match (e.g. "claude-haiku-4-5-20251001" -> "claude-haiku-4-5")
     for cand in candidates:
         for key in sorted(MODEL_PRICING.keys(), key=len, reverse=True):
-            if cand.startswith(key):
+            if cand.startswith(key) and _DATED_SUFFIX_RE.match(cand[len(key):]):
                 return MODEL_PRICING[key]
-    return DEFAULT_FALLBACK_PRICING
+    if model_id not in _warned_unknown_models:
+        _warned_unknown_models.add(model_id)
+        logger.warning(
+            "No pricing known for model %r (provider=%s): cost will be reported as unknown (None). "
+            "Use register_model_pricing() to add it.",
+            model_id,
+            provider,
+        )
+    return None
 
 
-def compute_cost_usd(model_id: str, usage: TokenUsage, provider: str | None = None) -> float:
+def compute_cost_usd(model_id: str, usage: TokenUsage, provider: str | None = None) -> float | None:
+    """USD cost of `usage`, or None when the model's price is unknown."""
     p = lookup_pricing(model_id, provider=provider)
+    if p is None:
+        return None
     cost = (
         usage.input_tokens * p.input_per_m
         + usage.cache_read_tokens * p.cache_read_per_m
@@ -101,17 +145,25 @@ def compute_cost_usd(model_id: str, usage: TokenUsage, provider: str | None = No
     return round(cost, 8)
 
 
+def _round_or_none(x: float | None, nd: int) -> float | None:
+    return round(x, nd) if x is not None else None
+
+
+def _fmt_usd(x: float | None) -> str:
+    return f"${x:.4f}" if x is not None else "unknown"
+
+
 @dataclass(frozen=True, slots=True)
 class ModelCostProjection:
     model_spec: str
     seats_total: int
     est_calls: int
-    est_cost_usd: float
-    est_cost_uncached_usd: float
+    est_cost_usd: float | None  # None = model price unknown
+    est_cost_uncached_usd: float | None
 
     @property
     def cache_savings_pct(self) -> float:
-        if self.est_cost_uncached_usd <= 0:
+        if self.est_cost_usd is None or self.est_cost_uncached_usd is None or self.est_cost_uncached_usd <= 0:
             return 0.0
         return max(0.0, 1.0 - (self.est_cost_usd / self.est_cost_uncached_usd))
 
@@ -126,6 +178,8 @@ class TournamentCostEstimate:
     total_est_cost_usd: float
     total_uncached_cost_usd: float
     per_model: list[ModelCostProjection] = field(default_factory=list)
+    # Model specs whose price is unknown: excluded from the totals above (which are then a lower bound).
+    unpriced_models: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,12 +195,13 @@ class TournamentCostEstimate:
                     "model_spec": m.model_spec,
                     "seats_total": m.seats_total,
                     "est_calls": m.est_calls,
-                    "est_cost_usd": round(m.est_cost_usd, 4),
-                    "est_cost_uncached_usd": round(m.est_cost_uncached_usd, 4),
+                    "est_cost_usd": _round_or_none(m.est_cost_usd, 4),
+                    "est_cost_uncached_usd": _round_or_none(m.est_cost_uncached_usd, 4),
                     "cache_savings_pct": round(m.cache_savings_pct, 4),
                 }
                 for m in self.per_model
             ],
+            "unpriced_models": list(self.unpriced_models),
         }
 
     def to_markdown(self) -> str:
@@ -159,12 +214,17 @@ class TournamentCostEstimate:
         for m in self.per_model:
             lines.append(
                 f"| `{m.model_spec}` | {m.seats_total} | {m.est_calls} "
-                f"| ${m.est_cost_usd:.4f} | ${m.est_cost_uncached_usd:.4f} | {m.cache_savings_pct*100:.0f}% |"
+                f"| {_fmt_usd(m.est_cost_usd)} | {_fmt_usd(m.est_cost_uncached_usd)} | {m.cache_savings_pct*100:.0f}% |"
             )
         lines.append(
             f"| **TOTAL** | **{sum(m.seats_total for m in self.per_model)}** | **{sum(m.est_calls for m in self.per_model)}** "
             f"| **${self.total_est_cost_usd:.4f}** | **${self.total_uncached_cost_usd:.4f}** | — |"
         )
+        if self.unpriced_models:
+            lines.append("")
+            lines.append(
+                "**Unknown pricing (excluded from totals):** " + ", ".join(f"`{x}`" for x in self.unpriced_models)
+            )
         lines.append("")
         return "\n".join(lines)
 
@@ -194,6 +254,7 @@ def estimate_tournament_cost(
         seat_counts[spec] = seat_counts.get(spec, 0) + total_matches
 
     projections: list[ModelCostProjection] = []
+    unpriced: list[str] = []
     tot_cached = 0.0
     tot_uncached = 0.0
 
@@ -240,8 +301,12 @@ def estimate_tournament_cost(
             TokenUsage(input_tokens=total_in, output_tokens=total_out),
             provider=provider,
         )
-        tot_cached += cached_cost
-        tot_uncached += uncached_cost
+        if cached_cost is None or uncached_cost is None:
+            unpriced.append(spec)
+            cached_cost = uncached_cost = None
+        else:
+            tot_cached += cached_cost
+            tot_uncached += uncached_cost
         projections.append(
             ModelCostProjection(
                 model_spec=spec,
@@ -261,4 +326,5 @@ def estimate_tournament_cost(
         total_est_cost_usd=tot_cached,
         total_uncached_cost_usd=tot_uncached,
         per_model=projections,
+        unpriced_models=unpriced,
     )

@@ -940,7 +940,7 @@ def build_closed_options(
                 for tid in TECHNOLOGIES
                 if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
             ]
-            # Rank & cap top 10 techs prioritizing revealed unscored tech objectives!
+            # Rank ALL eligible techs (no cap: every legal choice must be offered), objective-relevant first.
             unscored_pub = [o for o in state.revealed_public_objectives if o not in pl.scored_objectives]
             color_cnts: dict[TechColor, int] = {}
             for otid in owned:
@@ -968,18 +968,20 @@ def build_closed_options(
                         score += 18
                 return (-score, tag, tid)
 
-            ranked = sorted(elig, key=lambda t: _tech_priority(t)[:2] + (t,))[:10]
+            ranked = sorted(elig, key=lambda t: _tech_priority(t)[:2] + (t,))
             cost_lbl = "1 strat token, 0 res (Jol-Nar Brilliant)" if pid == FactionId.JOL_NAR else "1 strat token + 4 res"
             tech_warn = _scoring_spend_warning(
                 state, pid, res_cost=(0 if pid == FactionId.JOL_NAR else 4), strat_cost=1, card_being_resolved=card
             )
-            for tid in ranked:
+            for t_idx, tid in enumerate(ranked):
                 _, tag, _ = _tech_priority(tid)
                 c_tag = TECHNOLOGIES[tid].color.value
+                # Full cost wording once; later options use a short label to keep the longer list cheap.
+                t_lbl = f"Accept Technology secondary ({cost_lbl})" if t_idx == 0 else "Accept Tech secondary"
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label=f"Accept Technology secondary ({cost_lbl}): research {tid} ({c_tag}){tag}{tech_warn}",
+                        label=f"{t_lbl}: research {tid} ({c_tag}){tag}{tech_warn}",
                         action=ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": tid}),
                     )
                 )
