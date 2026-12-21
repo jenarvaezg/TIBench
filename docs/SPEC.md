@@ -138,7 +138,7 @@ Decisión arquitectónica cerrada para maximizar la fidelidad estratégica a TI4
 - **Auto-resolución determinista:** El motor evita llamadas al LLM cuando la asignación de impactos es trivial, una ventana reactiva no tiene candidatos legales, un jugador no puede pagar una secundaria, no tiene votos en Agenda o solo puede pasar turno.
 - **Formato `.jsonl` unificado:** Registros tipados (`match_header`, `event`, `message`, `llm_trace`, `round_snapshot`) con `state_hash` SHA-256 en cada evento para auditoría y visualización directa.
 - **Prompt Caching (3 bloques):** Estático compartido entre todos los asientos (reglas + tools) / Semi-Estático compartido (resúmenes deterministas de rondas + tablero compacto + log público append-only) / Dinámico (ficha de facción + mano privada + dominio legal exacto + decisión actual).
-- **DiplomacyBus:** Máx. 2 mensajes/jugador/ventana (400 chars), 1 transacción por par de vecinos por turno, ventanas acotadas en Action Phase y Agenda Phase.
+- **DiplomacyBus:** Máx. 3 mensajes/jugador/ventana (400 chars; `MAX_MESSAGES_PER_WINDOW` en `engine/state_machine.py`), 1 transacción por par de vecinos por turno, ventanas acotadas en Action Phase y Agenda Phase.
 
 ---
 

@@ -609,6 +609,9 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             state.agenda_votes[out] = state.agenda_votes.get(out, 0) + v
             state.agenda_player_votes[faction] = (out, v)
 
+    elif etype == "AGENDA_RIDER_ADDED":
+        state.agenda_riders[FactionId(p["faction"])] = p["outcome"]
+
     elif etype == "AGENDA_BRIBERY_ADDED":
         faction = FactionId(p["faction"])
         tg_spent = int(p["trade_goods"])

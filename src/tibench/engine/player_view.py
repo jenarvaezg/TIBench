@@ -76,6 +76,8 @@ def build_player_view(
             },
             "trade_goods": pl.trade_goods,
             "commodities": pl.commodities,
+            # Face-up Support for the Throne in this player's play area is public information.
+            "support_for_the_throne_from": [f.value for f in pl.support_from],
             "strategy_cards": [
                 {"id": c.value, "exhausted": c in pl.exhausted_strategy_cards}
                 for c in pl.strategy_cards
