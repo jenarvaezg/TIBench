@@ -156,71 +156,23 @@ AUXILIARY_TOOLS: frozenset[str] = frozenset({"inspect_system", "lookup_rule", "s
 
 TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
     # 4 Auxiliary tools (consume turn budget, do not end turn)
-    "inspect_system": (
-        InspectSystemArgs,
-        "AUXILIARY (uses 1 budget): Inspect full details of one system (planets, units, tokens, and which of your ships can reach it).",
-    ),
-    "lookup_rule": (
-        LookupRuleArgs,
-        "AUXILIARY (uses 1 budget): Deterministic lookup for any TI4 rule, faction, unit, tech, action card, objective, agenda, or promissory note.",
-    ),
-    "send_message": (
-        SendMessageArgs,
-        "AUXILIARY (uses 1 budget): Send a public or private diplomacy message (max 3/window, 400 chars).",
-    ),
-    "propose_transaction": (
-        ProposeTransactionArgs,
-        "AUXILIARY (uses 1 budget): Propose an atomic binding TradeBundle swap with a neighbor (or anyone if Hacan). Target may accept, decline, or counter-offer.",
-    ),
+    "inspect_system": (InspectSystemArgs, "AUX: Inspect planets, units, and reachability of one system."),
+    "lookup_rule": (LookupRuleArgs, "AUX: Look up any TI4 rule, tech, faction, unit, card, or agenda."),
+    "send_message": (SendMessageArgs, "AUX: Send public or private diplomacy chat (max 3/window)."),
+    "propose_transaction": (ProposeTransactionArgs, "AUX: Propose binding TradeBundle swap (all counts >= 0)."),
     # 12 Flat Terminal tools (advance FSM)
-    "choose_option": (
-        ChooseOptionArgs,
-        "TERMINAL: Select an exact option_id (e.g. 'OPT_0', 'OPT_1') from the legal OPTIONS table for finite decisions.",
-    ),
-    "respond_transaction": (
-        RespondTransactionArgs,
-        "TERMINAL: Accept, decline, or send 1 counter_offer to a pending transaction proposal.",
-    ),
-    "activate_system": (
-        ActivateSystemArgs,
-        "TERMINAL (Action Turn): Spend 1 Tactic Token to activate an unactivated system from `activatable_systems`.",
-    ),
-    "move_ships": (
-        MoveShipsArgs,
-        "TERMINAL (Tactical Step 2): Move reachable ships and pickable infantry into the active system (or moves=[] to skip movement).",
-    ),
-    "commit_ground_forces": (
-        CommitGroundForcesArgs,
-        "TERMINAL (Tactical Step 3): Land carried infantry onto planets inside the active system.",
-    ),
-    "produce_units": (
-        ProduceUnitsArgs,
-        "TERMINAL (Tactical Step 4): Produce units at Space Dock(s) in the active system (planets auto-paid if spend_planets omitted).",
-    ),
-    "play_strategy_card": (
-        PlayStrategyCardArgs,
-        "TERMINAL (Action Turn): Exhaust one of your Strategy Cards to resolve its Primary ability.",
-    ),
-    "play_component": (
-        PlayComponentArgs,
-        "TERMINAL (Action Turn): Execute Sol's 'orbital_drop' or a COMPONENT_ACTION Action Card in hand.",
-    ),
-    "assign_combat_hits": (
-        AssignCombatHitsArgs,
-        "TERMINAL (Combat): Assign incoming hits via sustain/destroy, optionally playing Shields Holding.",
-    ),
-    "redistribute_tokens": (
-        RedistributeTokensArgs,
-        "TERMINAL (Status Phase): Allocate total_tokens across tactic, fleet (<=max_fleet), and strategy pools.",
-    ),
-    "vote_agenda": (
-        VoteAgendaArgs,
-        "TERMINAL (Agenda Phase): Cast `votes` for `outcome` (planets auto-exhausted), abstain (outcome=null, votes=0), or play Imperial Rider.",
-    ),
-    "pass_turn": (
-        PassTurnArgs,
-        "TERMINAL (Action Turn): Pass remaining turns this round (only legal once all Strategy Cards are exhausted).",
-    ),
+    "choose_option": (ChooseOptionArgs, "TERM: Select exact option_id from Block 3 LEGAL OPTIONS."),
+    "respond_transaction": (RespondTransactionArgs, "TERM: Accept, decline, or counter_offer pending trade."),
+    "activate_system": (ActivateSystemArgs, "TERM: Spend 1 Tactic Token to activate a system."),
+    "move_ships": (MoveShipsArgs, "TERM: Move reachable ships/infantry into active system."),
+    "commit_ground_forces": (CommitGroundForcesArgs, "TERM: Land carried infantry on planets in active system."),
+    "produce_units": (ProduceUnitsArgs, "TERM: Produce units at Space Dock(s) in active system."),
+    "play_strategy_card": (PlayStrategyCardArgs, "TERM: Exhaust an unexhausted Strategy Card Primary."),
+    "play_component": (PlayComponentArgs, "TERM: Play Sol orbital_drop or a COMPONENT Action Card."),
+    "assign_combat_hits": (AssignCombatHitsArgs, "TERM: Assign combat hits via sustain/destroy."),
+    "redistribute_tokens": (RedistributeTokensArgs, "TERM: Allocate tactic, fleet (<=max_fleet), strategy tokens."),
+    "vote_agenda": (VoteAgendaArgs, "TERM: Cast votes on active agenda, abstain, or Imperial Rider."),
+    "pass_turn": (PassTurnArgs, "TERM: Pass Action Phase once all Strategy Cards exhausted."),
 }
 
 ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
@@ -280,7 +232,7 @@ def _resolve_refs(node: Any, defs: dict[str, Any]) -> Any:
 
     out: dict[str, Any] = {}
     for k, v in node.items():
-        if k in ("$defs", "title", "additionalProperties", "default"):
+        if k in ("$defs", "title", "additionalProperties", "default", "minimum", "maximum", "minLength", "maxLength"):
             continue
         out[k] = _resolve_refs(v, defs)
     return out

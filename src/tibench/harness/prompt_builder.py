@@ -25,7 +25,6 @@ from tibench.harness.tools import (
 )
 from tibench.rules.cards import STRATEGY_CARDS
 from tibench.rules.factions import FACTIONS
-from tibench.rules.techs import TECHNOLOGIES
 from tibench.rules.types import FactionId
 from tibench.rules.units import BASE_UNIT_SPECS, FACTION_FLAGSHIP_SPECS
 
@@ -88,24 +87,19 @@ def build_static_system_prompt(
         for sc in sorted(STRATEGY_CARDS.values(), key=lambda x: x.initiative)
     ]
 
-    tech_lines = [
-        f"{t.tech_id}({t.color.value[0].upper()},req={''.join(k.value[0].upper()*v for k,v in t.prerequisites.items()) or '0'}): {t.description}"
-        for t in TECHNOLOGIES.values()
-    ]
-
     return "\n".join(
         [
             f"You are an expert TI4-Lite v1 strategic & diplomatic agent ({num_players}p, first to {vp_to_win} VP wins, max {max_rounds} rounds).",
             "PHASES: Strategy->Action->Status->Agenda(after Mecatol Custodians: 6 Inf -> +1 VP).",
             f"Strategy: {'2 cards/player (4p)' if num_players == 4 else '1 card/player'}; unpicked +1 TG. Must exhaust all Strategy Cards before pass_turn.",
-            "ATOMIC TACTICAL FLOW: 1) `activate_system(system_id)` (1 Tactic Token; triggers Ceasefire/Flank Speed) -> 2) `move_ships(moves)` from unlocked `reachable_sources` respecting capacity & fleet_supply -> 3) Space Cannon & Space Combat -> 4) `commit_ground_forces(landings)` (1-planet neutral auto-lands!) -> 5) `produce_units(builds)` at Space Dock (auto-pays planets).",
-            "DIPLOMACY & BUDGET: Each turn gives up to 4 auxiliary calls (`inspect_system`, `send_message` max 3/window, `propose_transaction` max 1 completed/pair/turn). Transactions are binding (`TradeBundle`); target may accept, decline, or make 1 `counter_offer`. Promises in `non_binding_note` are non-binding.",
-            "CLOSED OPTIONS: Whenever Block 3 displays an OPTIONS table (`OPT_0..OPT_K`), call `choose_option(option_id)` with an exact ID from that table.",
-            "ANOMALIES: Supernova=blocked; Asteroid=needs antimass_deflectors; Nebula=stops move/+1 def/exit mv 1; Rift=+1 mv (1-3 loss). Wormholes a/b connect same type. Scoring Public Objectives requires controlling all Home planets.",
+            "TACTICAL FLOW: 1) activate_system -> 2) move_ships (respect capacity & fleet_supply) -> 3) Space Cannon/Combat -> 4) commit_ground_forces -> 5) produce_units at Space Dock.",
+            "DIPLOMACY: Up to 4 aux calls/turn (inspect_system, lookup_rule, send_message, propose_transaction). Trades are binding; non_binding_note promises are non-binding.",
+            "OPTIONS: When Block 3 shows LEGAL OPTIONS, call choose_option(option_id) with an exact listed ID.",
+            "ANOMALIES: Supernova=blocked; Asteroid=needs antimass_deflectors; Nebula=stops move/+1 def; Rift=+1 mv(1-3 loss). Scoring Public Obj requires controlling Home.",
             "UNITS: " + " | ".join(unit_lines),
             "STRATEGY CARDS: " + " | ".join(sc_lines),
-            "TECHS: " + " | ".join(tech_lines),
-            "WINNING STRATEGY: Expand early onto high-value planets, claim Mecatol Rex when you hold >=6 Influence, score Public & Secret Objectives every round, negotiate mutually beneficial trades/ceasefires, and guard your Home System.",
+            "TECHS: 4 colors (B/G/R/Y) + unit upgrades; use lookup_rule(tech_id) for exact prereqs/effects.",
+            "WINNING: Expand early, contest Mecatol (>=6 Inf), score Public & Secret Objectives every round, guard Home, and block the VP leader.",
         ]
     )
 
@@ -419,16 +413,14 @@ def _decision_call_guide(
         neutral_inv = [
             s["system_id"] for s in raw_act if s.get("can_carry_infantry") and s.get("unowned_planets", 0) > 0
         ]
-        inv_sys = [s["system_id"] for s in raw_act if s.get("can_carry_infantry")]
         dock_sys = [s["system_id"] for s in raw_act if s.get("has_friendly_dock")]
         act_sys = [s["system_id"] for s in raw_act]
         comps = legal_domain.get("component_actions", [])
         tx_partners = legal_domain.get("eligible_transaction_partners", [])
         can_pass = legal_domain.get("can_pass", False)
         lines = [
-            f"Unexhausted Strategy Cards: {unex} | Can pass_turn: {can_pass} | Auxiliary budget remaining: {aux_budget_remaining}",
-            f"Activatable systems (nearest first): {act_sys}",
-            f"  - Neutral-planet systems you can invade now: {neutral_inv} | All invasion-capable: {inv_sys} | Friendly Space Docks: {dock_sys}",
+            f"Unexhausted SCs: {unex} | Can pass: {can_pass} | Aux budget: {aux_budget_remaining}",
+            f"Quick targets — Neutral invadable: {neutral_inv} | Friendly Docks: {dock_sys}",
         ]
         if act_sys:
             lines.append('  -> Expand/attack/produce: activate_system({"system_id": "<choose_from_above>"})')
@@ -688,7 +680,7 @@ class ThreeBlockPromptBuilder:
             ]
             pinned_ids = {s["system_id"] for s in pinned_entries}
             other_entries = [s for s in all_act if s["system_id"] not in pinned_ids]
-            selected_act = other_entries[: max(0, 16 - len(pinned_entries))] + pinned_entries
+            selected_act = other_entries[: max(0, 12 - len(pinned_entries))] + pinned_entries
             compact_act: list[str] = []
             for s in selected_act:
                 tags = [f"d{s['distance_from_home']}", f"m{s['distance_to_mecatol']}"]
@@ -709,11 +701,15 @@ class ThreeBlockPromptBuilder:
             compact_domain = legal_dom
 
         compact_you = dict(view["you"])
+        compact_you.pop("scored_objectives", None)
         if compact_you.get("action_cards"):
-            compact_you["action_cards"] = [
-                {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:48]}
-                for ac in compact_you["action_cards"]
-            ]
+            if decision.kind in ("action_turn", "play_reactive", "vote_agenda", "combat_assign_hits"):
+                compact_you["action_cards"] = [
+                    {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:36]}
+                    for ac in compact_you["action_cards"]
+                ]
+            else:
+                compact_you["action_cards"] = [ac["id"] for ac in compact_you["action_cards"]]
         if compact_you.get("secret_objectives"):
             compact_you["secret_objectives"] = [
                 {"id": so["id"], "vp": so["vp"], "prog": so.get("progress", ""), "desc": so["description"]}

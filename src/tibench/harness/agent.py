@@ -102,12 +102,34 @@ class LLMAgent:
                 consecutive_errors += 1
                 self.metrics.illegal_attempts += 1
                 self.metrics.error_histogram["API_ERROR"] = self.metrics.error_histogram.get("API_ERROR", 0) + 1
-                retry_errors.append(
-                    ValidationErrorDetail(
-                        error="API_ERROR",
-                        detail=f"Adapter error ({type(exc).__name__}): {str(exc)[:180]}",
-                    )
+                api_err = ValidationErrorDetail(
+                    error="API_ERROR",
+                    detail=f"Adapter error ({type(exc).__name__}): {str(exc)[:180]}",
                 )
+                retry_errors.append(api_err)
+                if logger is not None:
+                    logger.write_llm_trace(
+                        {
+                            "decision_id": decision.decision_id,
+                            "decision_kind": decision.kind,
+                            "player_id": self.faction.value,
+                            "round": engine.state.round,
+                            "phase": engine.state.phase.value,
+                            "provider": self.adapter.provider,
+                            "model_id": self.adapter.model_id,
+                            "attempt": consecutive_errors,
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 0,
+                            "cost_usd": 0.0,
+                            "latency_ms": 0.0,
+                            "tool_name": None,
+                            "tool_args": {},
+                            "validation_error": api_err.model_dump(mode="json"),
+                            "fallback_used": False,
+                        }
+                    )
                 break
 
             cost_usd = compute_cost_usd(resp.model_id, resp.usage, provider=resp.provider)
