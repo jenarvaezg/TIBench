@@ -98,6 +98,7 @@ class HeuristicBot:
 
             def _bundle_value(bundle: dict) -> int:
                 val = int(bundle.get("trade_goods", 0)) + int(bundle.get("commodities", 0))
+                val += 3 * len(bundle.get("action_cards", []))
                 for note in bundle.get("promissory_notes", []):
                     # Support for the Throne is worth +1 VP — NEVER trade it away for 3 TG!
                     val += 99 if str(note).endswith(":support_for_the_throne") else 3
@@ -237,7 +238,7 @@ class HeuristicBot:
         tok_tot = pl.tactic_tokens + pl.strategy_tokens
         if "erect_a_monument" in unscored and 8 <= res_tot <= 11:
             return True
-        if "found_golden_age" in unscored and 16 <= res_tot <= 19:
+        if "found_a_golden_age" in unscored and 16 <= res_tot <= 19:
             return True
         if "lead_from_the_front" in unscored and tok_tot == 3:
             return True
@@ -644,7 +645,14 @@ class HeuristicBot:
         self, state: AuthoritativeState, pid: FactionId, system_id: str, inf_in_space: int
     ) -> CommitGroundForcesAction:
         sys = state.systems[system_id]
-        return CommitGroundForcesAction(landings=self._distribute_landings(sys.planets, pid, inf_in_space))
+        pl = state.players[pid]
+        can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        landable = [
+            p
+            for p in sys.planets
+            if not (p.planet_id == "mecatol_rex" and not state.custodians_claimed and not can_pay_cust)
+        ]
+        return CommitGroundForcesAction(landings=self._distribute_landings(landable, pid, inf_in_space))
 
     def _plan_home_production(self, state: AuthoritativeState, pid: FactionId) -> TacticalAction | None:
         # Find best unactivated system with our Space Dock
@@ -765,7 +773,8 @@ class HeuristicBot:
 
         if card == StrategyCardId.TECHNOLOGY:
             best_t = self._pick_best_tech(state, pid)
-            if best_t and (pid == FactionId.JOL_NAR or pl.strategy_tokens >= 1):
+            can_afford = pid == FactionId.JOL_NAR or (ready_resources(state, pid) + pl.trade_goods) >= 4
+            if best_t and pl.strategy_tokens >= 1 and can_afford:
                 return ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": best_t})
             return ResolveSecondaryAction(card_id=card, accept=False)
 

@@ -128,7 +128,6 @@ def build_player_view(
 
     me_planets = controlled_planets(state, faction)
     home_sid = FACTIONS[faction].home_system_id
-    home_pids = {p.planet_id for p in state.systems[home_sid].planets}
     trait_counts: dict[str, int] = {}
     tech_spec_cnt = 0
     for p in me_planets:
@@ -147,8 +146,11 @@ def build_player_view(
         else:
             tech_color_counts[tdef.color.value] = tech_color_counts.get(tdef.color.value, 0) + 1
 
+    all_home_pids = {
+        p.planet_id for s in state.systems.values() if s.kind == "home" for p in s.planets
+    }
     empire_summary = {
-        "non_home_planets": sum(1 for p in me_planets if p.planet_id not in home_pids),
+        "non_home_planets": sum(1 for p in me_planets if p.planet_id not in all_home_pids),
         "traits": trait_counts,
         "tech_colors": tech_color_counts,
         "unit_upgrades": upgrade_cnt,

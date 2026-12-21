@@ -283,6 +283,7 @@ class AuthoritativeState(BaseModel):
     players: dict[FactionId, PlayerState] = Field(default_factory=dict)
     strategy_card_trade_goods: dict[StrategyCardId, int] = Field(default_factory=dict)
     revealed_public_objectives: list[str] = Field(default_factory=list)
+    bonus_public_objectives: list[str] = Field(default_factory=list)
     stage_i_deck: list[str] = Field(default_factory=list)
     stage_ii_deck: list[str] = Field(default_factory=list)
     secret_objective_deck: list[str] = Field(default_factory=list)

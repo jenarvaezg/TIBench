@@ -28,8 +28,16 @@ CORE_RULES_ENTRIES: dict[str, str] = {
     ),
     "bombardment_planetary_shield": (
         "Before Ground Combat, Dreadnoughts and Flagships fire Bombardment against enemy ground forces on invaded planets. "
-        "PDS provides Planetary Shield blocking Bombardment (except War Sun / abilities that ignore Planetary Shield). "
-        "Plasma Scoring adds +1 die to Bombardment and Space Cannon."
+        "PDS provides Planetary Shield blocking Bombardment. Plasma Scoring adds +1 die to Bombardment and Space Cannon."
+    ),
+    "agenda_voting": (
+        "After Custodians is claimed, 2 Agendas are resolved each Status Phase. Players vote in clockwise order from left of Speaker "
+        "(Speaker votes last). Exhaust planets for their Influence as votes (Trade Goods cannot be spent directly on votes except via Bribery). "
+        "Imperial Rider prevents voting on that agenda and grants +1 VP if your predicted outcome wins."
+    ),
+    "tiebreakers": (
+        "If multiple players tie in VP at game end, tiebreakers are: (1) more scored objectives, (2) more controlled planets, "
+        "(3) more Trade Goods, (4) lowest Strategy Card initiative number."
     ),
     "space_cannon": (
         "PDS fires Space Cannon Defense at invading ground forces in its system. PDS II (and Xxcha Flagship) also fire "
@@ -119,6 +127,9 @@ def _build_index() -> list[tuple[str, str, str]]:
 _RULE_INDEX: list[tuple[str, str, str]] = _build_index()
 
 
+_STOPWORDS = frozenset({"to", "in", "on", "of", "by", "do", "is", "it", "or", "at", "as", "an", "be", "if", "no", "so", "up"})
+
+
 def lookup_rule(query: str, max_results: int = 3) -> dict[str, Any]:
     """Deterministic keyword & exact-ID lookup across TI4-Lite rules, factions, units, techs, and cards."""
     q_raw = query.strip().lower()
@@ -126,30 +137,36 @@ def lookup_rule(query: str, max_results: int = 3) -> dict[str, Any]:
         return {"query": query, "matches": [], "hint": "Provide a card/tech/faction/rule name, e.g. 'gravity_drive' or 'bombardment'."}
 
     q_norm = re.sub(r"[^a-z0-9_]+", "_", q_raw).strip("_")
-    tokens = [t for t in re.split(r"[^a-z0-9]+", q_raw) if len(t) >= 2]
+    tokens = [t for t in re.split(r"[^a-z0-9]+", q_raw) if len(t) >= 2 and t not in _STOPWORDS]
 
     scored: list[tuple[int, str, str, str]] = []
     for eid, cat, text in _RULE_INDEX:
         low_id = eid.lower()
         low_txt = text.lower()
+        id_words = set(re.split(r"[^a-z0-9]+", low_id))
+        txt_words = set(re.split(r"[^a-z0-9]+", low_txt))
         score = 0
         if q_norm == low_id or q_raw == low_id:
             score += 100
-        elif q_norm in low_id or low_id in q_norm:
+        elif q_norm in id_words or (len(q_norm) >= 4 and q_norm in low_id):
             score += 45
-        if q_raw in low_txt:
-            score += 25
+        if len(q_raw) >= 4 and q_raw in low_txt:
+            score += 20
         for tok in tokens:
-            if tok in low_id:
-                score += 15
-            elif tok in low_txt:
-                score += 5
+            if tok in id_words:
+                score += 20
+            elif len(tok) >= 4 and any(w.startswith(tok) for w in id_words):
+                score += 14
+            elif tok in txt_words:
+                score += 8
+            elif len(tok) >= 5 and any(w.startswith(tok) for w in txt_words):
+                score += 4
         if score > 0:
             scored.append((score, eid, cat, text))
 
     scored.sort(key=lambda x: (-x[0], x[1]))
     top = [
-        {"id": eid, "category": cat, "summary": text}
-        for _, eid, cat, text in scored[: max(1, min(5, max_results))]
+        {"id": eid, "category": cat, "summary": text[:280]}
+        for _, eid, cat, text in scored[: max(1, min(3, max_results))]
     ]
     return {"query": query, "matches": top}

@@ -347,10 +347,14 @@ def _decision_call_guide(
                 my_cm = int(legal_domain.get("your_commodities", 0))
                 p_tg = int(legal_domain.get("partner_trade_goods", 0))
                 p_cm = int(legal_domain.get("partner_commodities", 0))
-                ex_off = '{"commodities": 1}' if my_cm > 0 else ('{"trade_goods": 1}' if my_tg > 0 else "{}")
-                ex_req = '{"commodities": 1}' if p_cm > 0 else ('{"trade_goods": 1}' if p_tg > 0 else "{}")
+                if (my_cm > 0 or my_tg > 0) and (p_cm > 0 or p_tg > 0):
+                    ex_off = '{"commodities": 1}' if my_cm > 0 else '{"trade_goods": 1}'
+                    ex_req = '{"commodities": 1}' if p_cm > 0 else '{"trade_goods": 1}'
+                    ex_call = f'respond_transaction({{"decision": "counter_offer", "offer": {ex_off}, "request": {ex_req}}})'
+                else:
+                    ex_call = 'respond_transaction({"decision": "counter_offer", "offer": {...}, "request": {...}})'
                 lines.append(
-                    f'OR send 1 non-empty counter-offer via `respond_transaction({{"decision": "counter_offer", "offer": {ex_off}, "request": {ex_req}}})` '
+                    f"OR send 1 non-empty counter-offer via `{ex_call}` "
                     f"(MUST include `decision`, do NOT include `target_player`! Never request trade_goods if partner has 0TG; requesting commodities gives you TG!). Balances: "
                     f"you={my_tg}TG/{my_cm}Cm; {legal_domain.get('partner_faction')}={p_tg}TG/{p_cm}Cm; "
                     f"action_cards allowed={legal_domain.get('can_trade_action_cards', False)}."
@@ -388,6 +392,10 @@ def _decision_call_guide(
                 f"BALANCES: You({decision.player_id.value})={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
                 f"Partners: {p_bal} | Requesting commodities gives you TG (never ask 0TG partner for TG)."
             )
+            if leader and int(leader.get("vp", 0)) >= 7 and leader.get("faction") != decision.player_id.value:
+                lines.append(
+                    f"COALITION ALERT: {leader['faction']} is at {leader['vp']} VP (close to winning!) — coordinate rivals to block them!"
+                )
             if already_messaged:
                 lines.append(
                     f"Message sent! Now either {deal_hint}propose a non-empty `propose_transaction`, "
@@ -437,7 +445,7 @@ def _decision_call_guide(
         if tx_partners and aux_budget_remaining > 0:
             lines.append(
                 f'  -> Optional Diplomacy (partners: {tx_partners}, 1 budget): send_message({{"channel": "public", "content": "..."}}) '
-                'or propose_transaction({"target_player": "<partner>", "offer": {"commodities": 1}, "request": {"trade_goods": 1}})'
+                'or propose_transaction({"target_player": "<partner>", "offer": {...}, "request": {...}}) (check table_live TG/Cm!)'
             )
         if can_pass:
             lines.append("  -> Or pass_turn({}) to end your Action Phase.")
@@ -711,11 +719,17 @@ class ThreeBlockPromptBuilder:
                 entry["scored_by"] = scored_by
             compact_pub_objs.append(entry)
 
+        mec_p = state.systems["18_mecatol"].planets[0]
+        mec_status = (
+            "OPEN (Custodians: 6 inf+TG)"
+            if not state.custodians_claimed
+            else f"held by {mec_p.owner.value if mec_p.owner else 'unowned'}"
+        )
         dyn_payload: dict[str, Any] = {
             "round": state.round,
             "phase": state.phase.value,
             "speaker": state.speaker.value,
-            "custodians_claimed": state.custodians_claimed,
+            "mecatol": mec_status,
             "table_live": _format_live_table_standings(state),
             "you": compact_you,
             "public_objectives": compact_pub_objs,

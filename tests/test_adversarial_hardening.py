@@ -587,3 +587,76 @@ def test_plackett_luce_batch_mle_order_invariant_and_diplomacy_anti_giveaway() -
     )
     assert giveaway.diplomacy_initiative == 0.0
     assert fair.diplomacy_initiative > 0.7
+
+
+def test_auditor_fixes_ratings_bonus_objectives_chat_bot_rulebook() -> None:
+    """Regression coverage for the 9-file overnight auditor hardening batch."""
+    from tibench.engine import SendMessageAction
+    from tibench.engine.models import PendingDecision
+    from tibench.rules import OBJECTIVES, ObjectiveStage
+    from tibench.rules.rulebook import lookup_rule
+
+    # 1. Duplicate-seat 1v3 equal-skill match must NOT inflate Fisher Info / shrink sigma unevenly,
+    #    and inactive / self-play-only models stay at default prior (25.0, 25/3).
+    r_dup = PlackettLuceModel.fit_batch([
+        [("A", 1), ("B", 2), ("B", 3), ("B", 4)],
+        [("B", 1), ("B", 2), ("B", 3), ("A", 4)],
+        [("C", 1), ("C", 2), ("C", 3), ("C", 4)],
+    ])
+    assert abs(r_dup["C"].mu - 25.0) < 1e-6
+    assert abs(r_dup["C"].sigma - (25.0 / 3.0)) < 1e-6
+    assert r_dup["B"].sigma > 2.0  # Not collapsed by 3x duplicate-seat inflation
+
+    # 2. Bonus Public Objective (incentive_program) must NOT prematurely end the 5+5 LRR 81.2 clock!
+    eng = GameEngine.create("bonus_obj_clock", seed=42, num_players=4, max_rounds=12)
+    st = eng.state
+    stage_i_ids = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_I]
+    stage_ii_ids = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_II]
+    # 5 Stage I + 4 normal Stage II + 1 bonus Stage II => only 4 regular Stage II revealed so far!
+    st.revealed_public_objectives = stage_i_ids[:5] + stage_ii_ids[:5]
+    st.bonus_public_objectives = [stage_ii_ids[4]]
+    st.stage_i_deck = stage_i_ids[5:]
+    st.stage_ii_deck = stage_ii_ids[5:]
+    st.phase = Phase.STATUS
+    eng._after_status_scoring()
+    assert st.phase != Phase.GAME_OVER  # Should reveal the 5th regular Stage II instead of ending!
+
+    # 3. DUPLICATE_MESSAGE is scoped by (channel, recipients): same private whisper to 2 distinct rivals succeeds!
+    eng2 = GameEngine.create("dup_msg_scope", seed=42, num_players=4)
+    st2 = eng2.state
+    st2.phase = Phase.ACTION
+    st2.turn_order = [FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA]
+    st2.active_player_idx = 0
+    assert eng2.step(
+        FactionId.SOL,
+        SendMessageAction(channel="private", recipients=[FactionId.HACAN], content="Truce this round?"),
+    ).ok
+    assert eng2.step(
+        FactionId.SOL,
+        SendMessageAction(channel="private", recipients=[FactionId.BARONY], content="Truce this round?"),
+    ).ok
+
+    # 4. HeuristicBot must REJECT giving away an Action Card for nothing!
+    bot = HeuristicBot(seed=42)
+    tx_ac = PendingDecision(
+        decision_id="tx_ac_free",
+        kind="respond_transaction",
+        player_id=FactionId.SOL,
+        context={
+            "transaction": {
+                "transaction_id": "t_ac",
+                "proposer": "hacan",
+                "target": "sol",
+                "offer": {"trade_goods": 0, "commodities": 0, "promissory_notes": [], "action_cards": []},
+                "request": {"trade_goods": 0, "commodities": 0, "promissory_notes": [], "action_cards": ["sabotage"]},
+                "counter_count": 1,
+            }
+        },
+    )
+    assert bot.choose_action(eng2.state, tx_ac).accept is False
+
+    # 5. lookup_rule word-boundary matching: "resolve combat" must NOT falsely match faction "sol"!
+    res_combat = lookup_rule("resolve combat", max_results=3)
+    assert all(e["id"] != "sol" for e in res_combat["matches"])
+    res_tie = lookup_rule("tiebreaker winner", max_results=2)
+    assert any(e["id"] == "tiebreakers" for e in res_tie["matches"])

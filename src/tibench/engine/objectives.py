@@ -183,10 +183,12 @@ def objective_progress_str(
         return "NEED_HOME"
     if obj.spend_resources > 0:
         have = ready_resources(state, faction) + player.trade_goods
-        return f"{have}/{obj.spend_resources} res"
+        tot = sum(p.resources for p in controlled_planets(state, faction)) + player.trade_goods
+        return f"{have}/{obj.spend_resources} res(tot:{tot})"
     if obj.spend_influence > 0:
         have = ready_influence(state, faction) + player.trade_goods
-        return f"{have}/{obj.spend_influence} inf"
+        tot = sum(p.influence for p in controlled_planets(state, faction)) + player.trade_goods
+        return f"{have}/{obj.spend_influence} inf(tot:{tot})"
     if obj.spend_trade_goods > 0:
         return f"{player.trade_goods}/{obj.spend_trade_goods} TG"
     if obj.spend_tokens > 0:
@@ -200,11 +202,17 @@ def objective_progress_str(
     colored_counts = [tech_colors[c] for c in (TechColor.BLUE, TechColor.RED, TechColor.YELLOW, TechColor.GREEN)]
 
     if objective_id == "corner_the_market":
-        best = max(Counter(p.trait for p in planets if p.trait is not None).values(), default=0)
-        return f"{best}/4 same-trait"
+        tc = Counter(p.trait for p in planets if p.trait is not None)
+        if tc:
+            bt, bc = tc.most_common(1)[0]
+            return f"{bc}/4 {bt.value}"
+        return "0/4 same-trait"
     if objective_id == "unify_the_colonies":
-        best = max(Counter(p.trait for p in planets if p.trait is not None).values(), default=0)
-        return f"{best}/6 same-trait"
+        tc = Counter(p.trait for p in planets if p.trait is not None)
+        if tc:
+            bt, bc = tc.most_common(1)[0]
+            return f"{bc}/6 {bt.value}"
+        return "0/6 same-trait"
     if objective_id == "develop_weaponry":
         return f"{unit_upgrades}/2 upgrades"
     if objective_id == "revolutionize_warfare":

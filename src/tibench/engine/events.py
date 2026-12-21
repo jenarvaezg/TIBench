@@ -440,6 +440,8 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             state.stage_ii_deck.remove(oid)
         if oid not in state.revealed_public_objectives:
             state.revealed_public_objectives.append(oid)
+        if p.get("bonus") and oid not in state.bonus_public_objectives:
+            state.bonus_public_objectives.append(oid)
 
     elif etype == "OBJECTIVE_SCORED":
         faction = FactionId(p["faction"])

@@ -172,18 +172,28 @@ class PlackettLuceModel:
         if not all_models:
             return {}
 
-        models = sorted(all_models)
-        # Positive strength parameters gamma_i (centered around 1.0)
-        gamma: dict[str, float] = {m: 1.0 for m in models}
+        active_models = sorted({mid for m in filtered for mid, _ in m})
+        inactive_models = sorted(all_models - set(active_models))
+        out: dict[str, PlayerRating] = {}
+        for m in inactive_models:
+            out[m] = PlayerRating(
+                model_id=m,
+                mu=mu_center,
+                sigma=25.0 / 3.0,
+                matches=match_counts.get(m, 0),
+            )
+        if not active_models:
+            return out
+
+        # Positive strength parameters gamma_i (centered around 1.0) ONLY over active models
+        gamma: dict[str, float] = {m: 1.0 for m in active_models}
 
         for _ in range(max_iter):
-            wins_num: dict[str, float] = {m: prior_strength for m in models}
-            denom_acc: dict[str, float] = {m: prior_strength for m in models}
+            wins_num: dict[str, float] = {m: prior_strength for m in active_models}
+            denom_acc: dict[str, float] = {m: prior_strength for m in active_models}
 
             for m in filtered:
-                # Group by rank to handle ties cleanly
                 ranks_ordered = sorted({r for _, r in m})
-                # All rank groups except strictly worst rank contribute a win term
                 for rk in ranks_ordered[:-1]:
                     at_rk = [mid for mid, r in m if r == rk]
                     remaining = [mid for mid, r in m if r >= rk]
@@ -197,21 +207,20 @@ class PlackettLuceModel:
 
             max_diff = 0.0
             new_gamma: dict[str, float] = {}
-            for m in models:
-                g_new = wins_num[m] / max(denom_acc[m], 1e-12)
-                new_gamma[m] = g_new
-            # Normalize geometric mean to 1.0 so log-strengths stay centered at 0
-            mean_log = sum(math.log(max(g, 1e-12)) for g in new_gamma.values()) / len(models)
+            for m in active_models:
+                new_gamma[m] = wins_num[m] / max(denom_acc[m], 1e-12)
+            mean_log = sum(math.log(max(g, 1e-12)) for g in new_gamma.values()) / len(active_models)
             norm = math.exp(mean_log)
-            for m in models:
+            for m in active_models:
                 val = new_gamma[m] / norm
                 max_diff = max(max_diff, abs(val - gamma[m]))
                 gamma[m] = val
             if max_diff < tol:
                 break
 
-        # Compute diagonal Fisher information on log-strengths theta_i = log(gamma_i) for uncertainty sigma
-        fisher: dict[str, float] = {m: prior_strength for m in models}
+        # Compute diagonal Fisher information on log-strengths theta_m = log(gamma_m),
+        # aggregating total weight per UNIQUE model so duplicate seats cannot inflate Fisher info!
+        fisher: dict[str, float] = {m: prior_strength for m in active_models}
         for m in filtered:
             ranks_ordered = sorted({r for _, r in m})
             for rk in ranks_ordered[:-1]:
@@ -219,12 +228,15 @@ class PlackettLuceModel:
                 rem_sum = sum(gamma[x] for x in remaining)
                 if rem_sum <= 1e-12:
                     continue
+                weight_by_model: dict[str, float] = {}
                 for p in remaining:
-                    prob = gamma[p] / rem_sum
-                    fisher[p] += prob * (1.0 - prob)
+                    weight_by_model[p] = weight_by_model.get(p, 0.0) + gamma[p]
+                # If only 1 unique model remains, Fisher info is strictly 0 (prob_m = 1 -> 1*(1-1)=0)
+                for mid, w_m in weight_by_model.items():
+                    prob_m = w_m / rem_sum
+                    fisher[mid] += prob_m * (1.0 - prob_m)
 
-        out: dict[str, PlayerRating] = {}
-        for m in models:
+        for m in active_models:
             theta = math.log(max(gamma[m], 1e-12))
             se_theta = 1.0 / math.sqrt(max(fisher[m], 1e-6))
             out[m] = PlayerRating(

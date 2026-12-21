@@ -751,16 +751,19 @@ class GameEngine:
             valid_recips = [f for f in self.state.players if f != player_id]
 
         cleaned_content = action.content.strip()
-        # Reject duplicate identical messages sent by the same player in the same negotiation window
+        recip_sig = tuple(sorted(f.value for f in valid_recips))
+        # Reject duplicate identical messages sent to the SAME channel/recipients in this window
         if any(
             m.window_id == self.state.diplomacy_window_id
             and m.sender == player_id
+            and m.channel == action.channel
+            and tuple(sorted(f.value for f in m.recipients)) == recip_sig
             and m.content.strip().lower() == cleaned_content.lower()
             for m in self.state.diplomacy_messages[-12:]
         ):
             return self._fail(
                 "DUPLICATE_MESSAGE",
-                "You already sent this exact message in this negotiation window.",
+                "You already sent this exact message to the same recipient(s) in this negotiation window.",
                 hint="Either propose a binding deal or finish/proceed with your turn instead of repeating yourself.",
             )
 
@@ -778,18 +781,27 @@ class GameEngine:
         return self._ok()
 
     def _validate_bundle(
-        self, sender: FactionId, receiver: FactionId, bundle: TradeBundle, allow_action_cards: bool
+        self,
+        sender: FactionId,
+        receiver: FactionId,
+        bundle: TradeBundle,
+        allow_action_cards: bool,
+        *,
+        is_offer: bool = False,
     ) -> tuple[bool, str, str]:
         pl = self.state.players[sender]
         if bundle.trade_goods > pl.trade_goods:
-            extra = (
-                f" (they have {pl.commodities} commodities — request `commodities` to receive them as Trade Goods!)"
-                if pl.commodities > 0
-                else ""
-            )
+            if pl.commodities > 0:
+                extra = (
+                    f" (you have {pl.commodities} commodities — offer `commodities` instead!)"
+                    if is_offer
+                    else f" (they have {pl.commodities} commodities — request `commodities` to receive them as Trade Goods!)"
+                )
+            else:
+                extra = ""
             return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.trade_goods} trade goods{extra}."
         if bundle.commodities > pl.commodities:
-            extra = f" (they have {pl.trade_goods} trade goods)" if pl.trade_goods > 0 else ""
+            extra = f" ({'you' if is_offer else 'they'} have {pl.trade_goods} trade goods)" if pl.trade_goods > 0 else ""
             return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.commodities} commodities{extra}."
         if len(bundle.promissory_notes) > 1:
             return False, "PROMISSORY_LIMIT_EXCEEDED", "Official TI4 rule: max 1 promissory note per side per transaction."
@@ -851,10 +863,10 @@ class GameEngine:
             )
 
         allow_ac = FactionId.HACAN in (player_id, target)
-        ok_o, code_o, msg_o = self._validate_bundle(player_id, target, action.offer, allow_ac)
+        ok_o, code_o, msg_o = self._validate_bundle(player_id, target, action.offer, allow_ac, is_offer=True)
         if not ok_o:
             return self._fail(code_o, msg_o)
-        ok_r, code_r, msg_r = self._validate_bundle(target, player_id, action.request, allow_ac)
+        ok_r, code_r, msg_r = self._validate_bundle(target, player_id, action.request, allow_ac, is_offer=False)
         if not ok_r:
             return self._fail(code_r, msg_r)
 
@@ -903,10 +915,10 @@ class GameEngine:
                     hint="Specify non-empty offer/request, or respond with decision='accept' or 'decline'.",
                 )
             allow_ac = FactionId.HACAN in (player_id, tx.proposer)
-            ok_o, code_o, msg_o = self._validate_bundle(player_id, tx.proposer, offer_b, allow_ac)
+            ok_o, code_o, msg_o = self._validate_bundle(player_id, tx.proposer, offer_b, allow_ac, is_offer=True)
             if not ok_o:
                 return self._fail(code_o, msg_o)
-            ok_r, code_r, msg_r = self._validate_bundle(tx.proposer, player_id, req_b, allow_ac)
+            ok_r, code_r, msg_r = self._validate_bundle(tx.proposer, player_id, req_b, allow_ac, is_offer=False)
             if not ok_r:
                 return self._fail(code_r, msg_r)
             counter_tx = PendingTransaction(
@@ -3454,15 +3466,24 @@ class GameEngine:
             return
         st = self.state
 
-        stage_i_revealed = sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_I)
-        stage_ii_revealed = sum(1 for oid in st.revealed_public_objectives if OBJECTIVES[oid].stage == ObjectiveStage.STAGE_II)
+        bonus_set = set(st.bonus_public_objectives)
+        stage_i_revealed = sum(
+            1
+            for oid in st.revealed_public_objectives
+            if oid not in bonus_set and OBJECTIVES[oid].stage == ObjectiveStage.STAGE_I
+        )
+        stage_ii_revealed = sum(
+            1
+            for oid in st.revealed_public_objectives
+            if oid not in bonus_set and OBJECTIVES[oid].stage == ObjectiveStage.STAGE_II
+        )
         if stage_i_revealed < 5 and st.stage_i_deck:
             self._emit("OBJECTIVE_REVEALED", None, {"objective_id": st.stage_i_deck[0], "stage": "stage_i"})
         elif stage_ii_revealed < 5 and st.stage_ii_deck:
             self._emit("OBJECTIVE_REVEALED", None, {"objective_id": st.stage_ii_deck[0], "stage": "stage_ii"})
         else:
-            # Official TI4 rule (LRR 81.2): when all 5 Stage I and 5 Stage II objectives are already
-            # revealed and another objective would be revealed, the game ends IMMEDIATELY!
+            # Official TI4 rule (LRR 81.2): when all 5 Stage I and 5 Stage II Status-phase objectives
+            # are already revealed and another would be revealed, the game ends IMMEDIATELY!
             self._end_game("public_objectives_exhausted")
             return
 
@@ -3766,9 +3787,9 @@ class GameEngine:
 
         elif aid == "incentive_program":
             if winner_outcome == "for" and self.state.stage_i_deck:
-                self._emit("OBJECTIVE_REVEALED", None, {"objective_id": self.state.stage_i_deck[0], "stage": "stage_i"})
+                self._emit("OBJECTIVE_REVEALED", None, {"objective_id": self.state.stage_i_deck[0], "stage": "stage_i", "bonus": True})
             elif winner_outcome == "against" and self.state.stage_ii_deck:
-                self._emit("OBJECTIVE_REVEALED", None, {"objective_id": self.state.stage_ii_deck[0], "stage": "stage_ii"})
+                self._emit("OBJECTIVE_REVEALED", None, {"objective_id": self.state.stage_ii_deck[0], "stage": "stage_ii", "bonus": True})
 
         elif aid == "mutiny":
             delta = 1 if winner_outcome == "for" else -1
