@@ -72,7 +72,9 @@ def test_wormhole_adjacency_and_travel_ban() -> None:
         assert b in get_adjacent_systems(eng.state, a, include_wormholes=True)
         eng.state.active_laws.append(ActiveLaw(agenda_id="enforced_travel_ban", elected_outcome="for"))
         if hex_distance(eng.state.systems[a].coords, eng.state.systems[b].coords) > 1:
-            assert b not in get_adjacent_systems(eng.state, a, include_wormholes=True)
+            # Enforced Travel Ban only blocks wormholes for movement; other adjacency (neighbours, abilities) keeps them.
+            assert b not in get_adjacent_systems(eng.state, a, include_wormholes=True, for_movement=True)
+            assert b in get_adjacent_systems(eng.state, a, include_wormholes=True)
 
 
 def test_anomaly_movement_rules() -> None:

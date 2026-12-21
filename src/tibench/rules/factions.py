@@ -76,8 +76,8 @@ FACTIONS: dict[FactionId, FactionDef] = {
             UnitType.FIGHTER: 2,
         },
         starting_ground_units={
-            "arretze": {UnitType.INFANTRY: 2, UnitType.SPACE_DOCK: 1},
-            "hercant": {UnitType.INFANTRY: 1},
+            "arretze": {UnitType.INFANTRY: 1, UnitType.SPACE_DOCK: 1},
+            "hercant": {UnitType.INFANTRY: 2},
             "kamdorn": {UnitType.INFANTRY: 1},
         },
         flagship_name="Wrath of Kenara",

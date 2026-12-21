@@ -36,8 +36,10 @@ CORE_RULES_ENTRIES: dict[str, str] = {
         "Imperial Rider prevents voting on that agenda and grants +1 VP if your predicted outcome wins."
     ),
     "tiebreakers": (
-        "If multiple players tie in VP at game end, tiebreakers are: (1) more scored objectives, (2) more controlled planets, "
-        "(3) more Trade Goods, (4) lowest Strategy Card initiative number."
+        "When the game ends without anyone reaching the VP goal (round limit or public objectives exhausted), players are ranked by "
+        "VP, then (1) more scored objectives, (2) more controlled planets, (3) more Trade Goods, (4) initiative order "
+        "(lowest Strategy Card number held; if none, clockwise from the Speaker). If several players reach the VP goal "
+        "simultaneously, the one earliest in initiative order wins."
     ),
     "space_cannon": (
         "PDS fires Space Cannon Defense at invading ground forces in its system. PDS II (and Xxcha Flagship) also fire "

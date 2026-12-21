@@ -108,7 +108,7 @@ class HeuristicBot:
 
             offer_val = _bundle_value(tx["offer"])
             req_val = _bundle_value(tx["request"])
-            if offer_val >= req_val:
+            if offer_val >= req_val and decision.context.get("can_accept", True):
                 note = str(tx.get("non_binding_note") or "").lower()
                 if any(w in note for w in ("truce", "peace", "non-aggression")):
                     self._truce_partners.setdefault(state.round, set()).add(FactionId(tx["proposer"]))
@@ -141,7 +141,9 @@ class HeuristicBot:
 
         if kind == "negotiation_window":
             # Propose mutually beneficial equal commodity wash when available!
-            if pl.commodities > 0:
+            from tibench.engine.state_machine import MAX_PROPOSALS_PER_WINDOW
+
+            if pl.commodities > 0 and state.proposal_counts_window.get(pid, 0) < MAX_PROPOSALS_PER_WINDOW:
                 done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
                 partners = [f for f in state.players if f != pid] if pid == FactionId.HACAN else get_neighbors(state, pid)
                 for other in partners:
@@ -376,8 +378,13 @@ class HeuristicBot:
                 f.value for f in state.players if f != state.speaker
             )
         elif card == StrategyCardId.LEADERSHIP:
-            params["add_tactic"] = 2
-            params["add_strategy"] = 1
+            # Respect the 16 command-token limit (pools + board): only ask for the tokens that fit.
+            me_pl = state.players[pid]
+            on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
+            room = max(0, 16 - (me_pl.tactic_tokens + me_pl.fleet_tokens + me_pl.strategy_tokens) - on_board)
+            gain = min(3, room)
+            params["add_tactic"] = min(2, gain)
+            params["add_strategy"] = min(1, gain - params["add_tactic"])
         elif card == StrategyCardId.CONSTRUCTION:
             mine = controlled_planets(state, pid)
             if mine:
@@ -468,7 +475,7 @@ class HeuristicBot:
                     spec = get_unit_spec(utype, pid, techs)
                     ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
                     if not ok and "gravity_drive" in techs and not gravity_used:
-                        ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move + 1)
+                        ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move, bonus=1)
                         if ok_gd:
                             ok = True
                             cnt = 1
@@ -597,7 +604,7 @@ class HeuristicBot:
                 spec = get_unit_spec(utype, pid, techs)
                 ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
                 if not ok and "gravity_drive" in techs and not gravity_used:
-                    ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move + 1)
+                    ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move, bonus=1)
                     if ok_gd:
                         ok = True
                         cnt = 1

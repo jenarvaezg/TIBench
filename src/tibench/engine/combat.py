@@ -40,16 +40,21 @@ def roll_space_combat_side(
     is_defender: bool,
     morale_boost: bool = False,
     barony_reroll: bool = False,
-    hacan_flagship_bonus: bool = False,
+    hacan_flagship_bonus: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Roll combat dice for all ships of `faction` in `system_id`."""
+    """Roll combat dice for all ships of `faction` in `system_id`.
+
+    `hacan_flagship_bonus` is the Wrath of Kenara trade-good budget: after a Hacan die misses, if +1 would
+    turn it into a hit, 1 TG of the budget is spent to apply +1 to that die (SPEC: +1 per roll, 1 TG each).
+    Rolls improved this way carry `"kenara": true` (the caller deducts 1 TG per such roll)."""
     fleet = state.systems[system_id].space_units.get(faction)
     if fleet is None:
         return [], 0
     techs = set(state.players[faction].technologies)
     mod = combat_roll_modifier(state, faction, system_id, is_defender, morale_boost, is_space=True)
-    if hacan_flagship_bonus and faction == FactionId.HACAN and fleet.count(UnitType.FLAGSHIP) > 0:
-        mod += 1
+    kenara_budget = (
+        int(hacan_flagship_bonus) if faction == FactionId.HACAN and fleet.count(UnitType.FLAGSHIP) > 0 else 0
+    )
 
     rolls: list[dict[str, Any]] = []
     hits = 0
@@ -73,6 +78,11 @@ def roll_space_combat_side(
                 r = rng.randint(1, 10)
                 hit = (r + unit_mod) >= spec.combat
                 rerolled = True
+            kenara = False
+            if not hit and kenara_budget > 0 and (r + unit_mod + 1) >= spec.combat:
+                hit = True
+                kenara = True
+                kenara_budget -= 1
             extra_hits = 0
             # Jol-Nar Flagship J.N.S. Hylarim: natural 9 or 10 produces 2 additional hits
             if faction == FactionId.JOL_NAR and utype == UnitType.FLAGSHIP and r >= 9:
@@ -88,6 +98,7 @@ def roll_space_combat_side(
                     "hit": hit,
                     "extra_hits": extra_hits,
                     "rerolled": rerolled,
+                    **({"kenara": True} if kenara else {}),
                 }
             )
     return rolls, hits
@@ -226,8 +237,14 @@ def roll_bombardment(
     attacker: FactionId,
     system_id: str,
     planet_id: str,
+    units: dict[UnitType, int] | None = None,
+    plasma_die: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Roll Bombardment dice against `planet_id` if no Planetary Shield blocks it."""
+    """Roll Bombardment dice against `planet_id` if no Planetary Shield blocks it.
+
+    LRR 15.1: each unit bombards only one planet. `units` restricts the bombarding units to the ones
+    allocated to this planet (default: the whole fleet); `plasma_die` adds Plasma Scoring's extra die
+    (granted once per bombardment, to one planet)."""
     sys = state.systems[system_id]
     planet = sys.get_planet(planet_id)
     if planet is None or planet.unit_count(UnitType.INFANTRY) <= 0:
@@ -241,7 +258,8 @@ def roll_bombardment(
         return [], 0
     techs = set(state.players[attacker].technologies)
     dice_specs: list[tuple[UnitType, int, int]] = []
-    for utype, count in sorted(fleet.units.items(), key=lambda kv: kv[0].value):
+    pool = fleet.units if units is None else {u: min(c, fleet.count(u)) for u, c in units.items()}
+    for utype, count in sorted(pool.items(), key=lambda kv: kv[0].value):
         if count <= 0:
             continue
         spec = get_unit_spec(utype, attacker, techs)
@@ -250,7 +268,7 @@ def roll_bombardment(
 
     if not dice_specs:
         return [], 0
-    if "plasma_scoring" in techs:
+    if "plasma_scoring" in techs and plasma_die:
         best_val = min(v for _, v, _ in dice_specs)
         dice_specs.append((UnitType.DREADNOUGHT, best_val, 1))
 
@@ -480,7 +498,7 @@ def get_valid_retreat_systems(
     """Return adjacent systems eligible for retreat (friendly presence unless Skilled Retreat)."""
     techs = set(state.players[faction].technologies)
     valid: list[str] = []
-    for adj_id in get_adjacent_systems(state, system_id, include_wormholes=True):
+    for adj_id in get_adjacent_systems(state, system_id, include_wormholes=True, for_movement=True):
         sys = state.systems[adj_id]
         if sys.anomaly == AnomalyType.SUPERNOVA:
             continue
@@ -499,3 +517,35 @@ def get_valid_retreat_systems(
         if has_friendly_presence:
             valid.append(adj_id)
     return valid
+
+
+def allocate_bombardment(
+    state: AuthoritativeState, attacker: FactionId, system_id: str, planet_ids: list[str]
+) -> dict[str, dict[UnitType, int]]:
+    """LRR 15.1: each bombarding unit fires at ONE planet. Deterministic allocation (TI4-Lite has no
+    interactive bombardment step): bombardment-capable units, best bombardment value first, are dealt
+    round-robin over the bombardable planets (enemy infantry, no Planetary Shield) in landing order."""
+    sys = state.systems[system_id]
+    fleet = sys.space_units.get(attacker)
+    targets = []
+    for pid in planet_ids:
+        p = sys.get_planet(pid)
+        if p is None or p.owner in (None, attacker) or p.unit_count(UnitType.INFANTRY) <= 0:
+            continue
+        if p.unit_count(UnitType.PDS) > 0 or pid in targets:
+            continue
+        targets.append(pid)
+    alloc: dict[str, dict[UnitType, int]] = {pid: {} for pid in targets}
+    if fleet is None or not targets:
+        return alloc
+    techs = set(state.players[attacker].technologies)
+    units: list[tuple[int, str, UnitType]] = []
+    for utype, cnt in fleet.units.items():
+        spec = get_unit_spec(utype, attacker, techs)
+        if cnt > 0 and spec.bombardment_value is not None and spec.bombardment_dice > 0:
+            units.extend((spec.bombardment_value, utype.value, utype) for _ in range(cnt))
+    units.sort(key=lambda x: (x[0], x[1]))
+    for i, (_, _, utype) in enumerate(units):
+        pid = targets[i % len(targets)]
+        alloc[pid][utype] = alloc[pid].get(utype, 0) + 1
+    return alloc

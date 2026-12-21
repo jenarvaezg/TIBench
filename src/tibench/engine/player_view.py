@@ -13,10 +13,10 @@ from tibench.engine.objectives import (
     ready_influence,
     ready_resources,
 )
-from tibench.rules.cards import ACTION_CARDS, OBJECTIVES
+from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
 from tibench.rules.techs import TECHNOLOGIES
-from tibench.rules.types import FactionId, ObjectiveStage, TechColor
+from tibench.rules.types import FactionId, ObjectiveStage, Phase, StrategyCardId, TechColor
 
 
 def build_player_view(
@@ -207,6 +207,16 @@ def build_player_view(
         "players_public": players_public,
         "board": board,
     }
+    # Politics primary is resolved in a single step (TI4-Lite), so the holder of an unexhausted Politics card sees the
+    # two agendas it would look at (LRR 66.2) before choosing `agenda_order`. Private to that player only.
+    if (
+        state.phase == Phase.ACTION
+        and StrategyCardId.POLITICS in me.strategy_cards
+        and StrategyCardId.POLITICS not in me.exhausted_strategy_cards
+    ):
+        view["you"]["politics_agenda_preview"] = [
+            {"id": aid, "name": AGENDAS[aid].name} for aid in state.agenda_deck[:2] if aid in AGENDAS
+        ]
     if decision is not None:
         view["decision"] = decision.model_dump(mode="json")
     return view

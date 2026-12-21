@@ -16,8 +16,8 @@ from tibench.engine.objectives import (
     available_tech_specialties,
     can_score_objective,
     controlled_planets,
-    ready_influence,
     ready_resources,
+    select_planets_for_spend,
     tech_research_payment,
 )
 from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
@@ -59,7 +59,9 @@ def compute_reachable_sources(
     fleet_room = max(0, fleet_limit - existing_nf)
 
     sources: list[dict[str, Any]] = []
-    for sid in sorted(state.systems.keys()):
+    # Every legal move includes >=1 non-fighter ship (fighters/infantry need a carrying ship's capacity), so with
+    # no fleet-supply room at the target no move is legal: expose no sources (the move step is auto-skipped).
+    for sid in sorted(state.systems.keys()) if fleet_room > 0 else []:
         if sid == target_system:
             continue
         sys = state.systems[sid]
@@ -75,11 +77,10 @@ def compute_reachable_sources(
             if utype not in NON_FIGHTER_SHIPS or cnt <= 0:
                 continue
             spec = get_unit_spec(utype, faction, techs)
-            base_mv = spec.move + move_bonus
-            ok, rifts = can_ship_reach(state, faction, sid, target_system, base_mv)
+            ok, rifts = can_ship_reach(state, faction, sid, target_system, spec.move, bonus=move_bonus)
             needs_gd = False
             if not ok and has_gd:
-                ok_gd, rifts_gd = can_ship_reach(state, faction, sid, target_system, base_mv + 1)
+                ok_gd, rifts_gd = can_ship_reach(state, faction, sid, target_system, spec.move, bonus=move_bonus + 1)
                 if ok_gd:
                     ok = True
                     rifts = rifts_gd
@@ -139,7 +140,18 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
         has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets)
         reach_base = compute_reachable_sources(state, faction, sid, flank_speed=False)
         reach = compute_reachable_sources(state, faction, sid, flank_speed=True) if flank_possible else reach_base
-        if not has_dock and not reach["reachable_sources"]:
+        # A fleet already in this system carrying infantry can invade a planet here without moving.
+        own_fl = sys.space_units.get(faction)
+        can_invade_in_place = bool(
+            own_fl is not None
+            and own_fl.count(UnitType.INFANTRY) > 0
+            and own_fl.total_non_fighter_ships() > 0
+            and not any(f != faction and fl.total_ships() > 0 for f, fl in sys.space_units.items())
+            and any(
+                p.owner != faction and p.planet_id in landable_planet_ids(state, faction, sid) for p in sys.planets
+            )
+        )
+        if not has_dock and not reach["reachable_sources"] and not can_invade_in_place:
             continue
         needs_flank = bool(flank_possible and not reach_base["reachable_sources"] and reach["reachable_sources"])
         enemy_ships = sum(
@@ -200,6 +212,7 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
             "distance_to_mecatol": hex_distance(sys.coords, (0, 0)),
             "unowned_planets": unowned_cnt,
             "has_friendly_dock": has_dock,
+            "can_invade_in_place": can_invade_in_place,
             "reachable_source_count": len(reach["reachable_sources"]),
             "max_reachable_capacity": max_cap,
             "can_carry_infantry": can_carry_inf,
@@ -290,6 +303,8 @@ def compute_production_domain(
     existing_fl = sys.space_units.get(faction)
     existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
     fleet_room = max(0, _fleet_supply_limit(state, faction) - existing_nf)
+    # LRR 14: a blockaded Space Dock (enemy ships in its system, none of yours) cannot produce ships.
+    blockaded = any(f != faction and fl.total_ships() > 0 for f, fl in sys.space_units.items())
 
     remaining_plastic: dict[str, int | str] = {}
     for utype, spec in BASE_UNIT_SPECS.items():
@@ -308,6 +323,8 @@ def compute_production_domain(
         "total_budget": ready_resources(state, faction) + pl.trade_goods,
         "sarween_tools_discount": 1 if "sarween_tools" in techs else 0,
         "remaining_fleet_supply_room": fleet_room,
+        "blockaded": blockaded,
+        "can_produce_ships": not blockaded,
         "remaining_fighter_capacity": remaining_fighter_capacity(state, faction, system_id),
         "capacity_note": (
             "Fighters are placed in space and need capacity (3 per Space Dock here + ship capacity); "
@@ -315,6 +332,23 @@ def compute_production_domain(
         ),
         "remaining_plastic": remaining_plastic,
     }
+
+
+def can_afford_custodians(state: AuthoritativeState, faction: FactionId) -> bool:
+    """Can `faction` pay the 6 influence required to claim the Custodians token right now?"""
+    return select_planets_for_spend(state, faction, 6, "influence") is not None
+
+
+def landable_planet_ids(state: AuthoritativeState, faction: FactionId, system_id: str) -> list[str]:
+    """Planets of `system_id` that `faction` may commit ground forces to (Mecatol Rex is excluded while the
+    Custodians token is unclaimed and the 6-influence cost cannot be paid)."""
+    sys = state.systems[system_id]
+    out: list[str] = []
+    for p in sys.planets:
+        if p.planet_id == "mecatol_rex" and not state.custodians_claimed and not can_afford_custodians(state, faction):
+            continue
+        out.append(p.planet_id)
+    return out
 
 
 def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -> dict[str, Any]:
@@ -332,6 +366,14 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             "available_cards": avail,
             "disgraced_card": disgraced.value if disgraced else None,
             "trade_goods_on_cards": {c: state.strategy_card_trade_goods.get(StrategyCardId(c), 0) for c in avail},
+        }
+
+    if kind == "discard_action_cards":
+        return {
+            "kind": kind,
+            "hand": list(decision.context.get("hand", [])),
+            "excess": int(decision.context.get("excess", 0)),
+            "discard_choices": sorted(set(decision.context.get("hand", []))),
         }
 
     if kind == "play_reactive":
@@ -358,6 +400,8 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             "partner_commodities": prop_pl.commodities,
             "can_trade_action_cards": FactionId.HACAN in (pid, proposer_id),
             "can_counter_offer": int(tx.get("counter_count", 0)) < 1,
+            "can_accept": bool(decision.context.get("can_accept", True)),
+            "proposals_remaining_in_window": max(0, 3 - state.proposal_counts_window.get(pid, 0)),
         }
 
     if kind == "negotiation_window":
@@ -392,6 +436,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             "vp_leader": {"faction": vp_leader.faction.value, "vp": vp_leader.vp},
             "eligible_transaction_partners": partners_info,
             "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
+            "proposals_remaining_in_window": max(0, 3 - state.proposal_counts_window.get(pid, 0)),
         }
 
     if kind == "action_turn":
@@ -454,6 +499,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             "component_actions": comp_actions,
             "eligible_transaction_partners": tx_partners,
             "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
+            "proposals_remaining_in_window": max(0, 3 - state.proposal_counts_window.get(pid, 0)),
         }
 
     if kind == "move_ships":
@@ -473,11 +519,13 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         sys = state.systems[sid]
         fl = sys.space_units.get(pid)
         inf_space = fl.count(UnitType.INFANTRY) if fl else 0
-        can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        can_pay_cust = can_afford_custodians(state, pid)
+        landable = set(landable_planet_ids(state, pid, sid))
         return {
             "kind": kind,
             "system_id": sid,
             "infantry_in_space": inf_space,
+            "landable_planets": [p.planet_id for p in sys.planets if p.planet_id in landable],
             "planets": [
                 {
                     "planet_id": p.planet_id,
@@ -488,6 +536,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                     "defending_pds": p.unit_count(UnitType.PDS),
                     "requires_custodians_6_inf": p.planet_id == "mecatol_rex" and not state.custodians_claimed,
                     "can_afford_custodians": can_pay_cust,
+                    "landable": p.planet_id in landable,
                 }
                 for p in sys.planets
             ],
@@ -557,6 +606,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                 if not p.exhausted and p.influence > 0
             ],
             "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
+            "proposals_remaining_in_window": max(0, 3 - state.proposal_counts_window.get(pid, 0)),
         }
 
     return {"kind": kind, **decision.context}

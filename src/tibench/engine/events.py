@@ -89,6 +89,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.transactions_this_turn.clear()
         state.diplomacy_window_id = f"r{state.round}_{state.phase.value}_{event.seq}"
         state.message_counts_window.clear()
+        state.proposal_counts_window.clear()
 
     elif etype == "STRATEGY_CARD_PICKED":
         faction = FactionId(p["faction"])
@@ -482,6 +483,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.transactions_this_turn.clear()
         state.diplomacy_window_id = f"r{state.round}_turn_{event.seq}"
         state.message_counts_window.clear()
+        state.proposal_counts_window.clear()
 
     elif etype == "SECONDARY_QUEUE_SET":
         state.secondary_queue = list(p["queue"])
@@ -492,6 +494,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         if p.get("reset_window_id"):
             state.diplomacy_window_id = str(p["reset_window_id"])
             state.message_counts_window = {}
+            state.proposal_counts_window = {}
 
     elif etype == "SECONDARY_RESOLVED":
         faction = FactionId(p["faction"])
@@ -537,6 +540,8 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
 
     elif etype == "TRANSACTION_PROPOSED":
         state.pending_transaction = PendingTransaction.model_validate(p["transaction"])
+        proposer = state.pending_transaction.proposer
+        state.proposal_counts_window[proposer] = state.proposal_counts_window.get(proposer, 0) + 1
 
     elif etype == "TRANSACTION_COUNTERED":
         state.pending_transaction = PendingTransaction.model_validate(p["transaction"])
@@ -566,6 +571,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.agenda_when_revealed_checked = p.get("when_revealed_checked", False)
         state.agenda_political_secrets = [FactionId(f) for f in p.get("political_secrets", [])]
         state.agenda_bribery_checked = False
+        state.agenda_riders_checked = False
         state.agenda_vote_queue = [FactionId(f) for f in p["vote_queue"]]
         state.agenda_votes = {}
         state.agenda_player_votes = {}
@@ -573,12 +579,15 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.transactions_this_turn.clear()
         state.diplomacy_window_id = f"r{state.round}_agenda_{aid}_{event.seq}"
         state.message_counts_window.clear()
+        state.proposal_counts_window.clear()
 
     elif etype == "AGENDA_STATE_UPDATED":
         if "when_revealed_checked" in p:
             state.agenda_when_revealed_checked = p["when_revealed_checked"]
         if "bribery_checked" in p:
             state.agenda_bribery_checked = p["bribery_checked"]
+        if "riders_checked" in p:
+            state.agenda_riders_checked = p["riders_checked"]
         if "political_secret_target" in p:
             tf = FactionId(p["political_secret_target"])
             if tf not in state.agenda_political_secrets:
@@ -611,7 +620,10 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             state.agenda_player_votes[faction] = (out, v)
 
     elif etype == "AGENDA_RIDER_ADDED":
-        state.agenda_riders[FactionId(p["faction"])] = p["outcome"]
+        rider_f = FactionId(p["faction"])
+        state.agenda_riders[rider_f] = p["outcome"]
+        if p.get("forfeit_vote"):
+            state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != rider_f]
 
     elif etype == "AGENDA_BRIBERY_ADDED":
         faction = FactionId(p["faction"])

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from tibench.rules.types import (
     AnomalyType,
@@ -18,6 +19,21 @@ from tibench.rules.types import (
     UnitType,
     WormholeType,
 )
+
+MAX_NOTE_CHARS = 400  # Same budget as diplomacy messages
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def sanitize_player_text(text: str | None) -> str | None:
+    """Engine-boundary sanitiser for player-authored free text (messages, deal notes).
+
+    Control characters (incl. CR/LF/TAB and Unicode line/paragraph separators) are replaced by a single
+    space and runs of whitespace are collapsed, so player text can never span several lines of a prompt
+    or forge log/harness lines.
+    """
+    if text is None:
+        return None
+    return " ".join(_CONTROL_RE.sub(" ", text).split())
 
 
 class SpaceFleet(BaseModel):
@@ -126,7 +142,10 @@ class PendingTransaction(BaseModel):
     target: FactionId
     offer: TradeBundle
     request: TradeBundle
-    non_binding_note: str | None = None
+    non_binding_note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
+    # "model" = text authored by the player/model; "harness_template" = canned text attached by the
+    # harness' quick-deal options (excluded from promise auditing).
+    note_origin: Literal["model", "harness_template"] = "model"
     counter_count: int = 0  # Max 1 counter-offer per negotiation (anti-loop)
 
 
@@ -200,8 +219,8 @@ class CombatContext(BaseModel):
     defender_morale_boost: bool = False
     attacker_barony_reroll: bool = False
     defender_barony_reroll: bool = False
-    attacker_hacan_flagship_bonus: bool = False
-    defender_hacan_flagship_bonus: bool = False
+    attacker_hacan_flagship_bonus: int = 0  # Wrath of Kenara TG budget for this round (1 TG per +1 die)
+    defender_hacan_flagship_bonus: int = 0
     sustained_this_round: dict[FactionId, list[UnitType]] = Field(default_factory=dict)
     # Last combat round whose end-of-round repairs (Duranium Armor / Barony flagship) were applied.
     repairs_done_round: int = 0
@@ -266,6 +285,7 @@ class PendingDecision(BaseModel):
         "score_objective",
         "redistribute_tokens",
         "vote_agenda",
+        "discard_action_cards",
     ]
     player_id: FactionId
     context: dict[str, Any] = Field(default_factory=dict)
@@ -307,6 +327,7 @@ class AuthoritativeState(BaseModel):
     agenda_when_revealed_checked: bool = False
     agenda_political_secrets: list[FactionId] = Field(default_factory=list)
     agenda_bribery_checked: bool = False
+    agenda_riders_checked: bool = False
     agenda_vote_queue: list[FactionId] = Field(default_factory=list)
     agenda_votes: dict[str, int] = Field(default_factory=dict)
     agenda_player_votes: dict[FactionId, tuple[str, int]] = Field(default_factory=dict)
@@ -321,6 +342,7 @@ class AuthoritativeState(BaseModel):
     negotiation_context: dict[str, Any] = Field(default_factory=dict)
     diplomacy_window_id: str = "r1_strategy"
     message_counts_window: dict[FactionId, int] = Field(default_factory=dict)
+    proposal_counts_window: dict[FactionId, int] = Field(default_factory=dict)
     diplomacy_messages: list[DiplomacyMessage] = Field(default_factory=list)
     winner: FactionId | None = None
     final_rankings: list[FactionId] = Field(default_factory=list)
@@ -348,12 +370,23 @@ class AuthoritativeState(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _canonical_order(d: dict[Any, int]) -> dict[Any, int]:
+    """Sort a count dict by key so an action's outcome never depends on dict insertion order (an action
+    re-read from a canonical-JSON log must replay to the same dice, e.g. gravity-rift roll order)."""
+    return {k: d[k] for k in sorted(d, key=str)}
+
+
 class UnitMove(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     from_system: str
     units: dict[UnitType, int]
     pickup_infantry: dict[str, int] = Field(default_factory=dict)  # planet_id -> count
+
+    @field_validator("units", "pickup_infantry")
+    @classmethod
+    def _canonical(cls, v: dict[Any, int]) -> dict[Any, int]:
+        return _canonical_order(v)
 
 
 class Landing(BaseModel):
@@ -368,6 +401,11 @@ class UnitBuild(BaseModel):
 
     planet_id: str  # Planet with Space Dock
     units: dict[UnitType, int]
+
+    @field_validator("units")
+    @classmethod
+    def _canonical(cls, v: dict[Any, int]) -> dict[Any, int]:
+        return _canonical_order(v)
 
 
 class SelectStrategyCardAction(BaseModel):
@@ -440,6 +478,15 @@ class ComponentAction(BaseModel):
     action_type: Literal["component_action"] = "component_action"
     component_id: str  # "orbital_drop" or a COMPONENT_ACTION Action Card id
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class DiscardActionCardsAction(BaseModel):
+    """Discard action cards down to the hand limit of 7 (LRR 2.6: the owner chooses which)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: Literal["discard_action_cards"] = "discard_action_cards"
+    card_ids: list[str] = Field(min_length=1)
 
 
 class PlayReactiveAction(BaseModel):
@@ -519,7 +566,14 @@ class ProposeTransactionAction(BaseModel):
     target_player: FactionId
     offer: TradeBundle = Field(default_factory=TradeBundle)
     request: TradeBundle = Field(default_factory=TradeBundle)
-    non_binding_note: str | None = None
+    non_binding_note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
+    note_origin: Literal["model", "harness_template"] = "model"
+
+    @field_validator("non_binding_note")
+    @classmethod
+    def _clean_note(cls, v: str | None) -> str | None:
+        v = sanitize_player_text(v)
+        return v or None
 
 
 class RespondTransactionAction(BaseModel):
@@ -531,7 +585,14 @@ class RespondTransactionAction(BaseModel):
     counter_offer: bool = False
     offer: TradeBundle | None = None      # Responder's offered bundle when counter_offer=True
     request: TradeBundle | None = None    # Responder's requested bundle when counter_offer=True
-    non_binding_note: str | None = None
+    non_binding_note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
+    note_origin: Literal["model", "harness_template"] = "model"
+
+    @field_validator("non_binding_note")
+    @classmethod
+    def _clean_note(cls, v: str | None) -> str | None:
+        v = sanitize_player_text(v)
+        return v or None
 
 
 class SendMessageAction(BaseModel):
@@ -541,6 +602,14 @@ class SendMessageAction(BaseModel):
     channel: Literal["public", "private"] = "public"
     recipients: list[FactionId] = Field(default_factory=list)
     content: str = Field(min_length=1, max_length=400)
+
+    @field_validator("content")
+    @classmethod
+    def _clean_content(cls, v: str) -> str:
+        cleaned = sanitize_player_text(v) or ""
+        if not cleaned:
+            raise ValueError("message content is empty after removing control characters/whitespace")
+        return cleaned
 
 
 class EndNegotiationAction(BaseModel):
@@ -574,7 +643,8 @@ ActionCommand = Annotated[
     | RespondTransactionAction
     | SendMessageAction
     | EndNegotiationAction
-    | PassTurnAction,
+    | PassTurnAction
+    | DiscardActionCardsAction,
     Field(discriminator="action_type"),
 ]
 
@@ -583,6 +653,20 @@ class ValidationErrorDetail(BaseModel):
     error: str
     detail: str
     hint: str | None = None
+
+
+def compute_event_chain_hash(prev_chain_hash: str, record: dict[str, Any]) -> str:
+    """Hash-chain link over a full event envelope (schema 2.0 `.jsonl` logs).
+
+    ``sha256(prev_chain_hash + canonical_json(record without chain_hash))``; the chain is seeded with the
+    header's ``initial_state_hash``. Unlike ``state_hash`` (state only), it also covers dice payloads,
+    actors and every other envelope field, so no logged event can be rewritten without breaking the chain.
+    ``record`` is the JSON form of the envelope (``model_dump(mode="json")`` or a parsed log line).
+    """
+    body = {k: v for k, v in record.items() if k != "chain_hash"}
+    # JSON round trip first: non-str dict keys / tuples get the exact form they have in the log file.
+    canonical = json.dumps(json.loads(json.dumps(body)), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256((prev_chain_hash + canonical).encode("utf-8")).hexdigest()
 
 
 class EventEnvelope(BaseModel):
@@ -597,6 +681,8 @@ class EventEnvelope(BaseModel):
     actor: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
     state_hash: str
+    # Schema 2.0: link of the per-match hash chain (see compute_event_chain_hash). None in schema 1.0 logs.
+    chain_hash: str | None = None
 
 
 class StepResult(BaseModel):

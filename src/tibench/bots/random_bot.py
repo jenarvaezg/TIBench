@@ -6,7 +6,7 @@ import random
 
 from tibench.bots.base import safe_fallback_action
 from tibench.engine.combat import auto_assign_hits
-from tibench.engine.legal_domain import remaining_fighter_capacity
+from tibench.engine.legal_domain import landable_planet_ids, remaining_fighter_capacity
 from tibench.engine.map_gen import can_ship_reach, count_player_plastic
 from tibench.engine.models import (
     ActionCommand,
@@ -74,7 +74,10 @@ class RandomBot:
 
         if kind == "respond_transaction":
             tx_id = decision.context["transaction"]["transaction_id"]
-            return RespondTransactionAction(transaction_id=tx_id, accept=self._rng.random() < 0.5)
+            accept = self._rng.random() < 0.5
+            return RespondTransactionAction(
+                transaction_id=tx_id, accept=accept and bool(decision.context.get("can_accept", True))
+            )
 
         if kind == "negotiation_window":
             return EndNegotiationAction()
@@ -234,8 +237,11 @@ class RandomBot:
         self, state: AuthoritativeState, pid: FactionId
     ) -> ProposeTransactionAction | None:
         from tibench.engine.map_gen import get_neighbors
+        from tibench.engine.state_machine import MAX_PROPOSALS_PER_WINDOW
 
         pl = state.players[pid]
+        if state.proposal_counts_window.get(pid, 0) >= MAX_PROPOSALS_PER_WINDOW:
+            return None
         done = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
         partners = [f for f in state.players if f != pid] if pid == FactionId.HACAN else get_neighbors(state, pid)
         partners = [f for f in partners if tuple(sorted((pid.value, f.value))) not in done]
@@ -320,8 +326,9 @@ class RandomBot:
                     break
 
             landings: list[Landing] = []
-            if moved_inf > 0 and target_sys.planets:
-                landings.append(Landing(planet_id=self._rng.choice(target_sys.planets).planet_id, infantry=moved_inf))
+            landable = landable_planet_ids(state, pid, target_id)
+            if moved_inf > 0 and landable:
+                landings.append(Landing(planet_id=self._rng.choice(landable), infantry=moved_inf))
 
             builds: list[UnitBuild] = []
             docks = [p for p in target_sys.planets if p.owner == pid and p.unit_count(UnitType.SPACE_DOCK) > 0]

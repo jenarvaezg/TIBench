@@ -11,6 +11,7 @@ from tibench.engine.models import (
     AuthoritativeState,
     CombatDecisionAction,
     CommitGroundForcesAction,
+    DiscardActionCardsAction,
     EndNegotiationAction,
     MoveShipsAction,
     PassTurnAction,
@@ -74,6 +75,12 @@ def safe_fallback_action(state: AuthoritativeState, decision: PendingDecision) -
 
     if kind == "play_reactive":
         return PlayReactiveAction(play=False)
+
+    if kind == "discard_action_cards":
+        # Deterministic default: discard the oldest cards in hand down to the limit.
+        hand = list(decision.context.get("hand", []))
+        excess = int(decision.context.get("excess", 1))
+        return DiscardActionCardsAction(card_ids=hand[:max(1, excess)])
 
     if kind == "respond_transaction":
         tx_id = decision.context["transaction"]["transaction_id"]
@@ -176,8 +183,7 @@ def run_match(
         total_events += len(result.events)
 
         if logger is not None:
-            for ev in result.events:
-                logger.write_event(ev)
+            logger.write_step(engine, result.events)
             if engine.state.round != last_logged_round or engine.state.phase == Phase.GAME_OVER:
                 logger.write_round_snapshot(engine.state)
                 last_logged_round = engine.state.round
