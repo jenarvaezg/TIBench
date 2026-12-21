@@ -1651,8 +1651,7 @@ class GameEngine:
         elif resume_tag == "veto":
             if not self.state.reactive_stack:
                 self._emit("AGENDA_STATE_UPDATED", None, {"when_revealed_checked": True})
-                if self.state.phase == Phase.AGENDA and not self.state.agenda_vote_queue:
-                    self._after_agenda_votes_cast()
+                self._continue_agenda_after_reveal()
         elif resume_tag == "bribery":
             if not self.state.reactive_stack:
                 self._emit("AGENDA_STATE_UPDATED", None, {"bribery_checked": True})
@@ -3060,7 +3059,17 @@ class GameEngine:
             and any(active_fl.count(u) > 0 for u in NON_FIGHTER_SHIPS)
         )
         # A draw via Skilled Retreat by the defender still leaves the active player alone in the system: invasion proceeds.
-        tac.stage = "start_of_invasion" if (winner == tac.active_player or active_holds_space) else "done"
+        # LRR 89: if active player lost/drew space combat in a system where they still control a Space Dock,
+        # skip Invasion but still proceed to Production (blockaded docks can still build Infantry; mutual destruction unblocks all builds).
+        active_has_dock = any(
+            p.owner == tac.active_player and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets
+        )
+        if winner == tac.active_player or active_holds_space:
+            tac.stage = "start_of_invasion"
+        elif active_has_dock:
+            tac.stage = "production"
+        else:
+            tac.stage = "done"
         self._emit("TACTICAL_STATE_UPDATED", tac.active_player, {"tactical": tac.model_dump(mode="json")})
 
     def _handle_combat_assign_hits(self, player_id: FactionId, action: CombatDecisionAction) -> StepResult:
@@ -3781,9 +3790,11 @@ class GameEngine:
             req_pds = _param_choice(params, "pds_planet_id", mine_ids, "planet (must be controlled by you)")
             utype = UnitType.PDS if req_struct == UnitType.PDS.value else UnitType.SPACE_DOCK
             if req_pid is not None and not self._can_place_structure(player_id, req_pid, utype):
+                legal_p = [pid_c for pid_c in mine_ids if self._can_place_structure(player_id, pid_c, utype)]
+                extra_msg = f" Legal planets for {utype.value}: {legal_p}." if legal_p else " Try the other structure type."
                 raise ParamError(
                     "INVALID_STRUCTURE_PLACEMENT",
-                    f"Cannot place {utype.value} on '{req_pid}' (one Space Dock / two PDS per planet, plastic limits).",
+                    f"Cannot place {utype.value} on '{req_pid}' (one Space Dock / two PDS per planet, plastic limits).{extra_msg}",
                 )
             target_pid = req_pid if req_pid is not None else (mine_ids[0] if mine_ids else None)
             pds_pid = req_pds if req_pds is not None else target_pid
@@ -3896,12 +3907,14 @@ class GameEngine:
             home_id = FACTIONS[faction].home_system_id
             home_sys = self.state.systems[home_id]
             has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in home_sys.planets)
-            return has_dock and (ready_resources(self.state, faction) + pl.trade_goods) >= 1
+            sarween = 1 if "sarween_tools" in pl.technologies else 0
+            return has_dock and (ready_resources(self.state, faction) + pl.trade_goods + sarween) >= 1
         if card == StrategyCardId.TECHNOLOGY:
-            if not self._eligible_techs(faction):
+            elig = self._eligible_techs(faction)
+            if not elig:
                 return False
             cost = 0 if faction == FactionId.JOL_NAR else 4
-            return (ready_resources(self.state, faction) + pl.trade_goods) >= cost
+            return any(self._tech_payment(faction, tid, cost) is not None for tid in elig)
         if card == StrategyCardId.IMPERIAL:
             return self._total_secrets_count(faction) < 3 and len(self.state.secret_objective_deck) > 0
         return False
@@ -4235,6 +4248,9 @@ class GameEngine:
             if pools[pool] > 0:
                 pools[pool] -= 1
                 self._emit("TOKENS_UPDATED", faction, {"faction": faction.value, **pools, "reason": "token_from_command_sheet"})
+                if pool == "fleet":
+                    for sid in sorted(self.state.systems):
+                        self._enforce_fleet_supply(sid, faction)
                 return True
         return False
 
@@ -4741,17 +4757,7 @@ class GameEngine:
                     if len(pl.technologies) == min_t:
                         elig = self._eligible_techs(fid)
                         if elig:
-                            self._emit(
-                                "TECH_RESEARCHED",
-                                fid,
-                                {
-                                    "faction": fid.value,
-                                    "tech_id": elig[0],
-                                    "spent_planets": [],
-                                    "spent_tg": 0,
-                                    "specialty_planets": self._tech_specialty_planets(fid, elig[0]),
-                                },
-                            )
+                            self._research_tech_with_laws(fid, elig[0], [], 0)
             else:
                 for fid, pl in self.state.players.items():
                     if len(pl.technologies) >= 4:

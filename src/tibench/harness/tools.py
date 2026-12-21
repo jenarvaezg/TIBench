@@ -410,7 +410,10 @@ def _validate_strategy_args(
             return _arg_error(f"Tech '{args.target}' is not researchable now.", f"Eligible: {_short_list(elig)}")
         if args.extra:
             if args.extra not in TECHNOLOGIES or args.extra == args.target:
-                return _arg_error(f"Second tech '{args.extra}' is invalid.")
+                return _arg_error(
+                    f"Second tech '{args.extra}' is invalid.",
+                    f"Omit `extra` or pick another tech_id from: {_short_list(elig)}",
+                )
             if ready_resources(state, pid) + state.players[pid].trade_goods < 6:
                 return _arg_error("Second tech costs 6 resources; you cannot afford it.", "Omit `extra`.")
     elif c == StrategyCardId.POLITICS:
@@ -423,8 +426,14 @@ def _validate_strategy_args(
         if args.target:
             sys = state.systems.get(args.target)
             if sys is None or args.target == "18_mecatol" or not any(p.owner == pid for p in sys.planets):
+                valid_dip = sorted(
+                    sid
+                    for sid, s in state.systems.items()
+                    if sid != "18_mecatol" and any(p.owner == pid for p in s.planets)
+                )
                 return _arg_error(
-                    f"Diplomacy target '{args.target}' must be a non-Mecatol system containing your planet."
+                    f"Diplomacy target '{args.target}' must be a non-Mecatol system containing your planet.",
+                    f"Valid systems: {_short_list(valid_dip)}",
                 )
         exhausted = [pl for pl, obj in mine.items() if obj.exhausted]
         bad = [pl for pl in (args.planets or []) if pl not in exhausted]
@@ -443,7 +452,10 @@ def _validate_strategy_args(
         if args.extra and args.extra not in ("space_dock", "pds"):
             return _arg_error("construction `extra` must be 'space_dock' or 'pds'.")
         if args.pds_planet and args.pds_planet not in mine:
-            return _arg_error(f"pds_planet '{args.pds_planet}' is not a planet you control.")
+            return _arg_error(
+                f"pds_planet '{args.pds_planet}' is not a planet you control.",
+                f"Yours: {_short_list(sorted(mine))}",
+            )
     elif c == StrategyCardId.WARFARE:
         if args.target:
             tok = sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
@@ -461,15 +473,21 @@ def _validate_strategy_args(
     elif c == StrategyCardId.LEADERSHIP and args.tokens is not None:
         t = args.tokens
         total = t.tactic + t.fleet + t.strategy
-        if total < 3:
-            return _arg_error(f"Leadership grants at least 3 tokens; your split totals {total}.")
-        extra = total - 3
+        pl_l = state.players[pid]
+        on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
+        room = max(0, 16 - (pl_l.tactic_tokens + pl_l.fleet_tokens + pl_l.strategy_tokens) - on_board)
+        min_free = min(3, room)
+        if total < min_free:
+            return _arg_error(f"Leadership grants at least {min_free} token(s); your split totals {total}.")
+        extra = max(0, total - 3)
         if extra > 0 and select_planets_for_spend(state, pid, extra * 3, "influence") is None:
-            afford = (ready_influence(state, pid) + state.players[pid].trade_goods) // 3
+            afford = (ready_influence(state, pid) + pl_l.trade_goods) // 3
             return _arg_error(
                 f"{extra} extra token(s) cost {extra * 3} influence; you can afford {afford}.",
-                f"Make tactic+fleet+strategy <= {3 + afford}.",
+                f"Make tactic+fleet+strategy <= {min(3 + afford, room)}.",
             )
+        if total > room:
+            return _arg_error(f"You can gain at most {room} token(s) (16-token limit); your split totals {total}.")
     return None
 
 

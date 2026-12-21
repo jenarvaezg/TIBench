@@ -63,59 +63,65 @@ async def run_harness_match(
     # Track remaining auxiliary budget per diplomacy_window_id & player so propose_transaction resumes cleanly
     turn_budget_state: dict[tuple[str, FactionId], int] = {}
 
-    while engine.state.phase != Phase.GAME_OVER:
-        if total_decisions >= max_decisions:
-            raise RuntimeError(
-                f"Match {engine.state.match_id} exceeded safety cap of {max_decisions} decisions."
-            )
-        dec = engine.get_pending_decision()
-        if dec is None:
-            break
+    try:
+        while engine.state.phase != Phase.GAME_OVER:
+            if total_decisions >= max_decisions:
+                raise RuntimeError(
+                    f"Match {engine.state.match_id} exceeded safety cap of {max_decisions} decisions."
+                )
+            dec = engine.get_pending_decision()
+            if dec is None:
+                break
 
-        actor = participants[dec.player_id]
-        if isinstance(actor, LLMAgent):
-            bkey = (engine.state.diplomacy_window_id, dec.player_id)
-            rem_b = turn_budget_state.get(bkey, actor.max_aux_calls_per_turn)
-            try:
-                result, new_b = await actor.act(engine, dec, logger=logger, aux_budget_remaining=rem_b)
-            except HarnessInfraError as exc:
-                # Infra failure is not a move: flush events already applied (e.g. a sent message) and let the
-                # caller abort / pause / reschedule the match.
-                for agent in llm_agents:
-                    agent.observe_events(exc.events, engine.state)
-                if logger is not None:
-                    logger.write_step(engine, exc.events, mirror_messages=True)
-                raise
-            turn_budget_state[bkey] = new_b
-        else:
-            bm = bot_metrics[dec.player_id]
-            bm.total_decisions += 1
-            result = None
-            for _ in range(3):
-                action = actor.choose_action(engine.state, dec)
-                result = engine.step(dec.player_id, action)
-                if result.ok:
-                    break
-                bm.illegal_attempts += 1
-            if result is None or not result.ok:
-                bm.fallbacks_used += 1
-                result = engine.step(dec.player_id, safe_fallback_action(engine.state, dec))
-                if not result.ok:
-                    raise RuntimeError(f"Bot fallback failed on {dec.kind}: {result.error}")
+            actor = participants[dec.player_id]
+            if isinstance(actor, LLMAgent):
+                bkey = (engine.state.diplomacy_window_id, dec.player_id)
+                rem_b = turn_budget_state.get(bkey, actor.max_aux_calls_per_turn)
+                try:
+                    result, new_b = await actor.act(engine, dec, logger=logger, aux_budget_remaining=rem_b)
+                except HarnessInfraError as exc:
+                    # Infra failure is not a move: flush events already applied (e.g. a sent message) and let the
+                    # caller abort / pause / reschedule the match.
+                    for agent in llm_agents:
+                        agent.observe_events(exc.events, engine.state)
+                    if logger is not None:
+                        logger.write_step(engine, exc.events, mirror_messages=True)
+                    raise
+                turn_budget_state[bkey] = new_b
+            else:
+                bm = bot_metrics[dec.player_id]
+                bm.total_decisions += 1
+                result = None
+                for _ in range(3):
+                    action = actor.choose_action(engine.state, dec)
+                    result = engine.step(dec.player_id, action)
+                    if result.ok:
+                        break
+                    bm.illegal_attempts += 1
+                if result is None or not result.ok:
+                    bm.fallbacks_used += 1
+                    result = engine.step(dec.player_id, safe_fallback_action(engine.state, dec))
+                    if not result.ok:
+                        raise RuntimeError(f"Bot fallback failed on {dec.kind}: {result.error}")
 
-        total_decisions += 1
-        total_events += len(result.events)
+            total_decisions += 1
+            total_events += len(result.events)
 
+            for agent in llm_agents:
+                agent.observe_events(result.events, engine.state)
+
+            if logger is not None:
+                # Accepted actions (`action` records) + events; DIPLOMACY_MESSAGE_SENT is mirrored as a top-level
+                # `message` record for viewer & auditing.
+                logger.write_step(engine, result.events, mirror_messages=True)
+                if engine.state.round != last_logged_round or engine.state.phase == Phase.GAME_OVER:
+                    logger.write_round_snapshot(engine.state)
+                    last_logged_round = engine.state.round
+    finally:
         for agent in llm_agents:
-            agent.observe_events(result.events, engine.state)
-
-        if logger is not None:
-            # Accepted actions (`action` records) + events; DIPLOMACY_MESSAGE_SENT is mirrored as a top-level
-            # `message` record for viewer & auditing.
-            logger.write_step(engine, result.events, mirror_messages=True)
-            if engine.state.round != last_logged_round or engine.state.phase == Phase.GAME_OVER:
-                logger.write_round_snapshot(engine.state)
-                last_logged_round = engine.state.round
+            close_fn = getattr(agent.adapter, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     assert engine.state.winner is not None
     rankings = list(engine.state.final_rankings)

@@ -915,8 +915,17 @@ class _CompletedMatchRecord:
     judge_report: DealJudgeReport
 
 
-def _verify_resume_header(log_path: Path, entry: MatchScheduleEntry, num_players: int, max_rounds: int) -> bool:
-    """Ensure a cached log file actually matches this exact match_id, seed, player count, and max_rounds."""
+def _verify_resume_header(
+    log_path: Path,
+    entry: MatchScheduleEntry,
+    num_players: int,
+    max_rounds: int,
+    *,
+    scaffolding: str | None = None,
+    generation: GenerationSettings | None = None,
+) -> bool:
+    """Ensure a cached log file actually matches this exact match_id, seed, player count, max_rounds,
+    scaffolding mode, and explicit generation settings."""
     with log_path.open("r", encoding="utf-8") as fh:
         first_line = fh.readline().strip()
     if not first_line:
@@ -924,12 +933,33 @@ def _verify_resume_header(log_path: Path, entry: MatchScheduleEntry, num_players
     rec = json.loads(first_line)
     if rec.get("record_type") != "match_header":
         return False
-    return (
+    if not (
         rec.get("match_id") == entry.match_id
         and int(rec.get("seed", -1)) == entry.seed
         and int(rec.get("num_players", -1)) == num_players
         and int(rec.get("max_rounds", -1)) == max_rounds
-    )
+    ):
+        return False
+    has_llm = any(spec_base(sp) not in ("heuristic", "random") for sp in entry.seat_specs.values())
+    hc = rec.get("harness_config") if isinstance(rec.get("harness_config"), dict) else {}
+    if scaffolding is not None and has_llm:
+        if hc.get("scaffolding") != scaffolding:
+            return False
+    if generation is not None and has_llm:
+        req_gen = {k: v for k, v in generation.to_dict().items() if v is not None}
+        if req_gen:
+            seats_hc = hc.get("seats") if isinstance(hc.get("seats"), dict) else {}
+            for fid, sp in entry.seat_specs.items():
+                if spec_base(sp) in ("heuristic", "random"):
+                    continue
+                s_hc = seats_hc.get(fid.value)
+                s_gen = s_hc.get("generation") if isinstance(s_hc, dict) else None
+                if not isinstance(s_gen, dict):
+                    return False
+                for gk, gv in req_gen.items():
+                    if s_gen.get(gk) != gv:
+                        return False
+    return True
 
 
 async def _try_load_resumed_match(
@@ -938,6 +968,9 @@ async def _try_load_resumed_match(
     num_players: int,
     max_rounds: int,
     verify_hashes: bool,
+    *,
+    scaffolding: str | None = None,
+    generation: GenerationSettings | None = None,
 ) -> MatchAnalyticsReport | None:
     """Return analytics for a completed, verified cached log, or ``None`` if the match must be (re-)run.
 
@@ -947,7 +980,15 @@ async def _try_load_resumed_match(
     if not log_path.is_file():
         return None
     try:
-        header_ok = await asyncio.to_thread(_verify_resume_header, log_path, entry, num_players, max_rounds)
+        header_ok = await asyncio.to_thread(
+            _verify_resume_header,
+            log_path,
+            entry,
+            num_players,
+            max_rounds,
+            scaffolding=scaffolding,
+            generation=generation,
+        )
         if not header_ok:
             return None
         analytics = await asyncio.to_thread(analyze_match, log_path)
@@ -1328,7 +1369,13 @@ class TournamentRunner:
                 return None
             log_path = cfg.out_dir / f"{entry.match_id}.jsonl"
             return await _try_load_resumed_match(
-                log_path, entry, cfg.num_players, cfg.max_rounds, cfg.verify_resumed_hashes
+                log_path,
+                entry,
+                cfg.num_players,
+                cfg.max_rounds,
+                cfg.verify_resumed_hashes,
+                scaffolding=cfg.scaffolding,
+                generation=cfg.generation,
             )
 
         async def _judge_cached(

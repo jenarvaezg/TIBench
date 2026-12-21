@@ -444,10 +444,11 @@ def _resimulate(
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ReplayVerificationError(f"resimulate: invalid engine_config in match_header ({exc!r})") from None
-    if engine.state.compute_state_hash() != header["initial_state_hash"]:
+    expected_hash = header.get("initial_state_hash")
+    if not expected_hash or engine.state.compute_state_hash() != expected_hash:
         raise ReplayVerificationError(
             "resimulate: GameEngine.create(**engine_config) does not reproduce the logged initial state "
-            "(different engine version or a header edited after the fact)"
+            "(missing initial_state_hash, different engine version, or a header edited after the fact)"
         )
 
     produced = 0

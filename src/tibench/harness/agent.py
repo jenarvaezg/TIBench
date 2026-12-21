@@ -139,7 +139,8 @@ class LLMAgent:
         if self._resume_key == (window_id, decision.kind):
             self._resume_key = None  # resuming after propose_transaction: same decision, do not re-count
         else:
-            self._resume_key = None
+            if self._resume_key is not None and self._resume_key[0] != window_id:
+                self._resume_key = None
             self.metrics.total_decisions += 1
         if self._aux_window_id != window_id:
             self._aux_window_id = window_id
