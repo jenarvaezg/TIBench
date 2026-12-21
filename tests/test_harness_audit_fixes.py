@@ -92,7 +92,9 @@ def _anthropic_ok_body(content: list[dict[str, Any]]) -> dict[str, Any]:
 def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     from tenacity import wait_none
 
-    monkeypatch.setattr(adapters_mod, "wait_exponential", lambda **_: wait_none())
+    # The wait strategies are module-level objects looked up at call time by `_retry_wait`.
+    monkeypatch.setattr(adapters_mod, "_base_wait", wait_none())
+    monkeypatch.setattr(adapters_mod, "_rate_limit_wait", wait_none())
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +141,8 @@ async def test_anthropic_request_is_accepted_by_sdk_and_uses_auto_tool_choice() 
 
 @needs_anthropic
 @pytest.mark.asyncio
-async def test_anthropic_text_reply_is_parsed_with_fallback_extractor() -> None:
+async def test_anthropic_text_reply_is_never_executed_as_a_tool_call() -> None:
+    # Anthropic has native tool calling: text that merely looks like a call is NO_TOOL_CALL, not a move.
     import httpx2
 
     _, _, blocks = _first_blocks()
@@ -150,7 +153,8 @@ async def test_anthropic_text_reply_is_parsed_with_fallback_extractor() -> None:
         )
     )
     resp = await adapter.complete(blocks)
-    assert resp.tool_name == "choose_option" and resp.tool_args == {"option_id": "OPT_3"}
+    assert resp.tool_name is None and resp.tool_args == {}
+    assert resp.raw_text == 'choose_option({"option_id": "OPT_3"})'
 
 
 def test_default_anthropic_model_is_priced() -> None:
@@ -165,7 +169,17 @@ def test_default_anthropic_model_is_priced() -> None:
 
 @needs_anthropic
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "expected_requests"), [(400, 1), (401, 1), (404, 1), (429, 4), (500, 4), (529, 4)])
+@pytest.mark.parametrize(
+    ("status", "expected_requests"),
+    [
+        (400, 1),
+        (401, 1),
+        (404, 1),
+        (429, adapters_mod.RATE_LIMIT_RETRY_ATTEMPTS),  # rate limits get the longer schedule
+        (500, adapters_mod.RETRY_ATTEMPTS),
+        (529, adapters_mod.RETRY_ATTEMPTS),
+    ],
+)
 async def test_anthropic_retries_only_transient_status(no_backoff: None, status: int, expected_requests: int) -> None:
     import anthropic
     import httpx2
@@ -411,20 +425,18 @@ def test_gemini_retry_predicate() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Bug 10: Gemini thinking budget valid per model and configurable
+# Bug 10: Gemini thinking budget - no hidden per-model cap, configurable explicitly
 # ---------------------------------------------------------------------------
 
 
 @needs_genai
 def test_gemini_thinking_budget_defaults_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
     f = adapters_mod._default_gemini_thinking_budget
-    assert f("gemini-2.5-flash-lite") == 0  # 256 is below Flash-Lite's 512 minimum
-    assert f("gemini-2.5-flash-lite-preview-09-2025") == 0
-    assert f("gemini-2.5-flash") == 256
-    assert f("gemini-2.5-pro") == 256  # >= Pro's 128 minimum (Pro cannot disable thinking)
-    assert f("gemini-3-pro-preview") is None
+    # No per-model cap any more: every model runs with its own default unless a budget is set explicitly.
+    for model in ("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-pro-preview"):
+        assert f(model) is None
     monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
-    assert adapters_mod.GeminiAdapter("gemini-2.5-flash-lite", api_key="x").thinking_budget == 0
+    assert adapters_mod.GeminiAdapter("gemini-2.5-flash-lite", api_key="x").thinking_budget is None
     assert adapters_mod.GeminiAdapter("gemini-2.5-flash", api_key="x", thinking_budget=1024).thinking_budget == 1024
     monkeypatch.setenv("GEMINI_THINKING_BUDGET", "512")
     assert adapters_mod.GeminiAdapter("gemini-2.5-flash-lite", api_key="x").thinking_budget == 512
