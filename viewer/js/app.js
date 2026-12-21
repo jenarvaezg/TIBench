@@ -20,6 +20,7 @@ import {
   formatBundleText,
   formatEventText,
 } from "./state_engine.js";
+import { esc, upperEsc, safeLogUrl } from "./sanitize.js";
 import { GalaxyRenderer3D, MiniPreviewRenderer, axialToWorld } from "./renderer3d.js";
 import {
   UNIT_SLOTS,
@@ -77,13 +78,8 @@ const HIDDEN_FEED_EVENTS = new Set([
   "AGENDA_STATE_UPDATED",
 ]);
 
-function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+// All log-derived values in innerHTML templates go through esc()/U() (see sanitize.js).
+const U = upperEsc;
 
 function getAdjacentIds(state, sysId) {
   const origin = state.systems[sysId];
@@ -143,14 +139,14 @@ function rebuildHudDom(state) {
           const oCol = pl.owner ? fCols[pl.owner] : "#64748b";
           const tCol = pl.trait ? TRAIT_COLORS[pl.trait] : null;
           const gParts = [];
-          if ((pl.units?.infantry || 0) > 0) gParts.push(`${pl.units.infantry}I`);
-          if ((pl.units?.pds || 0) > 0) gParts.push(`${pl.units.pds}P`);
+          if ((pl.units?.infantry || 0) > 0) gParts.push(`${esc(pl.units.infantry)}I`);
+          if ((pl.units?.pds || 0) > 0) gParts.push(`${esc(pl.units.pds)}P`);
           if ((pl.units?.space_dock || 0) > 0) gParts.push("SD");
           const gStr = gParts.length ? ` <span style="color:#93c5fd;">${gParts.join(" ")}</span>` : "";
           const skipDot = pl.tech_specialty ? `<span style="color:${TECH_COLOR_HEX[pl.tech_specialty]};">◆</span>` : "";
           html += `<span class="hud-planet-pill${pl.exhausted ? " exhausted" : ""}" style="border-color:${oCol}">` +
             `${tCol ? `<span style="width:5px;height:5px;border-radius:50%;background:${tCol};display:inline-block;"></span>` : ""}` +
-            `${esc(pl.name.split(" ")[0])} <strong style="color:#fde68a;">${pl.resources}/${pl.influence}</strong>${skipDot}${gStr}</span>`;
+            `${esc(String(pl.name ?? "").split(" ")[0])} <strong style="color:#fde68a;">${esc(pl.resources)}/${esc(pl.influence)}</strong>${skipDot}${gStr}</span>`;
         }
         html += `</div>`;
       }
@@ -192,17 +188,17 @@ function rebuildHudDom(state) {
       const el = document.createElement("div");
       el.className = `hud-seat-card${isActive ? " active" : ""}`;
       el.style.borderColor = isActive ? "#f5c542" : col;
-      el.title = `Haz clic para ver la Mesa completa de ${sp.faction.toUpperCase()}`;
+      el.title = `Haz clic para ver la Mesa completa de ${String(sp.faction).toUpperCase()}`;
       el.innerHTML = `
         <div class="hud-seat-top">
           <span style="color:${col}">${esc(sp.faction.toUpperCase())}${state.speaker === sp.faction ? " 👑" : ""}</span>
-          <span style="color:var(--gold)">${pl.vp} PV</span>
+          <span style="color:var(--gold)">${esc(pl.vp)} PV</span>
         </div>
         <div class="hud-seat-sub">
-          <span>TFS ${pl.tactic_tokens}/${pl.fleet_tokens}/${pl.strategy_tokens}</span>
-          <span>TG ${pl.trade_goods}</span>
-          <span>R/I ${sum.readyRes}/${sum.readyInf}</span>
-          ${scStr ? `<span style="color:#93c5fd;">#${scStr}</span>` : ""}
+          <span>TFS ${esc(pl.tactic_tokens)}/${esc(pl.fleet_tokens)}/${esc(pl.strategy_tokens)}</span>
+          <span>TG ${esc(pl.trade_goods)}</span>
+          <span>R/I ${esc(sum.readyRes)}/${esc(sum.readyInf)}</span>
+          ${scStr ? `<span style="color:#93c5fd;">#${esc(scStr)}</span>` : ""}
         </div>
       `;
       el.onclick = () => openPlayerMat(sp.faction);
@@ -271,7 +267,7 @@ function renderTabletopStrip(state) {
   let vpHtml = `<span class="vp-track-label">TRACK PV</span>`;
   for (let v = 0; v <= goal; v++) {
     const dots = (byVp[v] || [])
-      .map(f => `<span class="vp-token" title="${f.toUpperCase()}: ${v} PV" style="background:${fCols[f]}"></span>`)
+      .map(f => `<span class="vp-token" title="${U(f)}: ${v} PV" style="background:${fCols[f]}"></span>`)
       .join("");
     vpHtml += `<div class="vp-slot${v === goal ? " goal" : ""}">
       <span class="vp-slot-num">${v}</span>
@@ -298,8 +294,8 @@ function renderTabletopStrip(state) {
     scHtml += `<div class="sc-card-pill${!owner ? " unpicked" : ""}${exh ? " exhausted" : ""}" style="border-top-color:${def.color}" title="${esc(tip)}">
       <span class="sc-init" style="color:${def.color}">${def.initiative}</span>
       <span class="sc-name">${def.name}</span>
-      ${owner ? `<span class="sc-owner-dot" style="background:${fCols[owner]}" title="Dueño: ${owner.toUpperCase()}"></span>` : ""}
-      ${!owner && tg > 0 ? `<span class="sc-tg-badge">+${tg} TG</span>` : ""}
+      ${owner ? `<span class="sc-owner-dot" style="background:${fCols[owner]}" title="Dueño: ${U(owner)}"></span>` : ""}
+      ${!owner && tg > 0 ? `<span class="sc-tg-badge">+${esc(tg)} TG</span>` : ""}
     </div>`;
   }
   document.getElementById("sc-tray").innerHTML = scHtml;
@@ -321,20 +317,20 @@ function renderHoverCard(sysId) {
 
   let html = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
     <strong style="color:var(--gold);font-size:12px;">[${esc(sys.system_id)}] ${esc(sys.kind.toUpperCase())}</strong>
-    <span style="font-size:10px;color:var(--muted);">Anillo ${sys.ring} (${sys.coords[0]},${sys.coords[1]})</span>
+    <span style="font-size:10px;color:var(--muted);">Anillo ${esc(sys.ring)} (${esc(sys.coords[0])},${esc(sys.coords[1])})</span>
   </div>`;
   if (sys.anomaly) html += `<div style="font-size:10.5px;color:#fb923c;margin-bottom:3px;">⚠ Anomalía: ${esc(sys.anomaly.replace(/_/g, " "))}</div>`;
-  if (sys.wormhole) html += `<div style="font-size:10.5px;color:#22d3ee;margin-bottom:3px;">🌀 Wormhole: ${sys.wormhole.toUpperCase()}</div>`;
+  if (sys.wormhole) html += `<div style="font-size:10.5px;color:#22d3ee;margin-bottom:3px;">🌀 Wormhole: ${U(sys.wormhole)}</div>`;
   if ((sys.command_tokens || []).length > 0) {
-    html += `<div style="font-size:10.5px;margin-bottom:4px;">▲ Fichas: ${sys.command_tokens.map(f => `<strong style="color:${fCols[f]}">${f.toUpperCase()}</strong>`).join(", ")}</div>`;
+    html += `<div style="font-size:10.5px;margin-bottom:4px;">▲ Fichas: ${sys.command_tokens.map(f => `<strong style="color:${fCols[f]}">${U(f)}</strong>`).join(", ")}</div>`;
   }
   for (const pl of sys.planets) {
     const oCol = pl.owner ? fCols[pl.owner] : "var(--muted)";
     const units = Object.entries(pl.units || {}).map(([u, c]) => `${c}${UNIT_ABBR[u] || u}`).join(" ");
     html += `<div style="font-size:10.5px;padding:3px 0;border-top:1px solid rgba(255,255,255,0.06);">
       <div style="display:flex;justify-content:space-between;">
-        <strong>${esc(pl.name)} (${pl.resources}/${pl.influence})</strong>
-        <span style="color:${oCol}">${pl.owner ? pl.owner.toUpperCase() : "NEUTRAL"}${pl.exhausted ? " 💤" : ""}</span>
+        <strong>${esc(pl.name)} (${esc(pl.resources)}/${esc(pl.influence)})</strong>
+        <span style="color:${oCol}">${pl.owner ? U(pl.owner) : "NEUTRAL"}${pl.exhausted ? " 💤" : ""}</span>
       </div>
       ${units ? `<div style="color:#93c5fd;font-size:10px;">Tierra: ${esc(units)}</div>` : ""}
     </div>`;
@@ -344,7 +340,7 @@ function renderHoverCard(sysId) {
     html += `<div style="padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);margin-top:3px;">`;
     for (const [fid, fl] of fleets) {
       const uStr = Object.entries(fl.units).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}${(fl.damaged?.[u] || 0) ? "*" : ""}`).join(" ");
-      html += `<div style="font-size:10.5px;"><strong style="color:${fCols[fid]}">${fid.toUpperCase()}:</strong> ${esc(uStr)}</div>`;
+      html += `<div style="font-size:10.5px;"><strong style="color:${fCols[fid]}">${U(fid)}:</strong> ${esc(uStr)}</div>`;
     }
     html += `</div>`;
   }
@@ -370,15 +366,15 @@ function renderLiveStage(frame) {
     el.classList.add("visible", "combat");
     let body = `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:4px;">
       <strong style="color:#fca5a5;">${esc(formatEventText(ev))}</strong>
-      <span style="font-size:10px;color:var(--muted);white-space:nowrap;">Evento #${ev.seq}</span>
+      <span style="font-size:10px;color:var(--muted);white-space:nowrap;">Evento #${esc(ev.seq)}</span>
     </div>`;
 
     const mkRolls = (rolls, label, color) => {
       if (!rolls || !rolls.length) return "";
       const hits = rolls.filter(r => r.hit).length;
       return `<div style="margin-top:4px;">
-        <span style="font-size:10.5px;font-weight:700;color:${color};">${label} (${hits} hit${hits === 1 ? "" : "s"}):</span>
-        <div class="dice-tray">${rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${UNIT_ABBR[r.unit] || r.unit || "d10"}: <strong>${r.roll}</strong>${r.hit ? " ✓" : ""}</span>`).join("")}</div>
+        <span style="font-size:10.5px;font-weight:700;color:${color};">${esc(label)} (${hits} hit${hits === 1 ? "" : "s"}):</span>
+        <div class="dice-tray">${rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${esc(UNIT_ABBR[r.unit] || r.unit || "d10")}: <strong>${esc(r.roll)}</strong>${r.hit ? " ✓" : ""}</span>`).join("")}</div>
       </div>`;
     };
 
@@ -386,7 +382,7 @@ function renderLiveStage(frame) {
       body += mkRolls(p.attacker_rolls, `Atacante`, "#f87171");
       body += mkRolls(p.defender_rolls, `Defensor`, "#38bdf8");
     } else if (ev.event_type === "SPACE_CANNON_FIRED" || ev.event_type === "SPACE_CANNON_DEFENSE_FIRED" || ev.event_type === "BOMBARDMENT_RESOLVED") {
-      body += mkRolls(p.rolls, p.shooter ? p.shooter.toUpperCase() : "Tirada", "#fbbf24");
+      body += mkRolls(p.rolls, p.shooter ? String(p.shooter).toUpperCase() : "Tirada", "#fbbf24");
     } else if (ev.event_type === "AFB_RESOLVED") {
       body += mkRolls(p.attacker_rolls, "AFB Atacante", "#f87171");
       body += mkRolls(p.defender_rolls, "AFB Defensor", "#38bdf8");
@@ -405,19 +401,19 @@ function renderLiveStage(frame) {
     const bars = Object.entries(votes).sort((a, b) => b[1] - a[1]).map(([out, cnt]) => {
       const pct = Math.round((cnt / totalV) * 100);
       return `<div class="vote-bar-row">
-        <strong style="min-width:85px;color:#e9d5ff;">${esc(out.toUpperCase())}</strong>
-        <div class="vote-bar-bg"><div class="vote-bar-fill" style="width:${pct}%"></div></div>
-        <strong style="min-width:44px;text-align:right;">${cnt} v.</strong>
+        <strong style="min-width:85px;color:#e9d5ff;">${U(out)}</strong>
+        <div class="vote-bar-bg"><div class="vote-bar-fill" style="width:${Number.isFinite(pct) ? pct : 0}%"></div></div>
+        <strong style="min-width:44px;text-align:right;">${esc(cnt)} v.</strong>
       </div>`;
     }).join("");
 
     const riders = Object.entries(st.agenda_riders || {})
-      .map(([f, pred]) => `<span class="mini-tag" style="border-color:${fCols[f]}">${f.toUpperCase()} Rider→${pred}</span>`).join(" ");
+      .map(([f, pred]) => `<span class="mini-tag" style="border-color:${fCols[f]}">${U(f)} Rider→${U(pred)}</span>`).join(" ");
 
     el.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <strong style="color:#d8b4fe;">🏛 CONSEJO GALÁCTICO — ${esc(adef ? adef.name : aid || "Agenda")}</strong>
-        ${adef ? `<span class="stage-pill law">${adef.kind} • ${adef.outcome}</span>` : ""}
+        ${adef ? `<span class="stage-pill law">${esc(adef.kind)} • ${esc(adef.outcome)}</span>` : ""}
       </div>
       ${adef ? `<div style="font-size:10.5px;color:var(--muted);margin-top:3px;">${esc(adef.desc)}</div>` : ""}
       <div style="font-size:11px;color:#f8fafc;margin-top:4px;">${esc(formatEventText(ev))}</div>
@@ -441,7 +437,7 @@ function renderLiveStage(frame) {
     const obj = p.objective_id ? OBJECTIVES[p.objective_id] : null;
     el.innerHTML = `
       <div style="font-weight:800;color:var(--gold);">${esc(formatEventText(ev))}</div>
-      ${ac ? `<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">${esc(ac.name)} (${ac.timing}): ${esc(ac.desc)}</div>` : ""}
+      ${ac ? `<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">${esc(ac.name)} (${esc(ac.timing)}): ${esc(ac.desc)}</div>` : ""}
       ${obj ? `<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">${esc(obj.name)}: ${esc(obj.desc)}</div>` : ""}
     `;
     return;
@@ -484,7 +480,7 @@ function renderLeftSidebar(state) {
     const scHtml = (pl.strategy_cards || []).map(c => {
       const exh = (pl.exhausted_strategy_cards || []).includes(c);
       const def = STRATEGY_CARDS[c];
-      return `<span class="sc-tag${exh ? " exhausted" : ""}" style="${exh ? "" : `background:${def?.color || "#1d4ed8"}`}">${def ? `${def.initiative} ${def.name}` : c}</span>`;
+      return `<span class="sc-tag${exh ? " exhausted" : ""}" style="${exh ? "" : `background:${def?.color || "#1d4ed8"}`}">${esc(def ? `${def.initiative} ${def.name}` : c)}</span>`;
     }).join("");
 
     const techPips = (pl.technologies || []).map(tid => {
@@ -494,7 +490,7 @@ function renderLeftSidebar(state) {
     }).join("");
 
     const supportBadges = (pl.support_from || [])
-      .map(fromF => `<span class="mini-tag support" title="Support for the Throne de ${fromF.toUpperCase()} (+1 PV)">👑 SfTT:${fromF.slice(0, 2).toUpperCase()}</span>`)
+      .map(fromF => `<span class="mini-tag support" title="Support for the Throne de ${U(fromF)} (+1 PV)">👑 SfTT:${U(String(fromF).slice(0, 2))}</span>`)
       .join("");
 
     const lockedSystems = Object.values(state.systems)
@@ -503,7 +499,7 @@ function renderLeftSidebar(state) {
       .sort();
     const isSpot = spotlightFaction === pl.faction;
     const lockedChips = lockedSystems.length > 0
-      ? lockedSystems.map(sid => `<span class="token-chip" data-sys="${sid}" style="border-color:${col}">▲ ${sid}</span>`).join("")
+      ? lockedSystems.map(sid => `<span class="token-chip" data-sys="${esc(sid)}" style="border-color:${col}">▲ ${esc(sid)}</span>`).join("")
       : `<span style="font-size:9.5px;color:var(--muted);">ninguno</span>`;
 
     const agentLabel = store.matchHeader?.agent_labels?.[pl.faction] || "";
@@ -512,39 +508,39 @@ function renderLeftSidebar(state) {
     if (ls && ls.calls > 0) {
       const compPct = (((ls.calls - ls.illegal) / ls.calls) * 100).toFixed(0);
       const avgMs = (ls.totalLatencyMs / ls.calls / 1000).toFixed(1);
-      llmLine = `<div style="font-size:9.5px;color:#38bdf8;margin-top:3px;">LLM: ${ls.calls} calls • ${compPct}% legal • ${avgMs}s/call • $${ls.cost.toFixed(4)}</div>`;
+      llmLine = `<div style="font-size:9.5px;color:#38bdf8;margin-top:3px;">LLM: ${ls.calls} calls • ${esc(compPct)}% legal • ${esc(avgMs)}s/call • $${esc(ls.cost.toFixed(4))}</div>`;
     }
 
     card.innerHTML = `
       <div class="player-head">
         <div class="player-name">
           <span class="faction-dot" style="background:${col}"></span>
-          <span>${pl.faction.toUpperCase()}</span>
+          <span>${U(pl.faction)}</span>
           ${state.speaker === pl.faction ? `<span title="Speaker" style="color:var(--gold)">👑</span>` : ""}
           ${pl.passed ? `<span style="font-size:9.5px;color:var(--muted)">(PASS)</span>` : ""}
           ${state.winner === pl.faction ? `<span style="font-size:10px;color:var(--gold)">🏆</span>` : ""}
         </div>
         <div style="display:flex;align-items:center;gap:4px;">
-          <button class="mat-btn" data-mat="${pl.faction}" title="Abrir tablero completo de ${pl.faction.toUpperCase()}">Mesa</button>
-          <button class="spotlight-btn${isSpot ? " on" : ""}" data-spot="${pl.faction}" title="Resaltar fichas de ${pl.faction.toUpperCase()} en 3D">▲${lockedSystems.length}</button>
-          <span class="vp-badge">${pl.vp} PV</span>
+          <button class="mat-btn" data-mat="${esc(pl.faction)}" title="Abrir tablero completo de ${U(pl.faction)}">Mesa</button>
+          <button class="spotlight-btn${isSpot ? " on" : ""}" data-spot="${esc(pl.faction)}" title="Resaltar fichas de ${U(pl.faction)} en 3D">▲${lockedSystems.length}</button>
+          <span class="vp-badge">${esc(pl.vp)} PV</span>
         </div>
       </div>
-      <div class="vp-bar"><div style="width:${Math.min(100, (pl.vp / vpGoal) * 100)}%;background:${col}"></div></div>
+      <div class="vp-bar"><div style="width:${Math.max(0, Math.min(100, (Number(pl.vp) / Number(vpGoal)) * 100)) || 0}%;background:${col}"></div></div>
       <div class="player-stats">
-        <span>T/F/S: <strong>${pl.tactic_tokens}/${pl.fleet_tokens}/${pl.strategy_tokens}</strong></span>
-        <span>TG/Cm: <strong>${pl.trade_goods}/${pl.commodities}</strong></span>
-        <span>R/I: <strong>${sum.readyRes}/${sum.readyInf}</strong> <span style="opacity:.6">(${sum.totalRes}/${sum.totalInf})</span></span>
+        <span>T/F/S: <strong>${esc(pl.tactic_tokens)}/${esc(pl.fleet_tokens)}/${esc(pl.strategy_tokens)}</strong></span>
+        <span>TG/Cm: <strong>${esc(pl.trade_goods)}/${esc(pl.commodities)}</strong></span>
+        <span>R/I: <strong>${esc(sum.readyRes)}/${esc(sum.readyInf)}</strong> <span style="opacity:.6">(${esc(sum.totalRes)}/${esc(sum.totalInf)})</span></span>
       </div>
       <div class="tech-dot-row">
         ${techPips || `<span style="font-size:9.5px;color:var(--muted);">0 techs</span>`}
-        <span class="mini-tag" title="Cartas de Acción en mano">🃏 ${pl.action_cards.length} AC</span>
-        <span class="mini-tag" title="Objetivos Secretos en mano">🔒 ${pl.secret_objectives.length} SO</span>
-        <span class="mini-tag" title="Valor plástico total en tablero">🚀 ${sum.totalShips} (${sum.fleetPlasticValue}r)</span>
+        <span class="mini-tag" title="Cartas de Acción en mano">🃏 ${esc(pl.action_cards.length)} AC</span>
+        <span class="mini-tag" title="Objetivos Secretos en mano">🔒 ${esc(pl.secret_objectives.length)} SO</span>
+        <span class="mini-tag" title="Valor plástico total en tablero">🚀 ${esc(sum.totalShips)} (${esc(sum.fleetPlasticValue)}r)</span>
         ${supportBadges}
       </div>
       <div style="display:flex;align-items:center;flex-wrap:wrap;gap:3px;margin-top:4px;">
-        <span style="font-size:9.5px;color:var(--muted);">▲ R${state.round}:</span>
+        <span style="font-size:9.5px;color:var(--muted);">▲ R${esc(state.round)}:</span>
         ${lockedChips}
       </div>
       ${scHtml ? `<div class="sc-row">${scHtml}</div>` : ""}
@@ -577,12 +573,12 @@ function renderLeftSidebar(state) {
   for (const oid of pubIds) {
     const def = OBJECTIVES[oid];
     const scorers = Object.values(state.players).filter(pl => pl.scored_objectives.includes(oid));
-    const dots = scorers.map(pl => `<span class="faction-dot" title="${pl.faction.toUpperCase()}" style="background:${fCols[pl.faction]}"></span>`).join("");
+    const dots = scorers.map(pl => `<span class="faction-dot" title="${U(pl.faction)}" style="background:${fCols[pl.faction]}"></span>`).join("");
     const el = document.createElement("div");
     el.className = "obj-item";
     el.innerHTML = `
       <div class="obj-head">
-        <span><span class="stage-pill${def?.stage === "II" ? " s2" : ""}">E${def?.stage || "I"} • ${def?.vp || 1}PV</span> ${esc(def ? def.name : oid.replace(/_/g, " "))}</span>
+        <span><span class="stage-pill${def?.stage === "II" ? " s2" : ""}">E${esc(def?.stage || "I")} • ${esc(def?.vp || 1)}PV</span> ${esc(def ? def.name : String(oid).replace(/_/g, " "))}</span>
         <span style="color:var(--gold);font-size:10px;">${scorers.length}</span>
       </div>
       ${def ? `<div class="obj-desc">${esc(def.desc)}</div>` : ""}
@@ -636,7 +632,7 @@ function renderPlayerMat() {
   const tabsEl = document.getElementById("mat-faction-tabs");
   tabsEl.innerHTML = Object.keys(state.players).map(fid => {
     const active = fid === matOpenFaction;
-    return `<button class="${active ? "primary" : ""}" style="${active ? `background:${fCols[fid]};border-color:#fff;` : `border-color:${fCols[fid]}`}" data-fid="${fid}">${fid.toUpperCase()} (${state.players[fid].vp} PV)</button>`;
+    return `<button class="${active ? "primary" : ""}" style="${active ? `background:${fCols[fid]};border-color:#fff;` : `border-color:${fCols[fid]}`}" data-fid="${esc(fid)}">${U(fid)} (${esc(state.players[fid].vp)} PV)</button>`;
   }).join("");
   tabsEl.querySelectorAll("button").forEach(b => (b.onclick = () => openPlayerMat(b.dataset.fid)));
 
@@ -644,13 +640,13 @@ function renderPlayerMat() {
   const planetsHtml = sum.planets.sort((a, b) => (b.resources + b.influence) - (a.resources + a.influence)).map(p => {
     const tc = p.trait ? TRAIT_COLORS[p.trait] : col;
     const units = Object.entries(p.units || {}).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}`).join(" ") || "Sin guarnición";
-    return `<div class="planet-card${p.exhausted ? " exhausted" : ""}" style="border-top-color:${tc}" data-sys="${p.system_id}">
+    return `<div class="planet-card${p.exhausted ? " exhausted" : ""}" style="border-top-color:${tc}" data-sys="${esc(p.system_id)}">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <strong>${esc(p.name)}</strong>
-        <span style="color:var(--gold);font-weight:800;">${p.resources}R / ${p.influence}I</span>
+        <span style="color:var(--gold);font-weight:800;">${esc(p.resources)}R / ${esc(p.influence)}I</span>
       </div>
       <div style="font-size:9.5px;color:var(--muted);margin-top:2px;">
-        [${p.system_id}] ${p.trait || "Home"}${p.tech_specialty ? ` • <strong style="color:${TECH_COLOR_HEX[p.tech_specialty]}">${p.tech_specialty.toUpperCase()}</strong>` : ""}
+        [${esc(p.system_id)}] ${esc(p.trait || "Home")}${p.tech_specialty ? ` • <strong style="color:${TECH_COLOR_HEX[p.tech_specialty] || ""}">${U(p.tech_specialty)}</strong>` : ""}
       </div>
       <div style="font-size:10px;color:#93c5fd;margin-top:3px;">${esc(units)} ${p.exhausted ? "• AGOTADO" : "• LISTO"}</div>
     </div>`;
@@ -670,7 +666,7 @@ function renderPlayerMat() {
   const acHtml = (pl.action_cards || []).map(cid => {
     const def = ACTION_CARDS[cid];
     return `<div class="table-card" style="border-left-color:#f59e0b;">
-      <div style="display:flex;justify-content:space-between;"><strong>${esc(def ? def.name : cid)}</strong><span style="font-size:9.5px;color:#fbbf24;">${def?.timing || ""}</span></div>
+      <div style="display:flex;justify-content:space-between;"><strong>${esc(def ? def.name : cid)}</strong><span style="font-size:9.5px;color:#fbbf24;">${esc(def?.timing || "")}</span></div>
       <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(def?.desc || "")}</div>
     </div>`;
   }).join("") || `<div style="color:var(--muted);font-size:11px;">Mano vacía (0 cartas de acción).</div>`;
@@ -690,11 +686,11 @@ function renderPlayerMat() {
   }).join(" ") || `<span style="color:var(--muted);font-size:11px;">Ninguno aún</span>`;
 
   const pnHtml = (pl.promissory_notes_held || []).map(note => {
-    const [issuer, ntype] = note.split(":");
+    const [issuer, ntype] = String(note).split(":");
     const ndef = PROMISSORY_NOTES[ntype];
     const foreign = issuer !== matOpenFaction;
     return `<div class="table-card" style="border-left-color:${fCols[issuer] || "#94a3b8"};${foreign ? "background:rgba(245,197,66,0.08);" : ""}">
-      <strong>${esc(ndef ? ndef.name : ntype)}</strong> <span style="color:${fCols[issuer]};font-size:10px;">(de ${issuer.toUpperCase()})</span>
+      <strong>${esc(ndef ? ndef.name : ntype)}</strong> <span style="color:${fCols[issuer]};font-size:10px;">(de ${U(issuer)})</span>
       <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(ndef?.desc || "")}</div>
     </div>`;
   }).join("");
@@ -705,8 +701,8 @@ function renderPlayerMat() {
     const lim = info.limit !== null ? ` / ${info.limit}` : "";
     const full = info.limit !== null && cnt >= info.limit;
     return `<div class="plastic-cell" style="${full ? "border-color:#f59e0b;" : ""}">
-      <span>${info.name}</span>
-      <strong style="color:${cnt > 0 ? col : "var(--muted)"}">${cnt}${lim}</strong>
+      <span>${esc(info.name)}</span>
+      <strong style="color:${cnt > 0 ? col : "var(--muted)"}">${esc(cnt)}${lim}</strong>
     </div>`;
   }).join("");
 
@@ -717,8 +713,8 @@ function renderPlayerMat() {
     .reverse()
     .map(tr => `<div class="trace-card${tr.validation_error ? " err" : ""}${tr.fallback_used ? " fallback" : ""}">
       <div style="display:flex;justify-content:space-between;">
-        <strong>R${tr.round} ${tr.decision_kind} → ${tr.tool_name || "fallback"}</strong>
-        <span style="color:var(--muted);">${tr.latency_ms ? `${(tr.latency_ms / 1000).toFixed(1)}s` : ""}</span>
+        <strong>R${esc(tr.round)} ${esc(tr.decision_kind)} → ${esc(tr.tool_name || "fallback")}</strong>
+        <span style="color:var(--muted);">${tr.latency_ms ? `${esc((Number(tr.latency_ms) / 1000).toFixed(1))}s` : ""}</span>
       </div>
       <div class="trace-args">${esc(JSON.stringify(tr.tool_args || {}))}</div>
       ${tr.validation_error ? `<div style="color:var(--danger);font-size:10px;margin-top:2px;">Error: ${esc(tr.validation_error)}</div>` : ""}
@@ -730,25 +726,25 @@ function renderPlayerMat() {
       <div class="inspector-box" style="border-left:4px solid ${col}">
         <h4>
           <span style="color:${col};font-size:14px;">${esc(fdef ? fdef.name : matOpenFaction.toUpperCase())}</span>
-          <span class="vp-badge">${pl.vp} / ${state.vp_to_win || 10} PV</span>
+          <span class="vp-badge">${esc(pl.vp)} / ${esc(state.vp_to_win || 10)} PV</span>
         </h4>
         <div style="font-size:11px;color:#cbd5e1;margin-bottom:6px;"><strong>Flagship (${esc(fdef?.flagship || "")}):</strong> ${esc(fdef?.flagshipStats || "")}</div>
         ${(fdef?.abilities || []).map(ab => `<div style="font-size:10.5px;color:var(--muted);margin-bottom:3px;">• ${esc(ab)}</div>`).join("")}
         <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px;">
-          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">TACTIC</div><strong style="font-size:15px;">${pl.tactic_tokens}</strong></div>
-          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">FLEET</div><strong style="font-size:15px;">${pl.fleet_tokens}</strong></div>
-          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">STRATEGY</div><strong style="font-size:15px;">${pl.strategy_tokens}</strong></div>
-          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">TG / COMM</div><strong style="font-size:15px;color:var(--gold);">${pl.trade_goods} / ${pl.commodities}</strong><span style="font-size:9.5px;color:var(--muted);"> (max ${fdef?.commodities || 4})</span></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">TACTIC</div><strong style="font-size:15px;">${esc(pl.tactic_tokens)}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">FLEET</div><strong style="font-size:15px;">${esc(pl.fleet_tokens)}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">STRATEGY</div><strong style="font-size:15px;">${esc(pl.strategy_tokens)}</strong></div>
+          <div class="deal-col"><div style="font-size:9.5px;color:var(--muted);">TG / COMM</div><strong style="font-size:15px;color:var(--gold);">${esc(pl.trade_goods)} / ${esc(pl.commodities)}</strong><span style="font-size:9.5px;color:var(--muted);"> (max ${fdef?.commodities || 4})</span></div>
         </div>
       </div>
 
       <div class="inspector-box">
-        <h4><span>Planetas Controlados (${sum.planetCount})</span><span style="color:var(--gold);">Listos: ${sum.readyRes}R / ${sum.readyInf}I • Total: ${sum.totalRes}R / ${sum.totalInf}I</span></h4>
+        <h4><span>Planetas Controlados (${esc(sum.planetCount)})</span><span style="color:var(--gold);">Listos: ${esc(sum.readyRes)}R / ${esc(sum.readyInf)}I • Total: ${esc(sum.totalRes)}R / ${esc(sum.totalInf)}I</span></h4>
         <div class="planet-cards-grid">${planetsHtml}</div>
       </div>
 
       <div class="inspector-box">
-        <h4><span>Inventario de Plástico en Galaxia</span><span style="color:var(--muted);">Valor flota: ${sum.fleetPlasticValue} rec</span></h4>
+        <h4><span>Inventario de Plástico en Galaxia</span><span style="color:var(--muted);">Valor flota: ${esc(sum.fleetPlasticValue)} rec</span></h4>
         <div class="plastic-grid">${plasticHtml}</div>
       </div>
     </div>
@@ -828,15 +824,15 @@ function renderEventFeed() {
     if (ev.event_type === "COMBAT_ROUND_RESOLVED") {
       const mk = (rolls, label) => (rolls || []).length
         ? `<div class="dice-tray"><span style="color:var(--muted);font-size:9.5px;">${label}:</span>` +
-          rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${UNIT_ABBR[r.unit] || r.unit}:${r.roll}</span>`).join("") + `</div>`
+          rolls.map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${esc(UNIT_ABBR[r.unit] || r.unit)}:${esc(r.roll)}</span>`).join("") + `</div>`
         : "";
       diceHtml = mk(p.attacker_rolls, "Atq") + mk(p.defender_rolls, "Def");
     } else if (ev.event_type === "SPACE_CANNON_FIRED" || ev.event_type === "BOMBARDMENT_RESOLVED") {
-      diceHtml = `<div class="dice-tray">` + (p.rolls || []).map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${r.roll}</span>`).join("") + `</div>`;
+      diceHtml = `<div class="dice-tray">` + (p.rolls || []).map(r => `<span class="dice-pill ${r.hit ? "hit" : "miss"}">${esc(r.roll)}</span>`).join("") + `</div>`;
     }
 
-    html += `<div class="event-row${i === currentIdx ? " current" : ""} ${entry.category}" data-idx="${i}">
-      <div class="event-meta"><span>#${ev.seq} • R${ev.round} ${ev.phase}</span><span>${ev.event_type}</span></div>
+    html += `<div class="event-row${i === currentIdx ? " current" : ""} ${esc(entry.category)}" data-idx="${i}">
+      <div class="event-meta"><span>#${esc(ev.seq)} • R${esc(ev.round)} ${esc(ev.phase)}</span><span>${esc(ev.event_type)}</span></div>
       <div>${esc(formatEventText(ev))}</div>
       ${diceHtml}
     </div>`;
@@ -863,33 +859,33 @@ function renderInspector(state) {
 
   let html = `<div class="inspector-box">
     <h4>
-      <span>Sistema [${esc(sys.system_id)}] (${sys.kind.toUpperCase()})</span>
+      <span>Sistema [${esc(sys.system_id)}] (${U(sys.kind)})</span>
       <button id="btn-focus-sys" style="padding:2px 6px;font-size:10px;">🎯 Enfocar 3D</button>
     </h4>
-    <div class="kv"><span>Coords axiales / Anillo</span><strong>(${sys.coords[0]}, ${sys.coords[1]}) • Anillo ${sys.ring}</strong></div>
-    <div class="kv"><span>Anomalía</span><strong>${sys.anomaly ? sys.anomaly.replace(/_/g, " ").toUpperCase() : "Ninguna"}</strong></div>
-    <div class="kv"><span>Wormhole</span><strong>${sys.wormhole ? sys.wormhole.toUpperCase() : "Ninguno"}</strong></div>
-    <div class="kv"><span>Fichas de Táctica</span><strong>${(sys.command_tokens || []).map(f => `<span style="color:${fCols[f]}">${f.toUpperCase()}</span>`).join(", ") || "Ninguna"}</strong></div>
+    <div class="kv"><span>Coords axiales / Anillo</span><strong>(${esc(sys.coords[0])}, ${esc(sys.coords[1])}) • Anillo ${esc(sys.ring)}</strong></div>
+    <div class="kv"><span>Anomalía</span><strong>${sys.anomaly ? U(String(sys.anomaly).replace(/_/g, " ")) : "Ninguna"}</strong></div>
+    <div class="kv"><span>Wormhole</span><strong>${sys.wormhole ? U(sys.wormhole) : "Ninguno"}</strong></div>
+    <div class="kv"><span>Fichas de Táctica</span><strong>${(sys.command_tokens || []).map(f => `<span style="color:${fCols[f]}">${U(f)}</span>`).join(", ") || "Ninguna"}</strong></div>
     <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
       <span style="font-size:10px;color:var(--muted);">Adyacentes:</span>
-      ${adjs.map(a => `<span class="token-chip" data-sys="${a.id}">${a.via !== "adj" ? `🌀${a.via[0]} ` : ""}${a.id}</span>`).join("")}
+      ${adjs.map(a => `<span class="token-chip" data-sys="${esc(a.id)}">${a.via !== "adj" ? `🌀${esc(String(a.via)[0])} ` : ""}${esc(a.id)}</span>`).join("")}
     </div>
   </div>`;
 
   if (sys.planets.length > 0) {
     html += `<div class="inspector-box"><h4>Planetas (${sys.planets.length})</h4>`;
     for (const p of sys.planets) {
-      const unitsStr = Object.entries(p.units || {}).map(([u, c]) => `${c}× ${UNIT_INFO[u]?.name || u}`).join(", ") || "Sin unidades";
+      const unitsStr = Object.entries(p.units || {}).map(([u, c]) => `${c}× ${UNIT_INFO[u]?.name || u}`).join(", ") || "Sin unidades"; // escaped below
       const tCol = p.trait ? TRAIT_COLORS[p.trait] : "var(--muted)";
       html += `<div style="padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <strong>${esc(p.name)}</strong>
-          <span style="color:${p.owner ? fCols[p.owner] : "var(--muted)"};font-weight:700;">${p.owner ? p.owner.toUpperCase() : "NEUTRAL"} ${p.exhausted ? "(Agotado)" : "(Listo)"}</span>
+          <span style="color:${p.owner ? fCols[p.owner] : "var(--muted)"};font-weight:700;">${p.owner ? U(p.owner) : "NEUTRAL"} ${p.exhausted ? "(Agotado)" : "(Listo)"}</span>
         </div>
         <div style="font-size:10.5px;color:var(--muted);margin-top:2px;">
-          Res: <strong style="color:var(--gold)">${p.resources}</strong> | Inf: <strong style="color:#7dd3fc">${p.influence}</strong>
-          ${p.trait ? ` | <span style="color:${tCol}">${p.trait}</span>` : ""}
-          ${p.tech_specialty ? ` | <strong style="color:${TECH_COLOR_HEX[p.tech_specialty]}">Skip ${p.tech_specialty}</strong>` : ""}
+          Res: <strong style="color:var(--gold)">${esc(p.resources)}</strong> | Inf: <strong style="color:#7dd3fc">${esc(p.influence)}</strong>
+          ${p.trait ? ` | <span style="color:${tCol || "var(--muted)"}">${esc(p.trait)}</span>` : ""}
+          ${p.tech_specialty ? ` | <strong style="color:${TECH_COLOR_HEX[p.tech_specialty] || ""}">Skip ${esc(p.tech_specialty)}</strong>` : ""}
         </div>
         <div style="font-size:10.5px;margin-top:2px;color:#cbd5e1;">Guarnición: ${esc(unitsStr)}</div>
       </div>`;
@@ -906,9 +902,9 @@ function renderInspector(state) {
       const uRows = Object.entries(fl.units || {}).map(([u, c]) => {
         const d = fl.damaged?.[u] || 0;
         const info = UNIT_INFO[u];
-        return `<div class="kv"><span>${c}× ${info?.name || u}${d > 0 ? ` <strong style="color:#fb923c">(${d} dañ.)</strong>` : ""}</span><span style="color:var(--muted);">C:${info?.combat || "-"} M:${info?.move ?? "-"} Cap:${info?.cap ?? 0}</span></div>`;
+        return `<div class="kv"><span>${esc(c)}× ${esc(info?.name || u)}${d > 0 ? ` <strong style="color:#fb923c">(${esc(d)} dañ.)</strong>` : ""}</span><span style="color:var(--muted);">C:${info?.combat || "-"} M:${info?.move ?? "-"} Cap:${info?.cap ?? 0}</span></div>`;
       }).join("");
-      html += `<div style="margin-bottom:6px;"><strong style="color:${fCols[fid]}">${fid.toUpperCase()}</strong>${uRows}</div>`;
+      html += `<div style="margin-bottom:6px;"><strong style="color:${fCols[fid]}">${U(fid)}</strong>${uRows}</div>`;
     }
   }
   html += `</div>`;
@@ -933,7 +929,7 @@ function renderDiplomacyTab() {
   const fCols = store.factionColors;
 
   if (visible.length === 0) {
-    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Sin mensajes ni tratos diplomáticos hasta el evento #${curSeq === Infinity ? 0 : curSeq}.</div>`;
+    pane.innerHTML = `<div style="color: var(--muted); padding: 12px;">Sin mensajes ni tratos diplomáticos hasta el evento #${curSeq === Infinity ? 0 : esc(curSeq)}.</div>`;
     return;
   }
 
@@ -941,12 +937,12 @@ function renderDiplomacyTab() {
     if (m.kind === "message") {
       const badgeCls = m.channel === "private" ? "private" : "public";
       const recStr = m.channel === "private" && (m.recipients || []).length
-        ? m.recipients.map(r => r.toUpperCase()).join(", ")
+        ? m.recipients.map(r => String(r).toUpperCase()).join(", ")
         : "TODOS";
       return `<div class="inspector-box" style="cursor:pointer;" data-fidx="${m.frameIdx}">
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted);margin-bottom:4px;">
           <span><strong style="color:${fCols[m.sender] || "#fff"}">${esc((m.sender || "").toUpperCase())}</strong> → ${esc(recStr)}</span>
-          <span>R${m.round} <span class="diplo-badge ${badgeCls}">${esc(m.channel)}</span></span>
+          <span>R${esc(m.round)} <span class="diplo-badge ${badgeCls}">${esc(m.channel)}</span></span>
         </div>
         <div style="font-size:11.5px;line-height:1.45;">${esc(m.content)}</div>
       </div>`;
@@ -963,7 +959,7 @@ function renderDiplomacyTab() {
     return `<div class="inspector-box" style="cursor:pointer;" data-fidx="${m.frameIdx}">
       <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted);margin-bottom:4px;">
         <span><strong style="color:${fCols[m.proposer] || "#fff"}">${esc((m.proposer || "").toUpperCase())}</strong> ⇄ <strong style="color:${fCols[m.target] || "#fff"}">${esc((m.target || "").toUpperCase())}</strong></span>
-        <span>R${m.round} <span class="diplo-badge ${badgeCls}">${badgeTxt}</span></span>
+        <span>R${esc(m.round)} <span class="diplo-badge ${badgeCls}">${badgeTxt}</span></span>
       </div>
       ${m.offer || m.request ? `<div class="deal-grid">
         <div class="deal-col"><div style="font-size:9px;color:var(--muted);">OFRECE</div><strong>${esc(formatBundleText(m.offer))}</strong></div>
@@ -994,12 +990,12 @@ function renderLlmTab() {
     const cachePct = totIn > 0 ? ((s.cacheRead / totIn) * 100).toFixed(0) : "0";
     const avgSec = s.calls > 0 ? (s.totalLatencyMs / s.calls / 1000).toFixed(1) : "0.0";
     rows += `<tr>
-      <td><strong style="color:${fCols[f]}">${f.toUpperCase()}</strong><div style="font-size:9px;color:var(--muted);">${esc(s.model)}</div></td>
+      <td><strong style="color:${fCols[f]}">${U(f)}</strong><div style="font-size:9px;color:var(--muted);">${esc(s.model)}</div></td>
       <td>${s.calls} (${s.fallbacks} fb)</td>
-      <td>${compPct}%</td>
-      <td>${cachePct}%</td>
-      <td>${avgSec}s</td>
-      <td>$${s.cost.toFixed(3)}</td>
+      <td>${esc(compPct)}%</td>
+      <td>${esc(cachePct)}%</td>
+      <td>${esc(avgSec)}s</td>
+      <td>$${esc(s.cost.toFixed(3))}</td>
     </tr>`;
   }
 
@@ -1007,8 +1003,8 @@ function renderLlmTab() {
   const traceHtml = near.map(tr => `
     <div class="trace-card${tr.validation_error ? " err" : ""}${tr.fallback_used ? " fallback" : ""}" style="cursor:pointer;" data-fidx="${tr.frameIdx}">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span><strong style="color:${fCols[tr.player_id]}">${(tr.player_id || "").toUpperCase()}</strong> • ${esc(tr.decision_kind)}</span>
-        <span style="font-size:9.5px;color:var(--muted);">R${tr.round} • ${tr.latency_ms ? `${(tr.latency_ms / 1000).toFixed(1)}s` : "fb"}</span>
+        <span><strong style="color:${fCols[tr.player_id]}">${U(tr.player_id)}</strong> • ${esc(tr.decision_kind)}</span>
+        <span style="font-size:9.5px;color:var(--muted);">R${esc(tr.round)} • ${tr.latency_ms ? `${esc((Number(tr.latency_ms) / 1000).toFixed(1))}s` : "fb"}</span>
       </div>
       <div style="margin-top:2px;font-weight:700;color:#e2e8f0;">${tr.fallback_used ? "⚠ Fallback heurístico" : `🔧 ${esc(tr.tool_name)}`}</div>
       <div class="trace-args">${esc(JSON.stringify(tr.tool_args || {}))}</div>
@@ -1047,9 +1043,9 @@ function renderTokensTab(state) {
       .filter(s => (s.command_tokens || []).includes(f))
       .map(s => s.system_id).sort();
     const chips = sids.length
-      ? sids.map(sid => `<span class="token-chip" data-sys="${sid}" style="border-color:${col}">▲ ${sid}</span>`).join(" ")
+      ? sids.map(sid => `<span class="token-chip" data-sys="${esc(sid)}" style="border-color:${col}">▲ ${esc(sid)}</span>`).join(" ")
       : `<span style="color:var(--muted)">—</span>`;
-    liveRows += `<tr><td><strong style="color:${col}">${f.toUpperCase()}</strong></td><td>${chips}</td></tr>`;
+    liveRows += `<tr><td><strong style="color:${col}">${U(f)}</strong></td><td>${chips}</td></tr>`;
   }
 
   const rounds = Object.keys(store.tokensByRound).map(Number).sort((a, b) => b - a);
@@ -1062,18 +1058,18 @@ function renderTokensTab(state) {
       const entries = (rMap[f] || []).filter(e => e.seq <= curSeq);
       if (entries.length) any = true;
       const chips = entries.length
-        ? entries.map(e => `<span class="token-chip" data-sys="${e.system_id}" style="border-color:${col};${e.removed ? "opacity:0.45;text-decoration:line-through;" : ""}">▲ ${e.system_id}</span>`).join(" ")
+        ? entries.map(e => `<span class="token-chip" data-sys="${esc(e.system_id)}" style="border-color:${col};${e.removed ? "opacity:0.45;text-decoration:line-through;" : ""}">▲ ${esc(e.system_id)}</span>`).join(" ")
         : `<span style="color:var(--muted)">—</span>`;
-      rRows += `<tr><td><strong style="color:${col}">${f.toUpperCase()}</strong></td><td>${chips}</td></tr>`;
+      rRows += `<tr><td><strong style="color:${col}">${U(f)}</strong></td><td>${chips}</td></tr>`;
     }
     if (any) {
-      histHtml += `<div class="inspector-box"><h4>Ronda ${r}${r === state.round ? " (Actual)" : ""}</h4><table class="token-matrix"><tbody>${rRows}</tbody></table></div>`;
+      histHtml += `<div class="inspector-box"><h4>Ronda ${esc(r)}${r === state.round ? " (Actual)" : ""}</h4><table class="token-matrix"><tbody>${rRows}</tbody></table></div>`;
     }
   }
 
   pane.innerHTML = `
     <div class="inspector-box">
-      <h4><span>Fichas Activas en Tablero (R${state.round})</span>${spotlightFaction ? `<button class="spotlight-btn on" id="clear-spot">Quitar filtro</button>` : ""}</h4>
+      <h4><span>Fichas Activas en Tablero (R${esc(state.round)})</span>${spotlightFaction ? `<button class="spotlight-btn on" id="clear-spot">Quitar filtro</button>` : ""}</h4>
       <table class="token-matrix"><tbody>${liveRows}</tbody></table>
     </div>
     <div style="font-size:10px;color:var(--muted);text-transform:uppercase;margin:8px 0 4px;">Historial por Ronda</div>
@@ -1140,7 +1136,7 @@ function renderChartsTab(state) {
     linesSvg += `<polyline fill="none" stroke="${col}" stroke-width="2.2" points="${pts}" />`;
     rounds.forEach((r, i) => {
       const cx = xFor(i), cy = yFor(getVal(store.roundMetrics[r], f));
-      linesSvg += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.2" fill="${col}" stroke="#050914" stroke-width="1"><title>${f.toUpperCase()} R${r}: ${getVal(store.roundMetrics[r], f)}</title></circle>`;
+      linesSvg += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.2" fill="${col}" stroke="#050914" stroke-width="1"><title>${U(f)} R${esc(r)}: ${esc(getVal(store.roundMetrics[r], f))}</title></circle>`;
     });
   }
 
@@ -1151,11 +1147,11 @@ function renderChartsTab(state) {
 
   const compRows = sums.map(({ f, pl, sum }) => `
     <tr>
-      <td><strong style="color:${fCols[f]}">${f.toUpperCase()}</strong></td>
-      <td><strong>${pl.vp}</strong></td>
-      <td>${sum.totalRes}/${sum.totalInf}</td>
-      <td>${sum.totalShips} (${sum.fleetPlasticValue}r)</td>
-      <td>${pl.technologies.length}</td>
+      <td><strong style="color:${fCols[f]}">${U(f)}</strong></td>
+      <td><strong>${esc(pl.vp)}</strong></td>
+      <td>${esc(sum.totalRes)}/${esc(sum.totalInf)}</td>
+      <td>${esc(sum.totalShips)} (${esc(sum.fleetPlasticValue)}r)</td>
+      <td>${esc(pl.technologies.length)}</td>
     </tr>
   `).join("");
 
@@ -1167,11 +1163,11 @@ function renderChartsTab(state) {
         ${gridSvg}${linesSvg}
       </svg>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;font-size:10px;">
-        ${factions.map(f => `<span><span class="faction-dot" style="background:${fCols[f]};width:8px;height:8px;"></span> ${f.toUpperCase()}</span>`).join("")}
+        ${factions.map(f => `<span><span class="faction-dot" style="background:${fCols[f]};width:8px;height:8px;"></span> ${U(f)}</span>`).join("")}
       </div>
     </div>
     <div class="inspector-box">
-      <h4>Balance de Poder Actual (R${state.round})</h4>
+      <h4>Balance de Poder Actual (R${esc(state.round)})</h4>
       <table class="token-matrix">
         <thead><tr><th>Facción</th><th>PV</th><th>R/I</th><th>Flota</th><th>Tech</th></tr></thead>
         <tbody>${compRows}</tbody>
@@ -1276,12 +1272,27 @@ function goToFrame(idx, triggerVfx = true) {
 // Log Loading & LIVE Polling
 // ---------------------------------------------------------------------------
 
-function processText(text, resetAll = true) {
-  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+// Character offset (into the fetched/loaded text) up to which complete lines were ingested.
+// The log is append-only, so LIVE polls only split & parse the new tail.
+let ingestedChars = 0;
+
+// Complete (newline-terminated) lines of text[start:]. A trailing partial line is only included when
+// `includeTail` (whole file loaded from disk); in LIVE mode it is left for the next poll.
+function sliceCompleteLines(text, start, includeTail) {
+  let end = includeTail ? text.length : text.lastIndexOf("\n") + 1;
+  if (end < start) end = start;
+  const lines = text.slice(start, end).split(/\r?\n/).filter(l => l.trim().length > 0);
+  return { lines, end };
+}
+
+function processText(text, resetAll = true, { includeTail = true, quiet = false } = {}) {
+  const start = resetAll ? 0 : ingestedChars;
+  const { lines, end } = sliceCompleteLines(text, start, includeTail);
+  ingestedChars = end;
   const wasAtEnd = store.length === 0 || currentIdx >= store.length - 1;
   const added = store.ingestLines(lines, resetAll);
   if (!store.matchHeader || store.length === 0) {
-    if (resetAll) alert("Archivo .jsonl inválido (no se encontró match_header).");
+    if (resetAll && !quiet) alert("Archivo .jsonl inválido (no se encontró match_header).");
     return false;
   }
   if (!added && !resetAll) return true;
@@ -1308,30 +1319,52 @@ function processText(text, resetAll = true) {
 
 async function loadLogUrl(url) {
   stopPlayback();
-  activeLogUrl = url;
-  const sep = url.includes("?") ? "&" : "?";
-  const resp = await fetch(`${url}${sep}_t=${Date.now()}`, { cache: "no-store" });
+  const safe = safeLogUrl(url);
+  if (!safe) {
+    console.warn("Refusing to load log from non same-origin / non .jsonl URL:", url);
+    alert("Solo se pueden cargar logs .jsonl del mismo servidor (ruta relativa, p. ej. /logs/partida.jsonl).");
+    return;
+  }
+  if (liveTimer && safe !== activeLogUrl) stopLiveMode();
+  activeLogUrl = safe;
+  const sep = safe.includes("?") ? "&" : "?";
+  const resp = await fetch(`${safe}${sep}_t=${Date.now()}`, { cache: "no-store" });
   if (resp.ok) processText(await resp.text(), true);
 }
 
+// A file picked from disk replaces any served log: LIVE polling must not overwrite it.
+async function loadLocalLogFile(file) {
+  stopPlayback();
+  stopLiveMode();
+  activeLogUrl = null;
+  processText(await file.text(), true);
+}
+
+let livePollInFlight = false;
+
 async function pollLiveLog() {
-  if (!activeLogUrl) return;
+  if (!activeLogUrl || livePollInFlight) return;
+  livePollInFlight = true;
   try {
     const sep = activeLogUrl.includes("?") ? "&" : "?";
     const resp = await fetch(`${activeLogUrl}${sep}_t=${Date.now()}`, { cache: "no-store" });
     if (!resp.ok) return;
     const text = await resp.text();
-    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
-    if (lines.length > store.lastLoadedLineCount) {
-      processText(text, store.lastLoadedLineCount === 0);
+    if (store.length === 0 || text.length < ingestedChars) {
+      // First load, or the file was truncated/replaced: rebuild from scratch.
+      processText(text, true, { includeTail: false, quiet: true });
+    } else if (text.length > ingestedChars) {
+      processText(text, false, { includeTail: false });
     }
   } catch (err) {
     console.warn("Live poll error:", err);
+  } finally {
+    livePollInFlight = false;
   }
 }
 
 function startLiveMode() {
-  if (!activeLogUrl) {
+  if (!activeLogUrl || !safeLogUrl(activeLogUrl)) {
     alert("El modo LIVE requiere cargar una partida servida desde `tibench view`.");
     return;
   }
@@ -1769,7 +1802,7 @@ async function main() {
   // File load & drag-drop
   document.getElementById("file-input").onchange = async e => {
     const file = e.target.files[0];
-    if (file) processText(await file.text(), true);
+    if (file) loadLocalLogFile(file);
   };
   window.addEventListener("dragover", e => e.preventDefault());
   window.addEventListener("drop", async e => {
@@ -1781,7 +1814,7 @@ async function main() {
       if (!hangarOpen) openHangarModal();
       await handleCustomModelFile(file);
     } else {
-      processText(await file.text(), true);
+      loadLocalLogFile(file);
     }
   });
 
@@ -1804,7 +1837,11 @@ async function main() {
 
   // Auto-load ?log=... query parameter (supports &live=1 &frame=N), or auto-open default demo on GitHub Pages
   const params = new URLSearchParams(window.location.search);
-  const logUrl = params.get("log") || (staticMode ? defaultUrl : null);
+  const rawLog = params.get("log");
+  const logUrl = rawLog ? safeLogUrl(rawLog) : (staticMode ? defaultUrl : null);
+  if (rawLog && !logUrl) {
+    console.warn("Ignoring ?log= that is not a same-origin relative .jsonl path:", rawLog);
+  }
   const wantLive = params.get("live") === "1" || params.get("live") === "true";
   const startFrame = params.get("frame") ? Number(params.get("frame")) : null;
   if (logUrl) {

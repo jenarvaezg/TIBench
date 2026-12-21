@@ -3,7 +3,7 @@ name = "tibench"
 version = "0.1.0"
 description = "TI4-Bench: Deterministic multi-agent LLM strategy benchmark based on Twilight Imperium 4th Edition (TI4-Lite v1)"
 readme = "docs/SPEC.md"
-requires-python = ">=3.15"
+requires-python = ">=3.11"  # StrEnum / datetime.UTC; CI tests 3.11 and the .python-version dev interpreter
 dependencies = [
     "pydantic>=2.12.0",
     "tenacity>=9.0.0",
@@ -39,7 +39,7 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
-target-version = "py315"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
