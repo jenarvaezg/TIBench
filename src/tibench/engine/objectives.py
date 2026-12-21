@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Collection
 
 from tibench.engine.map_gen import get_adjacent_systems
 from tibench.engine.models import AuthoritativeState, PlanetState
@@ -41,6 +42,51 @@ def available_tech_specialties(state: AuthoritativeState, faction: FactionId) ->
         if p.tech_specialty is not None and not p.exhausted:
             counts[p.tech_specialty] = counts.get(p.tech_specialty, 0) + 1
     return counts
+
+
+def tech_specialty_planets_to_exhaust(
+    state: AuthoritativeState,
+    faction: FactionId,
+    tech_id: str,
+    owned_techs: set[str],
+    exclude: Collection[str] = (),
+    ignore_one_non_upgrade_prereq: bool = False,
+) -> list[str] | None:
+    """Ready tech-specialty planets that must be exhausted to research `tech_id` (LRR 90.14).
+
+    Prerequisites already met by owned technologies need no planet. Each remaining prerequisite consumes one
+    ready planet with the matching specialty (cheapest planets first, deterministic). Jol-Nar's free
+    "ignore one prerequisite" is used before any planet. Returns [] when nothing needs exhausting and None
+    when the prerequisites cannot be met.
+    """
+    tech = TECHNOLOGIES.get(tech_id)
+    if tech is None:
+        return None
+    owned_counts: dict[TechColor, int] = {}
+    for oid in owned_techs:
+        odef = TECHNOLOGIES.get(oid)
+        if odef is not None:
+            owned_counts[odef.color] = owned_counts.get(odef.color, 0) + 1
+    free_skips = 1 if ignore_one_non_upgrade_prereq and tech.color != TechColor.UNIT_UPGRADE else 0
+    ready_spec = sorted(
+        (
+            p
+            for p in controlled_planets(state, faction)
+            if p.tech_specialty is not None and not p.exhausted and p.planet_id not in exclude
+        ),
+        key=lambda p: (p.resources + p.influence, p.planet_id),
+    )
+    chosen: list[str] = []
+    for color in sorted(tech.prerequisites, key=lambda c: c.value):
+        need = max(0, tech.prerequisites[color] - owned_counts.get(color, 0))
+        skip = min(need, free_skips)
+        need -= skip
+        free_skips -= skip
+        cands = [p.planet_id for p in ready_spec if p.tech_specialty == color][:need]
+        if len(cands) < need:
+            return None
+        chosen.extend(cands)
+    return chosen
 
 
 def can_score_objective(
@@ -302,10 +348,11 @@ def select_planets_for_spend(
     faction: FactionId,
     required: int,
     kind: str,
+    exclude: Collection[str] = (),
 ) -> tuple[list[str], int] | None:
     """Helper for bots/auto-pay: greedily choose ready planets + minimal TG to pay `required`."""
     player = state.players[faction]
-    ready = [p for p in controlled_planets(state, faction) if not p.exhausted]
+    ready = [p for p in controlled_planets(state, faction) if not p.exhausted and p.planet_id not in exclude]
     if kind == "resources":
         # Prefer planets with higher resources-to-influence ratio
         ready.sort(key=lambda p: (p.resources - p.influence, p.resources, p.planet_id), reverse=True)
@@ -329,3 +376,29 @@ def select_planets_for_spend(
     if needed_tg <= player.trade_goods:
         return chosen, needed_tg
     return None
+
+
+def tech_research_payment(
+    state: AuthoritativeState,
+    faction: FactionId,
+    tech_id: str,
+    cost: int,
+) -> tuple[list[str], list[str], int] | None:
+    """(specialty planets to exhaust, planets spent for resources, trade goods) to research `tech_id` paying
+    `cost` resources, or None if impossible. Specialty planets exhausted to skip prerequisites (LRR 90.14)
+    cannot also be spent for their resources."""
+    spec = tech_specialty_planets_to_exhaust(
+        state,
+        faction,
+        tech_id,
+        set(state.players[faction].technologies),
+        ignore_one_non_upgrade_prereq=(faction == FactionId.JOL_NAR),
+    )
+    if spec is None:
+        return None
+    if cost <= 0:
+        return spec, [], 0
+    pay = select_planets_for_spend(state, faction, cost, "resources", exclude=spec)
+    if pay is None:
+        return None
+    return spec, pay[0], pay[1]

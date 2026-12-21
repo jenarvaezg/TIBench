@@ -40,6 +40,7 @@ from tibench.engine.objectives import (
     controlled_planets,
     ready_influence,
     ready_resources,
+    tech_research_payment,
 )
 from tibench.rules.cards import AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
@@ -736,7 +737,7 @@ class HeuristicBot:
             return None
         return UnitBuild(planet_id=planet_id, units=builds)
 
-    def _pick_best_tech(self, state: AuthoritativeState, pid: FactionId) -> str | None:
+    def _pick_best_tech(self, state: AuthoritativeState, pid: FactionId, cost: int = 0) -> str | None:
         pl = state.players[pid]
         owned = set(pl.technologies)
         specs = available_tech_specialties(state, pid)
@@ -745,6 +746,7 @@ class HeuristicBot:
             tid
             for tid in TECHNOLOGIES
             if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=ignore_one)
+            and (cost <= 0 or tech_research_payment(state, pid, tid, cost) is not None)
         ]
         if not eligible:
             return None
@@ -783,7 +785,7 @@ class HeuristicBot:
             return ResolveSecondaryAction(card_id=card, accept=False)
 
         if card == StrategyCardId.TECHNOLOGY:
-            best_t = self._pick_best_tech(state, pid)
+            best_t = self._pick_best_tech(state, pid, cost=0 if pid == FactionId.JOL_NAR else 4)
             can_afford = pid == FactionId.JOL_NAR or (ready_resources(state, pid) + pl.trade_goods) >= 4
             if best_t and pl.strategy_tokens >= 1 and can_afford:
                 return ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": best_t})

@@ -18,6 +18,7 @@ from tibench.engine.objectives import (
     controlled_planets,
     ready_influence,
     ready_resources,
+    tech_research_payment,
 )
 from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
@@ -519,10 +520,13 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         if card == StrategyCardId.TECHNOLOGY:
             owned = set(pl.technologies)
             specs = available_tech_specialties(state, pid)
+            sec_cost = 0 if pid == FactionId.JOL_NAR else 4
+            # Eligible AND payable (specialty planets exhausted for prerequisites cannot also pay the cost).
             extra["eligible_techs"] = [
                 tid
                 for tid in TECHNOLOGIES
                 if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+                and tech_research_payment(state, pid, tid, sec_cost) is not None
             ]
         return {"kind": kind, **decision.context, **extra}
 
