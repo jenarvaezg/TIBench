@@ -12,9 +12,10 @@ import os
 import sys
 import webbrowser
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 from tibench.bots import AgentProtocol, HeuristicBot, RandomBot, run_match
-from tibench.engine import GameEngine, MatchLogger, replay_match
+from tibench.engine import GameEngine, MatchLogger, ReplayVerificationError, replay_match
 from tibench.eval import PromiseJudgeBackend, analyze_match_diplomacy, evaluate_deal_reliability
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
 from tibench.rules.types import FactionId
@@ -142,7 +143,20 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def cmd_verify_replay(args: argparse.Namespace) -> int:
-    state, count = replay_match(args.log, verify_hashes=True)
+    try:
+        state, count = replay_match(args.log, verify_hashes=True)
+    except FileNotFoundError:
+        print(f"ERROR: log file not found: {args.log}", file=sys.stderr)
+        return 2
+    except IsADirectoryError:
+        print(f"ERROR: expected a .jsonl file, got a directory: {args.log}", file=sys.stderr)
+        return 2
+    except ReplayVerificationError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:  # unreadable file / malformed JSON line
+        print(f"ERROR: could not replay {args.log}: {exc}", file=sys.stderr)
+        return 1
     print(
         f"OK: Replayed {count} events from {args.log} with 100% matching SHA-256 state hashes. "
         f"Winner={state.winner.value if state.winner else None}, round={state.round}."
@@ -187,7 +201,7 @@ def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
 
 def cmd_tournament(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
-    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    seeds = args.seeds
     cfg = TournamentConfig(
         models=list(args.model),
         seeds=seeds,
@@ -223,7 +237,103 @@ def cmd_tournament(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(text: str) -> int:
+    try:
+        val = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got '{text}'") from None
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {val}")
+    return val
+
+
+def _non_negative_int(text: str) -> int:
+    try:
+        val = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got '{text}'") from None
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {val}")
+    return val
+
+
+def _port(text: str) -> int:
+    try:
+        val = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a TCP port number, got '{text}'") from None
+    if not 0 <= val <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be in 0..65535, got {val}")
+    return val
+
+
+def _seed_list(text: str) -> list[int]:
+    seeds: list[int] = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            seeds.append(int(part))
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"seeds must be comma-separated integers (e.g. 42,7,101); '{part}' is not an integer"
+            ) from None
+    if not seeds:
+        raise argparse.ArgumentTypeError("at least one seed is required")
+    return seeds
+
+
 _VIEWER_SERVED_DIRS = frozenset({"viewer", "logs"})
+_HEADER_SNIFF_BYTES = 4 * 1024 * 1024
+
+
+def _is_match_log(fp: Path) -> bool:
+    """True if the file's first line is a `match_header` record (excludes errors.jsonl etc.)."""
+    try:
+        with fp.open("rb") as fh:
+            first = fh.readline(_HEADER_SNIFF_BYTES)
+    except OSError:
+        return False
+    try:
+        rec = json.loads(first)
+    except ValueError:
+        # Header longer than the sniff window: fall back to a substring check.
+        return b'"record_type":"match_header"' in first or b'"record_type": "match_header"' in first
+    return isinstance(rec, dict) and rec.get("record_type") == "match_header"
+
+
+def _list_match_logs(root: Path) -> list[dict[str, object]]:
+    """Match logs under root/logs, newest first. Broken symlinks / unreadable / non-match files are skipped."""
+    logs_dir = root / "logs"
+    if not logs_dir.is_dir():
+        return []
+    logs_real = logs_dir.resolve()
+    entries: list[tuple[float, dict[str, object]]] = []
+    for fp in logs_dir.rglob("*.jsonl"):
+        try:
+            rel_parts = fp.relative_to(logs_dir).parts
+            if any(part.startswith(".") for part in rel_parts):
+                continue
+            if not fp.resolve().is_relative_to(logs_real):
+                continue  # symlink escaping logs/: the file server would 404 it anyway
+            st = fp.stat()
+        except (OSError, ValueError):
+            continue  # dangling symlink, permission error, ...
+        if not _is_match_log(fp):
+            continue
+        entries.append(
+            (
+                st.st_mtime,
+                {
+                    "name": fp.relative_to(logs_dir).as_posix(),
+                    "url": "/" + quote(fp.relative_to(root).as_posix(), safe="/"),
+                    "size": st.st_size,
+                },
+            )
+        )
+    entries.sort(key=lambda e: e[0], reverse=True)
+    return [item for _, item in entries]
 
 
 def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandler]:
@@ -250,25 +360,36 @@ def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandle
 
         def _is_allowed_path(self, url_path: str) -> bool:
             """Only expose the viewer bundle and match logs, never the project root (.env, .git)."""
-            from urllib.parse import unquote
-
-            parts = [p for p in unquote(url_path).split("/") if p]
+            decoded = unquote(url_path)
+            if "\x00" in decoded or "\\" in decoded:
+                return False
+            parts = [p for p in decoded.split("/") if p]
             if not parts or parts[0] not in _VIEWER_SERVED_DIRS:
                 return False
             if any(p.startswith(".") for p in parts):
                 return False
             # Reject symlinks/.. that resolve outside the allowed directory.
-            resolved = Path(self.translate_path(url_path)).resolve()
-            return resolved.is_relative_to((root / parts[0]).resolve())
+            try:
+                resolved = Path(self.translate_path(url_path)).resolve()
+                return resolved.is_relative_to((root / parts[0]).resolve())
+            except (OSError, ValueError, RuntimeError):  # NUL bytes, symlink loops, ...
+                return False
+
+        def send_head(self):  # type: ignore[override]
+            try:
+                return super().send_head()
+            except (OSError, ValueError):
+                self.send_error(404)
+                return None
 
         def do_HEAD(self) -> None:
-            if not self._is_allowed_path(self.path.split("?", 1)[0]):
+            if not self._is_allowed_path(self.path.split("?", 1)[0].split("#", 1)[0]):
                 self.send_error(404)
                 return
             super().do_HEAD()
 
         def do_GET(self) -> None:
-            url_path = self.path.split("?", 1)[0]
+            url_path = self.path.split("?", 1)[0].split("#", 1)[0]
             if url_path in ("", "/"):
                 self.send_response(302)
                 self.send_header("Location", "/viewer/index.html")
@@ -278,24 +399,7 @@ def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandle
                 self.send_error(404)
                 return
             if url_path == "/api/logs":
-                logs_dir = root / "logs"
-                items: list[dict[str, object]] = []
-                if logs_dir.is_dir():
-                    files = sorted(
-                        logs_dir.rglob("*.jsonl"),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    for fp in files:
-                        rel = fp.relative_to(root).as_posix()
-                        items.append(
-                            {
-                                "name": fp.relative_to(logs_dir).as_posix(),
-                                "url": f"/{rel}",
-                                "size": fp.stat().st_size,
-                            }
-                        )
-                body = json.dumps(items).encode("utf-8")
+                body = json.dumps(_list_match_logs(root)).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -307,29 +411,59 @@ def _make_viewer_handler(root: Path) -> type[http.server.SimpleHTTPRequestHandle
     return ViewerHTTPHandler
 
 
+def _viewer_root() -> Path:
+    """Project root containing viewer/ and logs/ (only exists in a source checkout)."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _view_query_for_log(log: str | None, root: Path) -> str:
+    """`?log=/logs/...` for a log the server can serve, else "" (with a warning on stderr)."""
+    if not log:
+        return ""
+    log_path = Path(log).resolve()
+    if not log_path.is_file():
+        print(f"WARNING: --log {log} does not exist; opening the viewer without it.", file=sys.stderr)
+        return ""
+    logs_dir = (root / "logs").resolve()
+    if not log_path.is_relative_to(logs_dir):
+        print(
+            f"WARNING: --log {log} is outside {logs_dir}; the viewer server only serves logs/. "
+            "Copy it there or load it with the viewer's file picker.",
+            file=sys.stderr,
+        )
+        return ""
+    return "?log=" + quote(f"/{log_path.relative_to(root.resolve()).as_posix()}", safe="/")
+
+
 def cmd_view(args: argparse.Namespace) -> int:
-    root = Path(__file__).resolve().parents[2]
+    root = _viewer_root()
     viewer_dir = root / "viewer"
-    if not viewer_dir.exists():
-        print(f"Error: viewer directory not found at {viewer_dir}", file=sys.stderr)
-        return 1
+    if not (viewer_dir / "index.html").is_file():
+        print(
+            f"ERROR: viewer bundle not found at {viewer_dir}. `tibench view` needs a source checkout "
+            "(git clone + `uv sync`); the viewer is not shipped in the wheel. "
+            "Alternatively serve viewer/ with any static HTTP server.",
+            file=sys.stderr,
+        )
+        return 2
+
+    query = _view_query_for_log(args.log, root)
 
     # Serve project root so both /viewer/index.html, /viewer/wasm/*.wasm and /logs/*.jsonl are accessible
     handler = _make_viewer_handler(root)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
-
-    query = ""
-    if args.log:
-        log_path = Path(args.log).resolve()
-        try:
-            rel = log_path.relative_to(root).as_posix()
-            query = f"?log=/{rel}"
-        except ValueError:
-            query = ""
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    except OSError as exc:
+        print(
+            f"ERROR: cannot listen on 127.0.0.1:{args.port} ({exc.strerror or exc}). "
+            "Is another viewer running? Pick another port with --port.",
+            file=sys.stderr,
+        )
+        return 2
 
     url = f"http://127.0.0.1:{args.port}/viewer/index.html{query}"
-    print(f"TI4-Bench Replay Viewer running at: {url}")
-    print("Press Ctrl+C to stop.")
+    print(f"TI4-Bench Replay Viewer running at: {url}", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
     if not args.no_open:
         webbrowser.open(url)
     try:
@@ -350,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sim.add_argument("--players", type=int, choices=(4, 6), default=6)
     p_sim.add_argument("--seed", type=int, default=42)
     p_sim.add_argument("--bots", choices=("heuristic", "random", "mixed"), default="heuristic")
-    p_sim.add_argument("--max-rounds", type=int, default=9)
+    p_sim.add_argument("--max-rounds", type=_positive_int, default=9)
     p_sim.add_argument("--match-id", type=str, default=None)
     p_sim.add_argument("--out", type=str, default=None)
     p_sim.set_defaults(func=cmd_simulate)
@@ -360,8 +494,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--seed", type=int, default=42)
     p_bench.add_argument("--default", type=str, default="mock:heuristic", help="Default agent spec (e.g. mock:heuristic, heuristic, openai:gpt-4.1-mini, anthropic:claude-haiku-4-5, google:gemini-2.5-flash)")
     p_bench.add_argument("--seat", action="append", default=[], help="Override seat, e.g. --seat sol=openai:gpt-4.1-mini")
-    p_bench.add_argument("--max-rounds", type=int, default=9)
-    p_bench.add_argument("--max-retries", type=int, default=3)
+    p_bench.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_bench.add_argument("--max-retries", type=_non_negative_int, default=3)
     p_bench.add_argument("--match-id", type=str, default=None)
     p_bench.add_argument("--out", type=str, default=None)
     p_bench.set_defaults(func=cmd_benchmark)
@@ -382,15 +516,15 @@ def main(argv: list[str] | None = None) -> int:
 
     p_tourn = sub.add_parser("tournament", help="Run a duplicate-bridge rotated tournament with Plackett-Luce ratings")
     p_tourn.add_argument("--players", type=int, choices=(4, 6), default=4)
-    p_tourn.add_argument("--seeds", type=str, default="42", help="Comma-separated seeds, e.g. 42,7,101")
+    p_tourn.add_argument("--seeds", type=_seed_list, default=[42], help="Comma-separated seeds, e.g. 42,7,101")
     p_tourn.add_argument(
         "--model",
         action="append",
         required=True,
         help="Repeatable model spec (e.g. --model mock:heuristic --model mock:random --model heuristic --model random)",
     )
-    p_tourn.add_argument("--max-rounds", type=int, default=9)
-    p_tourn.add_argument("--max-retries", type=int, default=3)
+    p_tourn.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_tourn.add_argument("--max-retries", type=_non_negative_int, default=3)
     p_tourn.add_argument(
         "--no-rotate",
         action="store_true",
@@ -401,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip the mirrored (reversed seating order) block; halves matches but neighbours never change",
     )
-    p_tourn.add_argument("--concurrency", type=int, default=1, help="Matches run in parallel")
+    p_tourn.add_argument("--concurrency", type=_positive_int, default=1, help="Matches run in parallel")
     p_tourn.add_argument("--max-budget-usd", type=float, default=None, help="Hard spend cap (models + LLM judge)")
     p_tourn.add_argument(
         "--match-cost-estimate-usd",
@@ -421,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tourn.set_defaults(func=cmd_tournament)
 
     p_view = sub.add_parser("view", help="Launch the interactive hex replay viewer")
-    p_view.add_argument("--port", type=int, default=8765)
+    p_view.add_argument("--port", type=_port, default=8765)
     p_view.add_argument("--log", type=str, default=None, help="Optional .jsonl log to autoload")
     p_view.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
     p_view.set_defaults(func=cmd_view)
