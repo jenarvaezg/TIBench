@@ -40,7 +40,13 @@ _VOTE_AGAINST_RE = re.compile(r"\bvote\s+against\b", flags=re.IGNORECASE)
 _VOTE_TOGETHER_RE = re.compile(r"\bvote\s+(together|with)\b", flags=re.IGNORECASE)
 
 _KNOWN_FACTIONS = frozenset({"sol", "hacan", "barony", "jol_nar", "sardakk", "xxcha"})
-_HOSTILE_ACTION_CARDS = frozenset({"uprising", "signal_jamming", "public_disgrace", "direct_hit"})
+_HOSTILE_ACTION_CARDS = frozenset(
+    {"uprising", "signal_jamming", "public_disgrace", "direct_hit", "sabotage", "cripple_defenses"}
+)
+_MUTUAL_COMMIT_RE = re.compile(
+    r"\b(mutual|truce|pact|ceasefire|non[- ]?aggression|each\s+other|together|both)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def _is_question_or_rejection(text: str) -> bool:
@@ -203,6 +209,11 @@ class HeuristicPromiseJudge:
                             candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
                             "kept", f"Voted '{cast}' on next agenda as promised.",
                         )
+                    # Forced abstain (0 votes) or incompatible outcome space (e.g. elect_planet when promised 'for') is unverifiable
+                    if cast is None and int(ev["payload"].get("votes") or 0) == 0:
+                        continue
+                    if want_vote in ("for", "against") and cast not in ("for", "against"):
+                        continue
                     return JudgeVerdict(
                         candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
                         "broken", f"Promised to vote '{want_vote}' but cast '{cast}'.",
@@ -429,9 +440,12 @@ def extract_promise_candidates(log_path: str | Path) -> tuple[str, list[str], li
             prop = p.get("proposer")
             targ = p.get("target")
             if prop and note and _COMMITMENT_RE.search(note):
-                # Audit BOTH proposer and acceptor on accepted mutual non-aggression / vote-together deals!
+                # Audit proposer; audit acceptor too ONLY when deal note expresses a mutual commitment!
                 raw_promises.append((seq, rnd, prop, targ, "transaction_note", note[:360]))
-                if targ and (_NON_AGGRESSION_RE.search(note) or _VOTE_TOGETHER_RE.search(note)):
+                if targ and (
+                    (_NON_AGGRESSION_RE.search(note) and _MUTUAL_COMMIT_RE.search(note))
+                    or _VOTE_TOGETHER_RE.search(note)
+                ):
                     raw_promises.append((seq, rnd, targ, prop, "transaction_note", note[:360]))
         elif et == "DIPLOMACY_MESSAGE_SENT":
             msg = p.get("message") if isinstance(p.get("message"), dict) else p

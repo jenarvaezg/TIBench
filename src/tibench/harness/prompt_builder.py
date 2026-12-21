@@ -323,13 +323,15 @@ def _decision_call_guide(
         opt_lines = [f"  {o.option_id}: {o.label}" for o in closed_options]
         first_opt = closed_options[0].option_id
         if k == "negotiation_window" and not already_messaged:
-            header = f'NEGOTIATION OPTIONS (call `send_message` first to speak, OR `choose_option({{"option_id": "{first_opt}"}})` for an option below):'
+            header = 'NEGOTIATION OPTIONS (call `send_message` to lobby/coordinate, OR `choose_option({"option_id": "<id>"})` for an exact ID below):'
+        elif len(closed_options) == 1:
+            header = f'LEGAL OPTION (only valid choice — call choose_option({{"option_id": "{first_opt}"}})):'
         else:
-            header = f'LEGAL OPTIONS (100% engine-validated — RECOMMENDED: call choose_option({{"option_id": "{first_opt}"}}) or another ID below):'
+            header = 'LEGAL OPTIONS (100% engine-validated — evaluate ALL options and call choose_option({"option_id": "<id>"}) with an exact ID below):'
         lines = [header, *opt_lines]
         if k == "select_strategy_card":
             lines.append(
-                f'IMPORTANT: Call `choose_option({{"option_id": "{first_opt}"}})` (or another listed ID) to pick your card (do NOT call `play_strategy_card`).'
+                'IMPORTANT: Call `choose_option({"option_id": "<id>"})` with the exact ID of the best card for your VP/faction plan (do NOT call `play_strategy_card`).'
             )
         elif k == "play_reactive":
             pass_id = closed_options[-1].option_id
@@ -409,13 +411,13 @@ def _decision_call_guide(
             elif reason == "agenda_debate":
                 adesc = legal_domain.get("agenda_description") or ""
                 lines.append(
-                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}] ({adesc}): Before voting begins, lobby allies via "
-                    f'`send_message({{"channel": "public", "content": "..."}})`, {deal_hint}or `choose_option({{"option_id": "{finish_id}"}})` to proceed to voting.'
+                    f"AGENDA DEBATE on [{legal_domain.get('agenda_id')}] ({adesc}): Prefer lobbying allies via "
+                    f'`send_message({{"channel": "public", "content": "..."}})` to coordinate votes/stop the leader, {deal_hint}or `choose_option({{"option_id": "{finish_id}"}})` to proceed.'
                 )
             else:
                 lines.append(
                     f"DIPLOMACY WINDOW (VP leader: {leader.get('faction')} at {leader.get('vp')} VP): "
-                    f'You may send 1 short original message via `send_message`, {deal_hint}or `choose_option({{"option_id": "{finish_id}"}})` to stay silent.'
+                    f'Prefer 1 concise `send_message` (coalition, truce, or threat) before trading, {deal_hint}or `choose_option({{"option_id": "{finish_id}"}})` to stay silent.'
                 )
         return "\n".join(lines)
 
@@ -558,6 +560,7 @@ class ThreeBlockPromptBuilder:
         self._completed_round_summaries: list[str] = []
         self._round_start_snapshot = _format_compact_board(initial_state)
         self._current_round_events: list[str] = []
+        self._dropped_round_events: int = 0
         self._round_highlights: list[str] = []
 
     def observe_events(self, events: list[EventEnvelope], state_after: AuthoritativeState) -> None:
@@ -573,6 +576,7 @@ class ThreeBlockPromptBuilder:
                 self._current_round = ev.payload["round"]
                 self._round_start_snapshot = _format_compact_board(state_after)
                 self._current_round_events = []
+                self._dropped_round_events = 0
                 self._round_highlights = []
                 continue
 
@@ -581,10 +585,14 @@ class ThreeBlockPromptBuilder:
                 self._current_round_events.append(line)
                 if len(self._current_round_events) > 60:
                     # Chunked rolling compaction (every 20 events) keeps busy 4P/6P rounds under ctx budget
-                    dropped = len(self._current_round_events) - 40
+                    if self._current_round_events and self._current_round_events[0].startswith("[... "):
+                        real_events = self._current_round_events[1:]
+                    else:
+                        real_events = self._current_round_events
+                    self._dropped_round_events += max(0, len(real_events) - 40)
                     self._current_round_events = [
-                        f"[... {dropped} earlier R{self._current_round} events compacted ...]"
-                    ] + self._current_round_events[-40:]
+                        f"[... {self._dropped_round_events} earlier R{self._current_round} events compacted ...]"
+                    ] + real_events[-40:]
 
             t = ev.event_type
             p = ev.payload
@@ -675,12 +683,20 @@ class ThreeBlockPromptBuilder:
             compact_domain = {"kind": decision.kind}
         elif decision.kind == "action_turn":
             # Strip duplicate planet details (already in Block 2 MAP) and cap at 16,
-            # ALWAYS keeping player's Space Dock systems so 6P never chops off Home Space Dock!
+            # ALWAYS keeping player's Space Dock systems AND 18_mecatol so 6P never chops them off!
             compact_domain = dict(legal_dom)
+            if (
+                "technology" not in compact_domain.get("unexhausted_strategy_cards", [])
+                and "focused_research" not in compact_domain.get("component_actions", [])
+            ):
+                compact_domain.pop("eligible_techs", None)
             all_act = list(legal_dom.get("activatable_systems", []))
-            dock_entries = [s for s in all_act if s.get("has_friendly_dock")]
-            non_dock_entries = [s for s in all_act if not s.get("has_friendly_dock")]
-            selected_act = non_dock_entries[: max(0, 16 - len(dock_entries))] + dock_entries
+            pinned_entries = [
+                s for s in all_act if s.get("has_friendly_dock") or s.get("system_id") == "18_mecatol"
+            ]
+            pinned_ids = {s["system_id"] for s in pinned_entries}
+            other_entries = [s for s in all_act if s["system_id"] not in pinned_ids]
+            selected_act = other_entries[: max(0, 16 - len(pinned_entries))] + pinned_entries
             compact_domain["activatable_systems"] = [
                 {
                     "id": s["system_id"],
@@ -693,6 +709,7 @@ class ThreeBlockPromptBuilder:
                         if s.get("enemy_ships", 0) > 0 and "atk_pwr" in s
                         else {}
                     ),
+                    **({"needs_flank": True} if s.get("needs_flank") else {}),
                     "dock": s["has_friendly_dock"],
                     "can_invade": s["can_carry_infantry"],
                 }

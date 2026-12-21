@@ -695,7 +695,7 @@ def test_cycle3_force_ratio_scoring_guard_and_holy_planet_analytics(tmp_path: Pa
     )
     prod_opts = build_closed_options(st, prod_dec)
     assert prod_opts is not None
-    assert any("WARN: drops below erect_a_monument" in o.label for o in prod_opts)
+    assert any("WARN:" in o.label and "erect_a_monument" in o.label for o in prod_opts)
 
     # 3. holy_planet_of_ixth capture VP shift tracked in match_analytics
     log_p = tmp_path / "holy_ixth.jsonl"
@@ -710,3 +710,77 @@ def test_cycle3_force_ratio_scoring_guard_and_holy_planet_analytics(tmp_path: Pa
     assert rep.per_player["sol"].vp_final == 0
     assert rep.per_player["hacan"].vp_final == 1
     assert rep.per_player["hacan"].vp_sources.get("agenda") == 1
+
+
+def test_cycle5_p0_neutral_options_accept_strip_kwargs_parser_and_tech_token_warn() -> None:
+    """Regression coverage for Cycle 5 mid-night auditor P0/P1 fixes."""
+    from tibench.engine import ProposeTransactionAction, RespondTransactionAction, TradeBundle
+    from tibench.engine.models import PendingDecision
+    from tibench.harness.adapters import _extract_fallback_tool_call
+    from tibench.harness.tools import parse_tool_call
+
+    eng = GameEngine.create("c5_p0", seed=42, num_players=4)
+    st = eng.state
+    # 1. Neutral closed-option header (NO toxic RECOMMENDED OPT_0 bias when >1 option!)
+    dec_sc = eng.get_pending_decision()
+    assert dec_sc is not None
+    blk = ThreeBlockPromptBuilder(dec_sc.player_id, st).build_blocks(st, dec_sc)
+    assert "RECOMMENDED: call choose_option" not in blk.dynamic_prompt
+
+    # 2. respond_transaction strips malformed/negative offer/request on decision='accept'
+    kind, act, err = parse_tool_call(
+        "respond_transaction",
+        {"decision": "accept", "offer": {"commodities": -2}, "request": {"trade_goods": -1}},
+        "respond_transaction",
+        pending_transaction_id="tx_99",
+    )
+    assert err is None and kind == "terminal" and isinstance(act, RespondTransactionAction) and act.accept is True
+
+    # 3. _extract_fallback_tool_call supports Python kwargs, nested function wrapper, and LAST valid tool!
+    tn1, ta1 = _extract_fallback_tool_call('Earlier I thought of pass_turn({}), now choose_option(option_id="OPT_2")')
+    assert tn1 == "choose_option" and ta1 == {"option_id": "OPT_2"}
+    tn2, ta2 = _extract_fallback_tool_call('{"function": {"name": "activate_system", "arguments": {"system_id": "27"}}}')
+    assert tn2 == "activate_system" and ta2 == {"system_id": "27"}
+
+    # 4. Counter-offer preserves original non_binding_note when omitted!
+    st.phase = Phase.ACTION
+    st.turn_order = [FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA]
+    st.active_player_idx = 0
+    st.players[FactionId.SOL].trade_goods = 2
+    st.players[FactionId.HACAN].trade_goods = 2
+    assert eng.step(
+        FactionId.SOL,
+        ProposeTransactionAction(
+            target_player=FactionId.HACAN,
+            offer=TradeBundle(trade_goods=1),
+            request=TradeBundle(trade_goods=1),
+            non_binding_note="Mutual non-aggression truce this round",
+        ),
+    ).ok
+    tx1_id = st.pending_transaction.transaction_id  # type: ignore[union-attr]
+    assert eng.step(
+        FactionId.HACAN,
+        RespondTransactionAction(
+            transaction_id=tx1_id,
+            accept=False,
+            counter_offer=True,
+            offer=TradeBundle(trade_goods=2),
+            request=TradeBundle(trade_goods=2),
+        ),
+    ).ok
+    assert st.pending_transaction is not None
+    assert "truce" in (st.pending_transaction.non_binding_note or "").lower()
+
+    # 5. Last strategy token before Technology fires triggers warning on earlier secondaries!
+    st.players[FactionId.SOL].strategy_tokens = 1
+    st.players[FactionId.HACAN].strategy_cards = [StrategyCardId.TECHNOLOGY]
+    st.players[FactionId.HACAN].exhausted_strategy_cards = []
+    sec_dec = PendingDecision(
+        decision_id="sec_pol",
+        kind="resolve_secondary",
+        player_id=FactionId.SOL,
+        context={"card_id": "politics"},
+    )
+    sec_opts = build_closed_options(st, sec_dec)
+    assert sec_opts is not None
+    assert any("last strat token before Technology" in o.label for o in sec_opts)

@@ -103,25 +103,57 @@ def _extract_balanced_json_object(text: str, start_idx: int) -> str | None:
 
 
 def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, Any]]:
-    """Fallback parser if a local model emits JSON or `tool_name({...})` inside text content."""
+    """Fallback parser if a local model emits JSON, `tool_name({...})`, or kwargs inside text content."""
+    import ast
     import re
 
+    from tibench.harness.tools import TOOL_MODEL_REGISTRY
+
+    valid_tools = set(TOOL_MODEL_REGISTRY.keys())
     text = raw_text.strip()
     if not text:
         return None, {}
-    # Pattern 1: Python/JS style `tool_name({...})` using balanced brace extraction (non-greedy!)
+
+    # Pattern 1 & 1b: `tool_name({...})` and Python kwargs `tool_name(k="v")` — pick LAST valid call by text position!
+    best_call: tuple[int, str, dict[str, Any]] | None = None
     for fn_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(\s*\{", text):
         cand_name = fn_match.group(1)
+        if cand_name not in valid_tools:
+            continue
         brace_pos = text.find("{", fn_match.start())
         cand_json = _extract_balanced_json_object(text, brace_pos)
         if cand_json:
             try:
                 args_obj = json.loads(cand_json)
-                if isinstance(args_obj, dict):
-                    return cand_name, args_obj
+                if isinstance(args_obj, dict) and (best_call is None or fn_match.start() >= best_call[0]):
+                    best_call = (fn_match.start(), cand_name, args_obj)
             except json.JSONDecodeError:
                 pass
-    # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` (optionally inside code fences)
+
+    for kw_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(([^()\n]{0,260})\)", text):
+        cand_name = kw_match.group(1)
+        if cand_name not in valid_tools:
+            continue
+        inner = kw_match.group(2).strip()
+        if not inner:
+            if best_call is None or kw_match.start() >= best_call[0]:
+                best_call = (kw_match.start(), cand_name, {})
+            continue
+        if "=" in inner and not inner.startswith("{"):
+            try:
+                node = ast.parse(f"f({inner})", mode="eval").body
+                if isinstance(node, ast.Call):
+                    parsed_kw = {
+                        kw.arg: ast.literal_eval(kw.value) for kw in node.keywords if kw.arg is not None
+                    }
+                    if best_call is None or kw_match.start() >= best_call[0]:
+                        best_call = (kw_match.start(), cand_name, parsed_kw)
+            except Exception:
+                pass
+    if best_call is not None:
+        return best_call[1], best_call[2]
+
+    # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` or nested `{"function": {"name": ..., "arguments": ...}}`
     candidates: list[str] = []
     if "```" in text:
         for part in text.split("```"):
@@ -140,6 +172,7 @@ def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, An
             idx = text.find("{", idx + len(balanced))
         else:
             break
+    last_json_call: tuple[str, dict[str, Any]] | None = None
     for cand in candidates:
         try:
             obj = json.loads(cand)
@@ -147,15 +180,19 @@ def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, An
             continue
         if not isinstance(obj, dict):
             continue
+        if isinstance(obj.get("function"), dict):
+            obj = obj["function"]
         name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
-        if name:
+        if name and str(name) in valid_tools:
             args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
             if isinstance(args, str):
                 try:
                     args = json.loads(args)
                 except json.JSONDecodeError:
                     return "__MALFORMED_JSON__", {"raw_tool": str(name), "error": "Malformed JSON arguments string"}
-            return str(name), (args if isinstance(args, dict) else {})
+            last_json_call = (str(name), (args if isinstance(args, dict) else {}))
+    if last_json_call is not None:
+        return last_json_call
     return None, {}
 
 
@@ -205,13 +242,21 @@ class OpenAIAdapter:
         async def _call() -> Any:
             low_model = self.model_id.lower().split("/")[-1]
             is_reasoning_model = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
-            kwargs: dict[str, Any] = {
-                "model": self.model_id,
-                "messages": [
+            msgs = (
+                [
                     {"role": "system", "content": blocks.static_system},
                     {"role": "user", "content": blocks.semi_static_context},
                     {"role": "user", "content": blocks.dynamic_prompt},
-                ],
+                ]
+                if self.provider == "openai"
+                else [
+                    {"role": "system", "content": blocks.static_system},
+                    {"role": "user", "content": blocks.semi_static_context + "\n\n" + blocks.dynamic_prompt},
+                ]
+            )
+            kwargs: dict[str, Any] = {
+                "model": self.model_id,
+                "messages": msgs,
                 "tools": _to_openai_tools(blocks.tools),
                 "tool_choice": "required" if self._strict_tool_choice else "auto",
             }
@@ -606,6 +651,8 @@ class OllamaAdapter:
                 )
                 resp = self._conn.getresponse()
                 raw = resp.read().decode("utf-8")
+                if resp.status >= 500:
+                    raise ConnectionError(f"Ollama transient HTTP {resp.status}: {raw[:200]}")
                 if resp.status >= 400:
                     raise RuntimeError(f"Ollama HTTP {resp.status}: {raw[:300]}")
                 return json.loads(raw)
@@ -695,11 +742,12 @@ class OllamaAdapter:
         elif msg.get("content"):
             tool_name, tool_args = _extract_fallback_tool_call(str(msg["content"]))
 
-        # Ollama reports prompt_eval_count (total prompt tokens on cold eval, or delta on KV-cache hit)
+        # Ollama reports prompt_eval_count (delta tokens on KV-cache hit; full count on cold eval)
         eval_prompt = int(data.get("prompt_eval_count") or 0)
-        if eval_prompt > self._last_prompt_tokens:
-            self._last_prompt_tokens = eval_prompt
-        cached_est = max(0, self._last_prompt_tokens - eval_prompt) if eval_prompt > 0 else 0
+        est_total = _estimate_tokens(
+            sys_content + blocks.semi_static_context + dyn_content + json.dumps(payload["tools"], separators=(",", ":"))
+        )
+        cached_est = max(0, est_total - eval_prompt) if eval_prompt > 0 else 0
         out_toks = int(data.get("eval_count") or 0)
 
         return LLMResponse(
@@ -926,7 +974,7 @@ def _action_to_variant_b_tool(
             v_args["play_imperial_rider"] = action.play_imperial_rider
         return "vote_agenda", v_args
     if isinstance(action, EndNegotiationAction):
-        return "choose_option", {"option_id": "OPT_0"}
+        return "choose_option", {"option_id": closed[-1].option_id if closed else "OPT_0"}
     if isinstance(action, PassTurnAction):
         return "pass_turn", {}
     if isinstance(action, SendMessageAction):

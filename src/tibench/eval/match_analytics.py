@@ -227,6 +227,13 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         mecatol_counted_rounds.add(rnd)
                         ensure(mecatol_owner).mecatol_control_rounds += 1
 
+                elif et == "TURN_ADVANCED":
+                    # Flush completed tactical activations so off-turn Warfare secondary doesn't leak credit!
+                    for afid, prod in list(open_activation_productive.items()):
+                        if prod and afid in profiles:
+                            profiles[afid].activations_productive += 1
+                    open_activation_productive.clear()
+
                 elif et == "SYSTEM_ACTIVATED":
                     fid = p.get("faction")
                     if fid:
@@ -309,7 +316,12 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         prof = ensure(fid)
                         vp_live[fid] = max(0, vp_live.get(fid, 0) + delta)
                         reason = str(p.get("reason") or "other")
-                        src_k = "imperial" if "imperial" in reason else "agenda"
+                        if "rider" in reason:
+                            src_k = "action_card"
+                        elif "imperial" in reason:
+                            src_k = "imperial"
+                        else:
+                            src_k = "agenda"
                         if delta != 0:
                             prof.vp_sources[src_k] = max(0, prof.vp_sources.get(src_k, 0) + delta)
                         if delta > 0:

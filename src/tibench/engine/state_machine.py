@@ -927,7 +927,7 @@ class GameEngine:
                 target=tx.proposer,
                 offer=offer_b,
                 request=req_b,
-                non_binding_note=action.non_binding_note,
+                non_binding_note=action.non_binding_note if action.non_binding_note is not None else tx.non_binding_note,
                 counter_count=tx.counter_count + 1,
             )
             self._emit("TRANSACTION_COUNTERED", player_id, {"transaction": counter_tx.model_dump(mode="json")})
@@ -1032,7 +1032,19 @@ class GameEngine:
 
         # 1. Sabotage window (LIFO stackable)
         if wtype == TimingWindow.ON_ACTION_CARD_PLAYED.value and opt == "sabotage":
-            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "sabotage", "params": {"target_card": win.context["card_id"]}})
+            self._emit(
+                "ACTION_CARD_PLAYED",
+                player_id,
+                {
+                    "faction": player_id.value,
+                    "card_id": "sabotage",
+                    "params": {
+                        "target_card": win.context["card_id"],
+                        "caster": win.context.get("caster"),
+                        "target_faction": win.context.get("caster"),
+                    },
+                },
+            )
             win.cancelled = True
             win.queue = []
             self._emit("REACTIVE_WINDOW_UPDATED", player_id, {"window": win.model_dump(mode="json")})
@@ -1170,7 +1182,17 @@ class GameEngine:
         if wtype == TimingWindow.START_OF_INVASION.value and opt == "cripple_defenses":
             pds_planets: list[str] = list(win.context.get("pds_planets", []))
             target_pid = action.params.get("planet_id") if action.params.get("planet_id") in pds_planets else pds_planets[0]
-            self._emit("ACTION_CARD_PLAYED", player_id, {"faction": player_id.value, "card_id": "cripple_defenses", "params": {"planet_id": target_pid}})
+            found_p = self.state.find_planet(target_pid)
+            target_owner = found_p[1].owner.value if (found_p and found_p[1].owner) else None
+            self._emit(
+                "ACTION_CARD_PLAYED",
+                player_id,
+                {
+                    "faction": player_id.value,
+                    "card_id": "cripple_defenses",
+                    "params": {"planet_id": target_pid, "target_faction": target_owner},
+                },
+            )
             self._emit("REACTIVE_WINDOW_POPPED", player_id, {})
             self._open_sabotage_window(
                 caster=player_id,

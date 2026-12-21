@@ -267,11 +267,17 @@ def _pack_source_move(
             if take_si > 0:
                 chosen_units[UnitType.INFANTRY] = take_si
                 used_cap += take_si
-        # Then pick up from planets
-        for p_id, avail_inf in sorted(src.get("pickable_infantry", {}).items()):
+        # Then pick up from planets (keep 1 defender only on 1 home planet, not all 3 Hacan homes!)
+        pick_items = sorted(src.get("pickable_infantry", {}).items())
+        guarded_home_pid: str | None = (
+            max(pick_items, key=lambda kv: (int(kv[1]), kv[0]))[0]
+            if (src_is_home and keep_home_defender and pick_items)
+            else None
+        )
+        for p_id, avail_inf in pick_items:
             if used_cap >= cap or used_cap >= want_infantry:
                 break
-            keep = 1 if (src_is_home and keep_home_defender) else 0
+            keep = 1 if (guarded_home_pid is not None and p_id == guarded_home_pid) else 0
             spare = max(0, int(avail_inf) - keep)
             take_i = min(spare, cap - used_cap, want_infantry - used_cap)
             if take_i > 0:
@@ -586,28 +592,81 @@ def _scoring_spend_warning(
     *,
     res_cost: int = 0,
     inf_cost: int = 0,
+    tg_cost: int = 0,
+    strat_cost: int = 0,
+    card_being_resolved: StrategyCardId | None = None,
 ) -> str:
-    """Warn if spending res_cost/inf_cost would drop player below an unscored Public spend objective."""
-    if res_cost <= 0 and inf_cost <= 0:
+    """Warn if spending res/inf/TG/tokens breaks ANY of the 8 Public spend objectives or burns last strat token before Tech."""
+    if res_cost <= 0 and inf_cost <= 0 and tg_cost <= 0 and strat_cost <= 0:
         return ""
     pl = state.players[pid]
     scored = set(pl.scored_objectives)
-    cur_res = ready_resources(state, pid) + pl.trade_goods
-    cur_inf = ready_influence(state, pid) + pl.trade_goods
-    _RES_OBJS = (("erect_a_monument", 8), ("found_a_golden_age", 16))
-    _INF_OBJS = (("sway_the_council", 8), ("manipulate_galactic_law", 16))
-    warns: list[str] = []
+    cur_tg = pl.trade_goods
+    cur_res = ready_resources(state, pid) + cur_tg
+    cur_inf = ready_influence(state, pid) + cur_tg
+    cur_tok = pl.tactic_tokens + pl.strategy_tokens
+
+    # Simulate exact planet exhaustion + TG consumption so dual-stat planets and TG objectives are caught!
+    rem_res, rem_inf, rem_tg = cur_res, cur_inf, max(0, cur_tg - tg_cost)
     if res_cost > 0:
-        for oid, req in _RES_OBJS:
-            if oid in state.revealed_public_objectives and oid not in scored:
-                if cur_res >= req > cur_res - res_cost:
-                    warns.append(f"{oid}({req}res)")
-    if inf_cost > 0:
-        for oid, req in _INF_OBJS:
-            if oid in state.revealed_public_objectives and oid not in scored:
-                if cur_inf >= req > cur_inf - inf_cost:
-                    warns.append(f"{oid}({req}inf)")
-    return f" [WARN: drops below {', '.join(warns)}!]" if warns else ""
+        sp = select_planets_for_spend(state, pid, res_cost, "resources")
+        if sp is not None:
+            sp_pids, sp_tg = sp
+            sp_set = set(sp_pids)
+            lost_r = sum(p.resources for p in controlled_planets(state, pid) if p.planet_id in sp_set)
+            lost_i = sum(p.influence for p in controlled_planets(state, pid) if p.planet_id in sp_set)
+            rem_tg = max(0, cur_tg - sp_tg - tg_cost)
+            rem_res = max(0, cur_res - lost_r - sp_tg - tg_cost)
+            rem_inf = max(0, cur_inf - lost_i - sp_tg - tg_cost)
+        else:
+            rem_res = max(0, cur_res - res_cost)
+    elif inf_cost > 0:
+        sp = select_planets_for_spend(state, pid, inf_cost, "influence")
+        if sp is not None:
+            sp_pids, sp_tg = sp
+            sp_set = set(sp_pids)
+            lost_r = sum(p.resources for p in controlled_planets(state, pid) if p.planet_id in sp_set)
+            lost_i = sum(p.influence for p in controlled_planets(state, pid) if p.planet_id in sp_set)
+            rem_tg = max(0, cur_tg - sp_tg - tg_cost)
+            rem_res = max(0, cur_res - lost_r - sp_tg - tg_cost)
+            rem_inf = max(0, cur_inf - lost_i - sp_tg - tg_cost)
+        else:
+            rem_inf = max(0, cur_inf - inf_cost)
+    elif tg_cost > 0:
+        rem_res = max(0, cur_res - tg_cost)
+        rem_inf = max(0, cur_inf - tg_cost)
+
+    rem_tok = max(0, cur_tok - strat_cost)
+
+    warns: list[str] = []
+    for oid, req in (("erect_a_monument", 8), ("found_a_golden_age", 16)):
+        if oid in state.revealed_public_objectives and oid not in scored and cur_res >= req > rem_res:
+            warns.append(f"{oid}({req}R)")
+    for oid, req in (("sway_the_council", 8), ("manipulate_galactic_law", 16)):
+        if oid in state.revealed_public_objectives and oid not in scored and cur_inf >= req > rem_inf:
+            warns.append(f"{oid}({req}I)")
+    for oid, req in (("negotiate_trade_routes", 5), ("centralize_galactic_trade", 10)):
+        if oid in state.revealed_public_objectives and oid not in scored and cur_tg >= req > rem_tg:
+            warns.append(f"{oid}({req}TG)")
+    for oid, req in (("lead_from_the_front", 3), ("galvanize_the_people", 6)):
+        if oid in state.revealed_public_objectives and oid not in scored and cur_tok >= req > rem_tok:
+            warns.append(f"{oid}({req}tok)")
+
+    # Warn before burning the very last Strategy Token while Technology (Init 7) is still unexhausted in another hand!
+    if (
+        strat_cost > 0
+        and pl.strategy_tokens == 1
+        and card_being_resolved != StrategyCardId.TECHNOLOGY
+        and any(
+            of != pid
+            and StrategyCardId.TECHNOLOGY in opl.strategy_cards
+            and StrategyCardId.TECHNOLOGY not in opl.exhausted_strategy_cards
+            for of, opl in state.players.items()
+        )
+    ):
+        warns.append("last strat token before Technology!")
+
+    return f" [WARN: {', '.join(warns)}]" if warns else ""
 
 
 def _build_produce_units_options(
@@ -766,10 +825,11 @@ def build_closed_options(
                 for amt in sorted({1, min(2, pl.trade_goods), pl.trade_goods}):
                     if amt <= 0:
                         continue
+                    b_warn = _scoring_spend_warning(state, pid, tg_cost=amt)
                     opts.append(
                         ClosedOption(
                             option_id=f"OPT_{len(opts)}",
-                            label=f"Play Bribery spending {amt} TG for +{amt} votes",
+                            label=f"Play Bribery spending {amt} TG for +{amt} votes{b_warn}",
                             action=PlayReactiveAction(play=True, option_id="bribery", params={"trade_goods": amt}),
                         )
                     )
@@ -814,7 +874,12 @@ def build_closed_options(
                     )
                 )
             elif opt_name in ("veto", "quash"):
-                lbl = f"Play {opt_name} to discard agenda '{wctx.get('agenda_id', '?')}'"
+                from tibench.rules.cards import AGENDAS
+
+                aid = str(wctx.get("agenda_id", "?"))
+                adesc = f" ({AGENDAS[aid].description[:70]})" if aid in AGENDAS else ""
+                cost_str = " [costs 1 NEXT-ROUND strat token!]" if opt_name == "quash" else ""
+                lbl = f"Play {opt_name} to discard agenda '{aid}'{adesc}{cost_str}"
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
@@ -866,6 +931,8 @@ def build_closed_options(
                         )
                     )
         elif card == StrategyCardId.TECHNOLOGY:
+            from tibench.rules.types import TechColor
+
             owned = set(pl.technologies)
             specs = available_tech_specialties(state, pid)
             elig = [
@@ -873,13 +940,46 @@ def build_closed_options(
                 for tid in TECHNOLOGIES
                 if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
             ]
-            cost_lbl = "FREE (Jol-Nar Brilliant)" if pid == FactionId.JOL_NAR else "1 strat token + 4 res"
-            tech_warn = "" if pid == FactionId.JOL_NAR else _scoring_spend_warning(state, pid, res_cost=4)
-            for tid in elig:
+            # Rank & cap top 10 techs prioritizing revealed unscored tech objectives!
+            unscored_pub = [o for o in state.revealed_public_objectives if o not in pl.scored_objectives]
+            color_cnts: dict[TechColor, int] = {}
+            for otid in owned:
+                td = TECHNOLOGIES.get(otid)
+                if td and td.color != TechColor.UNIT_UPGRADE:
+                    color_cnts[td.color] = color_cnts.get(td.color, 0) + 1
+
+            def _tech_priority(tid: str) -> tuple[int, str, str]:
+                td = TECHNOLOGIES[tid]
+                score = 0
+                tag = ""
+                if td.color == TechColor.UNIT_UPGRADE:
+                    if "develop_weaponry" in unscored_pub or "revolutionize_warfare" in unscored_pub:
+                        score += 50
+                        tag = " [+upgrade_obj]"
+                    score += 12
+                else:
+                    c_have = color_cnts.get(td.color, 0)
+                    if ("diversify_research" in unscored_pub and c_have < 2) or (
+                        "master_the_sciences" in unscored_pub and c_have < 2
+                    ):
+                        score += 45 if c_have == 1 else 30
+                        tag = " [+color_obj]"
+                    if tid in ("gravity_drive", "sarween_tools", "neural_motivator", "antimass_deflectors"):
+                        score += 18
+                return (-score, tag, tid)
+
+            ranked = sorted(elig, key=lambda t: _tech_priority(t)[:2] + (t,))[:10]
+            cost_lbl = "1 strat token, 0 res (Jol-Nar Brilliant)" if pid == FactionId.JOL_NAR else "1 strat token + 4 res"
+            tech_warn = _scoring_spend_warning(
+                state, pid, res_cost=(0 if pid == FactionId.JOL_NAR else 4), strat_cost=1, card_being_resolved=card
+            )
+            for tid in ranked:
+                _, tag, _ = _tech_priority(tid)
+                c_tag = TECHNOLOGIES[tid].color.value
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label=f"Accept Technology secondary ({cost_lbl}): research {tid}{tech_warn}",
+                        label=f"Accept Technology secondary ({cost_lbl}): research {tid} ({c_tag}){tag}{tech_warn}",
                         action=ResolveSecondaryAction(card_id=card, accept=True, params={"tech_id": tid}),
                     )
                 )
@@ -887,12 +987,17 @@ def build_closed_options(
             mine = controlled_planets(state, pid)
             docks_on_board = count_player_plastic(state, pid, UnitType.SPACE_DOCK)
             pds_on_board = count_player_plastic(state, pid, UnitType.PDS)
-            for p in sorted(mine, key=lambda x: x.resources, reverse=True)[:3]:
+            c_warn = _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
+            top_cands = sorted(mine, key=lambda x: x.resources, reverse=True)[:3]
+            mec_owned = next((p for p in mine if p.planet_id == "mecatol_rex"), None)
+            if mec_owned is not None and mec_owned not in top_cands:
+                top_cands.append(mec_owned)
+            for p in top_cands:
                 if p.unit_count(UnitType.SPACE_DOCK) == 0 and docks_on_board < 3:
                     opts.append(
                         ClosedOption(
                             option_id=f"OPT_{len(opts)}",
-                            label=f"Accept Construction secondary (1 strat token): build Space Dock on {p.planet_id}",
+                            label=f"Accept Construction secondary (1 strat token): build Space Dock on {p.planet_id}{c_warn}",
                             action=ResolveSecondaryAction(
                                 card_id=card, accept=True, params={"planet_id": p.planet_id, "structure": "space_dock"}
                             ),
@@ -902,7 +1007,7 @@ def build_closed_options(
                     opts.append(
                         ClosedOption(
                             option_id=f"OPT_{len(opts)}",
-                            label=f"Accept Construction secondary (1 strat token): build PDS on {p.planet_id}",
+                            label=f"Accept Construction secondary (1 strat token): build PDS on {p.planet_id}{c_warn}",
                             action=ResolveSecondaryAction(
                                 card_id=card, accept=True, params={"planet_id": p.planet_id, "structure": "pds"}
                             ),
@@ -947,7 +1052,7 @@ def build_closed_options(
                     if key not in seen_wf:
                         seen_wf.add(key)
                         u_str = ", ".join(f"{c}x {u.value}" for u, c in sorted(pkg.units.items(), key=lambda kv: kv[0].value))
-                        wf_warn = _scoring_spend_warning(state, pid, res_cost=cost)
+                        wf_warn = _scoring_spend_warning(state, pid, res_cost=cost, strat_cost=1, card_being_resolved=card)
                         opts.append(
                             ClosedOption(
                                 option_id=f"OPT_{len(opts)}",
@@ -956,15 +1061,13 @@ def build_closed_options(
                             )
                         )
         else:
-            free_note = (
-                " (FREE)"
-                if (card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN))
-                else " (1 strat token)"
-            )
+            is_free_trade = card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN)
+            free_note = " (FREE)" if is_free_trade else " (1 strat token)"
+            s_warn = "" if is_free_trade else _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
             opts.append(
                 ClosedOption(
                     option_id=f"OPT_{len(opts)}",
-                    label=f"Accept {card.value} secondary{free_note}",
+                    label=f"Accept {card.value} secondary{free_note}{s_warn}",
                     action=ResolveSecondaryAction(card_id=card, accept=True),
                 )
             )
@@ -1047,15 +1150,30 @@ def build_closed_options(
     if kind == "respond_transaction":
         tx = decision.context["transaction"]
         tx_id = tx["transaction_id"]
+
+        def _fmt_bundle(b: dict) -> str:
+            parts = []
+            if int(b.get("trade_goods", 0)) > 0:
+                parts.append(f"{b['trade_goods']}TG")
+            if int(b.get("commodities", 0)) > 0:
+                parts.append(f"{b['commodities']}Cm")
+            if b.get("promissory_notes"):
+                parts.append("notes:" + ",".join(b["promissory_notes"]))
+            if b.get("action_cards"):
+                parts.append("AC:" + ",".join(b["action_cards"]))
+            return "+".join(parts) if parts else "nothing(0)"
+
+        give_str = _fmt_bundle(tx.get("request") or {})
+        get_str = _fmt_bundle(tx.get("offer") or {})
         return [
             ClosedOption(
                 option_id="OPT_0",
-                label=f"Accept transaction from {tx['proposer']}",
+                label=f"Accept deal from {tx['proposer']} (YOU give {give_str}, YOU receive {get_str})",
                 action=RespondTransactionAction(transaction_id=tx_id, accept=True),
             ),
             ClosedOption(
                 option_id="OPT_1",
-                label=f"Decline transaction from {tx['proposer']}",
+                label=f"Decline deal from {tx['proposer']} (keep your {give_str})",
                 action=RespondTransactionAction(transaction_id=tx_id, accept=False),
             ),
         ]

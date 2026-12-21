@@ -387,8 +387,13 @@ def parse_tool_call(
         )
 
     model_cls, _ = TOOL_MODEL_REGISTRY[tool_name]
+    raw_args = dict(tool_args or {})
+    if tool_name == "respond_transaction" and raw_args.get("decision") in ("accept", "decline"):
+        # Ignore extraneous/malformed offer/request payloads when simply accepting or declining
+        raw_args.pop("offer", None)
+        raw_args.pop("request", None)
     try:
-        parsed = model_cls.model_validate(tool_args or {})
+        parsed = model_cls.model_validate(raw_args)
     except ValidationError as exc:
         short_errs = "; ".join(
             f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors()[:4]

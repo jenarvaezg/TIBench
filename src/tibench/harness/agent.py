@@ -80,6 +80,8 @@ class LLMAgent:
         )
 
         # Loop handles auxiliary calls (budget) + up to max_retries per decision step
+        aux_only_failures = True
+        aux_rescued = False
         while consecutive_errors < self.max_retries:
             closed_opts = build_closed_options(engine.state, decision)
             blocks = self.prompt_builder.build_blocks(
@@ -125,6 +127,8 @@ class LLMAgent:
                 pending_transaction_id=pending_tx_id,
                 aux_budget_remaining=budget,
             )
+            if resp.tool_name not in ("propose_transaction", "send_message", "inspect_system", "lookup_rule"):
+                aux_only_failures = False
 
             step_result: StepResult | None = None
             err: ValidationErrorDetail | None = parse_err
@@ -199,6 +203,25 @@ class LLMAgent:
             self.metrics.error_histogram[err.error] = self.metrics.error_histogram.get(err.error, 0) + 1
             retry_errors.append(err)
             self._log_trace(logger, engine, decision, blocks, resp, cost_usd, consecutive_errors, err, False)
+
+            # Never let repeated auxiliary trade/chat failures nuke an entire action_turn round via PassTurn!
+            if (
+                consecutive_errors >= self.max_retries
+                and decision.kind == "action_turn"
+                and budget > 0
+                and aux_only_failures
+                and not aux_rescued
+            ):
+                aux_rescued = True
+                budget = 0
+                consecutive_errors = self.max_retries - 1
+                retry_errors = [
+                    ValidationErrorDetail(
+                        error="AUXILIARY_DISABLED",
+                        detail="Trading/chat disabled for this turn after repeated errors. Now play a terminal action.",
+                        hint="Call activate_system, play_strategy_card, play_component, or pass_turn.",
+                    )
+                ]
 
         # Exhausted all retries -> safe fallback
         self.metrics.fallbacks_used += 1

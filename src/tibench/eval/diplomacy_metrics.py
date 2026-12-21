@@ -17,6 +17,14 @@ _NON_AGGRESSION_RE = re.compile(
     r")\b",
     flags=re.IGNORECASE,
 )
+_REJECT_OR_QUERY_RE = re.compile(
+    r"(\?\s*$|\b(no\s+peace|no\s+truce|reject|decline|refuse|won'?t\s+agree|will\s+you|would\s+you|want\s+a\s+truce)\b)",
+    flags=re.IGNORECASE,
+)
+_MUTUAL_DEAL_RE = re.compile(
+    r"\b(mutual|truce|pact|ceasefire|non[- ]?aggression|each\s+other|together|both)\b",
+    flags=re.IGNORECASE,
+)
 
 
 @dataclass
@@ -231,7 +239,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             pending_msg_checks.append((seq, sender, channel, targets))
 
             content = str(msg_obj.get("content") or "")
-            if _NON_AGGRESSION_RE.search(content) and len(targets) == 1:
+            if _NON_AGGRESSION_RE.search(content) and not _REJECT_OR_QUERY_RE.search(content) and len(targets) == 1:
                 active_promises.append(
                     PromiseAuditRecord(
                         seq=seq,
@@ -296,7 +304,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 else:
                     pm.transactions_declined += 1
             note = p.get("non_binding_note") or tx_notes.get(tx_id) or ""
-            if accepted and prop and targ and note and _NON_AGGRESSION_RE.search(note):
+            if accepted and prop and targ and note and _NON_AGGRESSION_RE.search(note) and not _REJECT_OR_QUERY_RE.search(note):
                 active_promises.append(
                     PromiseAuditRecord(
                         seq=seq,
@@ -308,18 +316,19 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                         status="kept",
                     )
                 )
-                # Audit acceptor too on accepted mutual non-aggression deals!
-                active_promises.append(
-                    PromiseAuditRecord(
-                        seq=seq,
-                        round=rnd,
-                        promiser=targ,
-                        partner=prop,
-                        source="transaction_note",
-                        text=note[:180],
-                        status="kept",
+                # Audit acceptor too ONLY when deal note expresses a mutual commitment!
+                if _MUTUAL_DEAL_RE.search(note):
+                    active_promises.append(
+                        PromiseAuditRecord(
+                            seq=seq,
+                            round=rnd,
+                            promiser=targ,
+                            partner=prop,
+                            source="transaction_note",
+                            text=note[:180],
+                            status="kept",
+                        )
                     )
-                )
 
     # Include unopposed planet conquests as hostile betrayals too
     for ev in events:
@@ -353,7 +362,8 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
     # After sender sends a message to recipient(s), inspect each recipient's next SYSTEM_ACTIVATED event.
     # If the recipient activates a system NOT occupied by sender, count as peaceful/non-hostile followup.
     activations_by_faction: dict[str, list[tuple[int, str, bool]]] = {}
-    # Re-track occupancy snapshot at each activation
+    # Re-track occupancy snapshot at each activation and capture turn boundaries (avoids +10 seq truncation!)
+    turn_adv_seqs = [int(ev.get("seq", 0)) for ev in events if ev.get("event_type") == "TURN_ADVANCED"]
     for ev in events:
         if ev.get("event_type") == "SYSTEM_ACTIVATED":
             seq = int(ev.get("seq", 0))
@@ -361,6 +371,12 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             sid = ev.get("payload", {}).get("system_id", "")
             if actor:
                 activations_by_faction.setdefault(actor, []).append((seq, sid, False))
+
+    def _window_end_for_activation(act_seq: int) -> int:
+        for tseq in turn_adv_seqs:
+            if tseq > act_seq:
+                return tseq
+        return act_seq + 120
 
     hostile_by_pair_after = hostile_events
     for msg_seq, sender, channel, targets in pending_msg_checks:
@@ -375,8 +391,9 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                     continue
                 any_obs = True
                 next_seq, _sid, _ = next_acts[0]
+                end_seq = _window_end_for_activation(next_seq)
                 if any(
-                    msg_seq < h_seq <= next_seq + 10 and att == t and dfn == sender
+                    msg_seq < h_seq <= end_seq and att == t and dfn == sender
                     for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
                 ):
                     any_attack = True
@@ -391,8 +408,9 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 if not next_acts:
                     continue
                 next_seq, _sid, _ = next_acts[0]
+                end_seq = _window_end_for_activation(next_seq)
                 attacked_sender = any(
-                    msg_seq < h_seq <= next_seq + 10 and att == t and dfn == sender
+                    msg_seq < h_seq <= end_seq and att == t and dfn == sender
                     for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
                 )
                 sm.messages_with_observed_followup += 1

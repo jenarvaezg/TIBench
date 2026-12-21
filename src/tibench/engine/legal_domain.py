@@ -135,9 +135,11 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
         if faction in sys.command_tokens:
             continue
         has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets)
-        reach = compute_reachable_sources(state, faction, sid, flank_speed=flank_possible)
+        reach_base = compute_reachable_sources(state, faction, sid, flank_speed=False)
+        reach = compute_reachable_sources(state, faction, sid, flank_speed=True) if flank_possible else reach_base
         if not has_dock and not reach["reachable_sources"]:
             continue
+        needs_flank = bool(flank_possible and not reach_base["reachable_sources"] and reach["reachable_sources"])
         enemy_ships = sum(
             fl.total_ships() for f, fl in sys.space_units.items() if f != faction
         )
@@ -151,17 +153,35 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
         def_pwr = 0
         if enemy_ships > 0:
             my_techs = set(pl.technologies)
-            for src in reach["reachable_sources"]:
-                cap_rem = int(src["max_possible_capacity"])
+            nf_rem = int(reach.get("remaining_fleet_supply_room", 0))
+            gd_avail = bool(reach.get("gravity_drive_available", False))
+            gd_used = False
+            # Rank reachable non-fighter ships strongest-first, bounded by fleet supply & 1-ship Gravity Drive cap
+            ship_cands: list[tuple[int, int, bool, int]] = []  # (pwr, cap, needs_gd, src_idx)
+            for s_idx, src in enumerate(reach["reachable_sources"]):
                 for u_str, info in src["reachable_ships"].items():
                     ut = UnitType(u_str)
                     spec = get_unit_spec(ut, faction, my_techs)
-                    cnt = int(info["max_count"])
-                    atk_pwr += cnt * (max(1, 11 - spec.combat) * spec.combat_dice + (3 if spec.sustain_damage else 0))
-                carry_f = min(int(src["fighters_in_space"]), cap_rem)
-                if carry_f > 0:
-                    fspec = get_unit_spec(UnitType.FIGHTER, faction, my_techs)
-                    atk_pwr += carry_f * max(1, 11 - fspec.combat) * fspec.combat_dice
+                    unit_pwr = max(1, 11 - spec.combat) * spec.combat_dice + (3 if spec.sustain_damage else 0)
+                    for _ in range(int(info["max_count"])):
+                        ship_cands.append((unit_pwr, int(info["capacity"]), bool(info.get("needs_gravity_drive")), s_idx))
+            ship_cands.sort(key=lambda x: (-x[0], x[2]))
+            cap_by_src: dict[int, int] = {}
+            for unit_pwr, cap_val, needs_gd, s_idx in ship_cands:
+                if nf_rem <= 0:
+                    break
+                if needs_gd:
+                    if not gd_avail or gd_used:
+                        continue
+                    gd_used = True
+                nf_rem -= 1
+                atk_pwr += unit_pwr
+                cap_by_src[s_idx] = cap_by_src.get(s_idx, 0) + cap_val
+            fspec = get_unit_spec(UnitType.FIGHTER, faction, my_techs)
+            fpwr = max(1, 11 - fspec.combat) * fspec.combat_dice
+            for s_idx, cap_avail in cap_by_src.items():
+                carry_f = min(int(reach["reachable_sources"][s_idx]["fighters_in_space"]), cap_avail)
+                atk_pwr += carry_f * fpwr
             for ef, efl in sys.space_units.items():
                 if ef == faction:
                     continue
@@ -197,6 +217,8 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
         if enemy_ships > 0:
             entry_dict["atk_pwr"] = atk_pwr
             entry_dict["def_pwr"] = def_pwr
+        if needs_flank:
+            entry_dict["needs_flank"] = True
         results.append(entry_dict)
     # Sort naturally: non-home expansion targets first (nearest slice & unowned planets first), Home Space Dock last
     results.sort(
@@ -364,7 +386,15 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             if FactionId.HACAN in state.players and FactionId.HACAN not in raw_partners:
                 raw_partners.append(FactionId.HACAN)
         tx_partners = [
-            f.value for f in raw_partners if tuple(sorted((pid.value, f.value))) not in done_pairs
+            f.value
+            for f in raw_partners
+            if tuple(sorted((pid.value, f.value))) not in done_pairs
+            and (
+                pl.trade_goods > 0
+                or pl.commodities > 0
+                or state.players[f].trade_goods > 0
+                or state.players[f].commodities > 0
+            )
         ]
 
         return {
