@@ -2186,11 +2186,19 @@ class GameEngine:
                     detail=f"Ships moving from '{mv.from_system}' have capacity {mv_cap}, tried to carry {mv_carried} units.",
                 ), [], [], 0
 
+            mv_units = {u.value: c for u, c in mv.units.items() if c > 0}
+            mv_pickup = {pid: c for pid, c in mv.pickup_infantry.items() if c > 0}
+            if not mv_units and not mv_pickup:
+                return False, ValidationErrorDetail(
+                    error="EMPTY_MOVE",
+                    detail=f"Move from '{mv.from_system}' specifies 0 units.",
+                    hint="Omit empty moves or pass moves=[] to skip movement.",
+                ), [], [], 0
             serialized_moves.append(
                 {
                     "from_system": mv.from_system,
-                    "units": {u.value: c for u, c in mv.units.items() if c > 0},
-                    "pickup_infantry": {pid: c for pid, c in mv.pickup_infantry.items() if c > 0},
+                    "units": mv_units,
+                    "pickup_infantry": mv_pickup,
                 }
             )
 

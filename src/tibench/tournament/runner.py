@@ -1284,7 +1284,8 @@ class TournamentRunner:
                 live_usd[match_id] = live_usd.get(match_id, 0.0) + cost
                 if cap is None:
                     return
-                reserve = _judge_reserve() * len(live_usd)
+                in_flight_matches = sum(1 for k in live_usd if not k.startswith("judge:"))
+                reserve = _judge_reserve() * in_flight_matches
                 if _live_total() + reserve > cap + 1e-12:
                     if not stop_launching:
                         logger.error(
