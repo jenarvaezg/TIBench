@@ -203,6 +203,8 @@ class CombatContext(BaseModel):
     attacker_hacan_flagship_bonus: bool = False
     defender_hacan_flagship_bonus: bool = False
     sustained_this_round: dict[FactionId, list[UnitType]] = Field(default_factory=dict)
+    # Last combat round whose end-of-round repairs (Duranium Armor / Barony flagship) were applied.
+    repairs_done_round: int = 0
     attacker_had_flagship: bool = False
     defender_had_flagship: bool = False
 
@@ -241,6 +243,9 @@ class TacticalContext(BaseModel):
     awaiting_production: bool = False
     space_cannon_pending: dict[FactionId, tuple[int, bool]] = Field(default_factory=dict)
     space_cannon_shooter: FactionId | None = None
+    # Remaining Space Cannon Offense hit batches still to assign, one per GLS/non-GLS group:
+    # [{"hits": int, "non_fighter_only": bool, "shooter": str | None}]
+    space_cannon_queue: list[dict[str, Any]] = Field(default_factory=list)
     combat: CombatContext | None = None
 
 
