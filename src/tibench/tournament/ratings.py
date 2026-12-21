@@ -1,4 +1,4 @@
-"""Zero-dependency Plackett-Luce ratings: Weng-Lin online updater + exact-MAP batch fit for TI4-Bench."""
+"""Zero-dependency Plackett-Luce ratings for TI4-Bench: exact-MAP batch fit (Gaussian prior) + Laplace covariance."""
 
 from __future__ import annotations
 
@@ -29,25 +29,16 @@ class PlayerRating:
 
 
 class PlackettLuceModel:
-    """Weng & Lin (2011) Plackett-Luce Bayesian online multiplayer rating updater.
+    """Container for batch Plackett-Luce ratings (see :meth:`fit` / :meth:`fit_batch`).
 
-    Supports arbitrary 4-6 player rankings (including ties via equal rank integers).
-    Reference: Weng & Lin, 'A Bayesian Approximation Method for Online Ranking', JMLR 2011.
+    The ratings are an order-invariant exact-MAP fit (damped Newton) of a Plackett-Luce model with an
+    independent Gaussian prior on each log-strength; uncertainty is the Laplace approximation (inverse of
+    the negative Hessian at the MAP). There is no online/sequential updater.
     """
 
-    def __init__(
-        self,
-        mu: float = 25.0,
-        sigma: float = 25.0 / 3.0,
-        beta: float | None = None,
-        tau: float | None = None,
-        kappa: float = 1e-4,
-    ) -> None:
+    def __init__(self, mu: float = 25.0, sigma: float = 25.0 / 3.0) -> None:
         self.default_mu = mu
         self.default_sigma = sigma
-        self.beta = beta if beta is not None else sigma / 2.0
-        self.tau = tau if tau is not None else sigma / 100.0
-        self.kappa = kappa
         self.ratings: dict[str, PlayerRating] = {}
 
     def get_rating(self, model_id: str) -> PlayerRating:
@@ -55,96 +46,16 @@ class PlackettLuceModel:
             self.ratings[model_id] = PlayerRating(model_id=model_id, mu=self.default_mu, sigma=self.default_sigma)
         return self.ratings[model_id]
 
-    def update_match(self, ranked_participants: list[tuple[str, int]]) -> None:
-        """Update ratings given `[(model_id, rank), ...]` where lower rank is better (1 = winner).
-
-        If the same `model_id` occupies multiple seats in one match, each seat is treated as a
-        distinct team observation sharing that model's prior and the deltas are averaged cleanly.
-        """
-        if len(ranked_participants) < 2:
-            return
-        # Pure mirror / self-play match (only 1 unique model) carries zero external skill signal;
-        # skip so sigma doesn't artificially shrink and inflate ordinal!
-        unique_models = {mid for mid, _ in ranked_participants}
-        if len(unique_models) < 2:
-            for mid in unique_models:
-                self.get_rating(mid).matches += len(ranked_participants)
-            return
-
-        # Snapshot priors and add dynamics factor tau
-        k = len(ranked_participants)
-        priors: list[tuple[str, int, float, float]] = []
-        for mid, rank in ranked_participants:
-            r = self.get_rating(mid)
-            sigma_eff = math.sqrt(r.sigma * r.sigma + self.tau * self.tau)
-            priors.append((mid, rank, r.mu, sigma_eff))
-
-        # Sort by rank ascending (best first)
-        priors.sort(key=lambda x: x[1])
-
-        beta_sq = self.beta * self.beta
-        c = math.sqrt(sum(s * s + beta_sq for _, _, _, s in priors))
-        exp_scores = [math.exp(mu / c) for _, _, mu, _ in priors]
-
-        # Precompute denominator sums for each rank threshold (all players with rank >= rank_q)
-        sum_q: list[float] = []
-        for q in range(k):
-            rq = priors[q][1]
-            s_val = sum(exp_scores[j] for j in range(k) if priors[j][1] >= rq)
-            sum_q.append(max(s_val, 1e-12))
-
-        # Count ties per rank
-        rank_counts: dict[int, int] = {}
-        for _, r, _, _ in priors:
-            rank_counts[r] = rank_counts.get(r, 0) + 1
-
-        # Compute per-seat omega (mu delta) and delta (sigma shrinkage)
-        seat_mu_deltas: dict[str, list[float]] = {}
-        seat_var_scales: dict[str, list[float]] = {}
-
-        for i in range(k):
-            mid, ri, _mu_i, sig_i = priors[i]
-            sig_sq = sig_i * sig_i
-            gamma_i = sig_i / c
-
-            omega_sum = 0.0
-            delta_sum = 0.0
-            for q in range(k):
-                rq = priors[q][1]
-                if rq > ri:
-                    continue
-                p_iq = exp_scores[i] / sum_q[q]
-                a_q = rank_counts[rq]
-                # Weng & Lin (2011) Alg. 4 / OpenSkill: the "(1 - p)" term applies only to q == i itself;
-                # every other q ranked at or above i (including tied teammates) contributes -p_iq.
-                if q == i:
-                    omega_sum += (1.0 - p_iq) / a_q
-                else:
-                    omega_sum += (-p_iq) / a_q
-                delta_sum += (p_iq * (1.0 - p_iq)) / a_q
-
-            d_mu = (sig_sq / c) * omega_sum
-            d_var_ratio = gamma_i * (sig_sq / (c * c)) * delta_sum
-            var_scale = max(self.kappa, 1.0 - d_var_ratio)
-
-            seat_mu_deltas.setdefault(mid, []).append(d_mu)
-            seat_var_scales.setdefault(mid, []).append(var_scale)
-
-        # Apply averaged updates per unique model_id
-        for mid, deltas in seat_mu_deltas.items():
-            r = self.get_rating(mid)
-            sigma_eff_sq = r.sigma * r.sigma + self.tau * self.tau
-            avg_d_mu = sum(deltas) / len(deltas)
-            avg_scale = sum(seat_var_scales[mid]) / len(seat_var_scales[mid])
-            r.mu += avg_d_mu
-            r.sigma = math.sqrt(max(self.kappa, sigma_eff_sq * avg_scale))
-            r.matches += len(deltas)
-
     def leaderboard(self) -> list[PlayerRating]:
         return sorted(self.ratings.values(), key=lambda r: (r.ordinal, r.mu), reverse=True)
 
     @classmethod
-    def fit_batch(
+    def fit_batch(cls, matches: list[list[tuple[str, int]]], **kwargs: float) -> dict[str, PlayerRating]:
+        """Ratings of :meth:`fit` (kept for callers that do not need the covariance)."""
+        return cls.fit(matches, **kwargs).ratings  # type: ignore[arg-type]
+
+    @classmethod
+    def fit(
         cls,
         matches: list[list[tuple[str, int]]],
         *,
@@ -153,7 +64,7 @@ class PlackettLuceModel:
         prior_strength: float = 0.05,
         mu_center: float = 25.0,
         scale: float = 4.0,
-    ) -> dict[str, PlayerRating]:
+    ) -> BatchFit:
         """Order-invariant batch Plackett-Luce fit: exact MAP + constrained Laplace uncertainty.
 
         Model: log-strengths ``theta_m`` with stage-wise Plackett-Luce likelihood (tied finishers share a
@@ -170,7 +81,15 @@ class PlackettLuceModel:
         Reported scale: ``mu = mu_center + scale * theta`` and ``sigma = scale * se``. This is a log-strength
         scale chosen to look familiar; it is NOT the OpenSkill/TrueSkill (mu=25, sigma=25/3) scale and the
         numbers are not comparable with OpenSkill ratings. Models that only appear in self-play matches carry
-        no signal and get the unrated default ``(mu_center, 25/3)``.
+        no signal and get the unrated default ``(mu_center, 25/3)`` (and are not in ``BatchFit.models``).
+
+        Same-model seats: when a model holds several seats of one match (fewer models than seats), every
+        seat is a separate entry of the ranking that shares the model's single strength ``theta_m``; it
+        appears in each stage's risk set once per seat (multiplicity), and a stage won by one of its seats
+        credits the model. Pure self-play matches (one distinct model) are dropped.
+
+        Returns a :class:`BatchFit` with the ratings plus the full posterior covariance of ``theta`` (used for
+        pairwise ``P(A > B)`` and statistical-tie tiers).
         """
         filtered: list[list[tuple[str, int]]] = []
         match_counts: dict[str, int] = {}
@@ -184,14 +103,14 @@ class PlackettLuceModel:
                 filtered.append(sorted(m, key=lambda x: (x[1], x[0])))
 
         if not all_models:
-            return {}
+            return BatchFit(ratings={}, models=[], theta=[], cov=[], scale=scale)
 
         active_models = sorted({mid for m in filtered for mid, _ in m})
         out: dict[str, PlayerRating] = {}
         for m in sorted(all_models - set(active_models)):
             out[m] = PlayerRating(model_id=m, mu=mu_center, sigma=25.0 / 3.0, matches=match_counts.get(m, 0))
         if not active_models:
-            return out
+            return BatchFit(ratings=out, models=[], theta=[], cov=[], scale=scale)
 
         k = len(active_models)
         idx = {m: i for i, m in enumerate(active_models)}
@@ -262,6 +181,67 @@ class PlackettLuceModel:
                 sigma=scale * math.sqrt(max(var_c, 0.0)),
                 matches=match_counts.get(m, 0),
             )
+        return BatchFit(
+            ratings=out, models=list(active_models), theta=[t - mean_theta for t in theta], cov=cov, scale=scale
+        )
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+# P(A > B) at or above this value separates A from B; otherwise they are a statistical tie.
+SEPARATION_PROBABILITY = 0.95
+
+
+@dataclass
+class BatchFit:
+    """Result of :meth:`PlackettLuceModel.fit`: ratings + MAP log-strengths + posterior covariance."""
+
+    ratings: dict[str, PlayerRating]
+    models: list[str]  # rated models (appear in >= 1 match with another model), index order of theta/cov
+    theta: list[float]  # mean-zero MAP log-strengths
+    cov: list[list[float]]  # Laplace posterior covariance of theta (inverse negative Hessian)
+    scale: float = 4.0
+
+    def is_rated(self, model: str) -> bool:
+        return model in self.models
+
+    def prob_better(self, a: str, b: str) -> float | None:
+        """Posterior ``P(theta_a > theta_b)`` under the Laplace approximation; ``None`` if either is unrated."""
+        if a not in self.models or b not in self.models:
+            return None
+        i, j = self.models.index(a), self.models.index(b)
+        if i == j:
+            return 0.5
+        d = self.theta[i] - self.theta[j]
+        var = self.cov[i][i] + self.cov[j][j] - 2.0 * self.cov[i][j]
+        if var <= 1e-15:
+            return 1.0 if d > 0 else (0.0 if d < 0 else 0.5)
+        return _norm_cdf(d / math.sqrt(var))
+
+    def pairwise(self, order: list[str] | None = None) -> dict[str, dict[str, float]]:
+        """``{a: {b: P(a > b)}}`` over rated models (in ``order`` if given)."""
+        ms = [m for m in (order or self.models) if m in self.models]
+        return {a: {b: round(self.prob_better(a, b) or 0.0, 4) for b in ms if b != a} for a in ms}
+
+    def tiers(self, order: list[str], threshold: float = SEPARATION_PROBABILITY) -> dict[str, int]:
+        """Statistical-tie tiers (1 = best) for rated models listed in rank ``order``.
+
+        Walking down the ranking, a model joins the current tier unless ``P(tier leader > model) >=
+        threshold``, in which case it opens a new tier (and becomes its leader). Models in the same tier
+        are not separable at that confidence and should be read as tied.
+        """
+        out: dict[str, int] = {}
+        leader: str | None = None
+        tier = 0
+        for m in order:
+            if m not in self.models:
+                continue
+            if leader is None or (self.prob_better(leader, m) or 0.0) >= threshold:
+                tier += 1
+                leader = m
+            out[m] = tier
         return out
 
 

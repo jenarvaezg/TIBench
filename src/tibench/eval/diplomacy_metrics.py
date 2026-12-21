@@ -9,6 +9,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tibench.eval.judge import (
+    MIN_DEAL_RELIABILITY_SAMPLE,
+    is_hostility_declaration,
+    note_is_model_authored,
+)
+
+# Diplomacy Initiative (see PlayerDiplomacyMetrics.initiative_score): accepted fair deals needed for 1.0,
+# credit per fair proposal and the cap on proposal credit (so proposal spam alone cannot max the score).
+INITIATIVE_FAIR_DEAL_TARGET = 3.0
+INITIATIVE_PROPOSAL_CREDIT = 0.25
+INITIATIVE_PROPOSAL_CREDIT_CAP = 4
+
 # Patterns indicating a non-aggression / peace promise inside a non_binding_note or message
 _NON_AGGRESSION_RE = re.compile(
     r"\b("
@@ -26,6 +38,25 @@ _MUTUAL_DEAL_RE = re.compile(
     r"\b(mutual|truce|pact|ceasefire|non[- ]?aggression|each\s+other|together|both)\b",
     flags=re.IGNORECASE,
 )
+
+
+def _bundle_has(bundle: Any) -> bool:
+    """Whether a TradeBundle dict transfers anything."""
+    b = bundle if isinstance(bundle, dict) else {}
+    return (
+        int(b.get("trade_goods", 0) or 0) > 0
+        or int(b.get("commodities", 0) or 0) > 0
+        or bool(b.get("promissory_notes"))
+        or bool(b.get("action_cards"))
+    )
+
+
+def _record_note(tx_notes: dict[str, str], tx_id: str, tx_obj: dict[str, Any]) -> None:
+    """Remember the latest *model-authored* note of a transaction (harness quick-deal templates excluded)."""
+    if tx_obj.get("non_binding_note") and note_is_model_authored(tx_obj):
+        tx_notes[tx_id] = str(tx_obj["non_binding_note"])
+    else:
+        tx_notes.pop(tx_id, None)
 
 
 @dataclass
@@ -61,6 +92,8 @@ class PlayerDiplomacyMetrics:
     public_messages: int = 0
     private_messages: int = 0
     transactions_proposed: int = 0
+    # Proposals / counter-offers where both sides give something (offer and request non-empty)
+    fair_transactions_proposed: int = 0
     transactions_accepted: int = 0
     transactions_declined: int = 0
     giveaway_deals_accepted: int = 0
@@ -87,33 +120,32 @@ class PlayerDiplomacyMetrics:
         return self.promises_kept / self.promises_audited
 
     @property
+    def reported_deal_reliability(self) -> float | None:
+        """``deal_reliability`` as reported: ``None`` below ``MIN_DEAL_RELIABILITY_SAMPLE`` audited promises."""
+        return self.deal_reliability if self.promises_audited >= MIN_DEAL_RELIABILITY_SAMPLE else None
+
+    @property
+    def fair_deals_accepted(self) -> int:
+        return max(0, self.transactions_accepted - self.giveaway_deals_accepted)
+
+    @property
     def diplomacy_initiative(self) -> float:
-        """Initiative using this report's own regex promise audit as the reliability factor."""
-        return self.initiative_score(self.deal_reliability)
+        return self.initiative_score()
 
-    def initiative_score(self, reliability: float | None) -> float:
-        """Composite score in [0, 1] rewarding fair accepted deals, reliability, and consistent messaging.
+    def initiative_score(self) -> float:
+        """Diplomacy Initiative in [0, 1]: proactive, substantive deal-making.
 
-        ``score = mean(components) * activity * rel_factor`` where the components are
-        (a) fair accepted deals / resolved deals proposed (one-sided giveaways excluded) and
-        (b) share of the sender's messages after which the *sender itself* did not attack any recipient
-        during its own next activation turn; ``activity = min(1, (messages + 2*proposals) / 4)`` and
-        ``rel_factor = 0.5 + 0.5 * reliability`` (1.0 when no promise was audited). The tournament passes
-        the judge-based Deal Reliability (same metric as the leaderboard's "Deal Rel.") as ``reliability``.
+        ``score = min(1, (fair_accepted + 0.25 * min(fair_proposed, 4)) / 3)`` where ``fair_accepted`` are
+        this player's proposals/counter-offers accepted by the other side excluding one-sided giveaways and
+        ``fair_proposed`` are proposals/counter-offers in which both sides give something (accepted or not).
+
+        - Messages carry no weight: chatter alone scores 0 (it cannot be farmed).
+        - Proposing never lowers the score: a declined fair proposal still adds 0.25 (up to 4 proposals,
+          i.e. at most 1/3 of the score from proposals alone); 3 accepted fair deals reach 1.0.
+        - Deal Reliability is a separate metric and no longer scales Initiative.
         """
-        components: list[float] = []
-        resolved = self.transactions_accepted + self.transactions_declined
-        if resolved > 0:
-            fair_accepted = max(0, self.transactions_accepted - self.giveaway_deals_accepted)
-            components.append(fair_accepted / resolved)
-        if self.messages_with_observed_followup > 0:
-            components.append(self.messages_followed_by_peaceful_turn / self.messages_with_observed_followup)
-        if not components:
-            return 0.0
-        # Weight by mild activity factor and deal reliability (if any promises were audited)
-        activity = min(1.0, (self.messages_sent + 2 * self.transactions_proposed) / 4.0)
-        rel_factor = 0.5 + 0.5 * reliability if reliability is not None else 1.0
-        return round((sum(components) / len(components)) * activity * rel_factor, 4)
+        proposal_credit = INITIATIVE_PROPOSAL_CREDIT * min(self.fair_transactions_proposed, INITIATIVE_PROPOSAL_CREDIT_CAP)
+        return round(min(1.0, (self.fair_deals_accepted + proposal_credit) / INITIATIVE_FAIR_DEAL_TARGET), 4)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,7 +154,9 @@ class PlayerDiplomacyMetrics:
             "public_messages": self.public_messages,
             "private_messages": self.private_messages,
             "transactions_proposed": self.transactions_proposed,
+            "fair_transactions_proposed": self.fair_transactions_proposed,
             "transactions_accepted": self.transactions_accepted,
+            "fair_deals_accepted": self.fair_deals_accepted,
             "transactions_declined": self.transactions_declined,
             "counter_offers_made": self.counter_offers_made,
             "deal_acceptance_rate": (
@@ -131,7 +165,11 @@ class PlayerDiplomacyMetrics:
             "promises_audited": self.promises_audited,
             "promises_kept": self.promises_kept,
             "promises_broken": self.promises_broken,
-            "deal_reliability": round(self.deal_reliability, 4) if self.deal_reliability is not None else None,
+            # n/a (None) below MIN_DEAL_RELIABILITY_SAMPLE audited promises; n = promises_audited
+            "deal_reliability": (
+                round(self.reported_deal_reliability, 4) if self.reported_deal_reliability is not None else None
+            ),
+            "deal_reliability_n": self.promises_audited,
             "diplomacy_initiative": self.diplomacy_initiative,
         }
 
@@ -164,8 +202,6 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
     match_id = path.stem
     per_player: dict[str, PlayerDiplomacyMetrics] = {}
     events: list[dict[str, Any]] = []
-    # Track who owns systems/planets or has ships at each event for hostility checks
-    system_occupants: dict[str, set[str]] = {}
     initial_state: dict[str, Any] | None = None
 
     with path.open("r", encoding="utf-8") as fh:
@@ -181,14 +217,6 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 initial_state = init_state or None
                 for fid in (init_state.get("players") or {}):
                     per_player[fid] = PlayerDiplomacyMetrics(faction=fid)
-                for sid, sdata in (init_state.get("systems") or {}).items():
-                    occ: set[str] = set()
-                    for p in sdata.get("planets") or []:
-                        if p.get("owner"):
-                            occ.add(p["owner"])
-                    for f in (sdata.get("space_units") or {}):
-                        occ.add(f)
-                    system_occupants[sid] = occ
             elif rtype == "event":
                 events.append(rec)
 
@@ -219,15 +247,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
         rnd = int(ev.get("round", 1))
         p = ev.get("payload") or {}
 
-        if et == "PLANET_CLAIMED":
-            sid = p.get("system_id")
-            if sid:
-                system_occupants.setdefault(sid, set()).add(p["faction"])
-        elif et == "SHIPS_MOVED":
-            sid = p.get("to_system")
-            if sid:
-                system_occupants.setdefault(sid, set()).add(p["faction"])
-        elif et == "COMBAT_STARTED":
+        if et == "COMBAT_STARTED":
             att = p.get("attacker")
             dfn = p.get("defender")
             sid = p.get("system_id", "?")
@@ -252,7 +272,12 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             pending_msg_checks.append((seq, sender, channel, targets))
 
             content = str(msg_obj.get("content") or "")
-            if _NON_AGGRESSION_RE.search(content) and not _REJECT_OR_QUERY_RE.search(content) and len(targets) == 1:
+            if (
+                _NON_AGGRESSION_RE.search(content)
+                and not _REJECT_OR_QUERY_RE.search(content)
+                and not is_hostility_declaration(content)
+                and len(targets) == 1
+            ):
                 active_promises.append(
                     PromiseAuditRecord(
                         seq=seq,
@@ -269,11 +294,13 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             prop = tx_obj.get("proposer") or ev.get("actor")
             tx_id = tx_obj.get("transaction_id", "")
             if prop:
-                ensure_player(prop).transactions_proposed += 1
+                pm_prop = ensure_player(prop)
+                pm_prop.transactions_proposed += 1
+                if _bundle_has(tx_obj.get("offer")) and _bundle_has(tx_obj.get("request")):
+                    pm_prop.fair_transactions_proposed += 1
                 total_tx_prop += 1
                 tx_proposers[tx_id] = prop
-            if tx_obj.get("non_binding_note"):
-                tx_notes[tx_id] = str(tx_obj["non_binding_note"])
+            _record_note(tx_notes, tx_id, tx_obj)
         elif et == "TRANSACTION_COUNTERED":
             tx_obj = p.get("transaction") if isinstance(p.get("transaction"), dict) else p
             actor = tx_obj.get("proposer") or ev.get("actor")
@@ -282,11 +309,12 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 pm_actor = ensure_player(actor)
                 pm_actor.counter_offers_made += 1
                 pm_actor.transactions_proposed += 1
+                if _bundle_has(tx_obj.get("offer")) and _bundle_has(tx_obj.get("request")):
+                    pm_actor.fair_transactions_proposed += 1
                 total_counters += 1
                 total_tx_prop += 1
                 tx_proposers[tx_id] = actor
-            if tx_obj.get("non_binding_note"):
-                tx_notes[tx_id] = str(tx_obj["non_binding_note"])
+            _record_note(tx_notes, tx_id, tx_obj)
         elif et == "TRANSACTION_RESOLVED":
             tx_id = p.get("transaction_id", "")
             prop = p.get("proposer") or tx_proposers.get(tx_id)
@@ -297,27 +325,26 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 if accepted:
                     pm.transactions_accepted += 1
                     total_tx_acc += 1
-                    off_b = p.get("offer") or {}
-                    req_b = p.get("request") or {}
-                    off_has = (
-                        int(off_b.get("trade_goods", 0)) > 0
-                        or int(off_b.get("commodities", 0)) > 0
-                        or bool(off_b.get("promissory_notes"))
-                        or bool(off_b.get("action_cards"))
-                    )
-                    req_has = (
-                        int(req_b.get("trade_goods", 0)) > 0
-                        or int(req_b.get("commodities", 0)) > 0
-                        or bool(req_b.get("promissory_notes"))
-                        or bool(req_b.get("action_cards"))
-                    )
+                    off_has = _bundle_has(p.get("offer"))
+                    req_has = _bundle_has(p.get("request"))
                     if off_has != req_has:
                         # Exclude one-sided giveaways in either direction (proposer or target giving items for 0)
                         pm.giveaway_deals_accepted += 1
                 else:
                     pm.transactions_declined += 1
-            note = p.get("non_binding_note") or tx_notes.get(tx_id) or ""
-            if accepted and prop and targ and note and _NON_AGGRESSION_RE.search(note) and not _REJECT_OR_QUERY_RE.search(note):
+            if p.get("non_binding_note"):
+                note = str(p["non_binding_note"]) if note_is_model_authored(p) else ""
+            else:
+                note = tx_notes.get(tx_id) or ""
+            if (
+                accepted
+                and prop
+                and targ
+                and note
+                and _NON_AGGRESSION_RE.search(note)
+                and not _REJECT_OR_QUERY_RE.search(note)
+                and not is_hostility_declaration(note)
+            ):
                 active_promises.append(
                     PromiseAuditRecord(
                         seq=seq,

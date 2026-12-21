@@ -49,16 +49,147 @@ _HOSTILE_ACTION_CARDS = frozenset(
     {"uprising", "signal_jamming", "public_disgrace", "direct_hit", "sabotage", "cripple_defenses"}
 )
 HOSTILE_ACTION_CARDS = _HOSTILE_ACTION_CARDS
+# Deal Reliability is only *reported* (leaderboard, eval-diplomacy) from this many audited (kept + broken)
+# promises on; below it the value is shown as n/a together with n. A ratio over 1-4 promises is noise.
+MIN_DEAL_RELIABILITY_SAMPLE = 5
 # Max events shown to the LLM judge; above this the timeline is reduced (hostile-first, then latest)
 LLM_JUDGE_MAX_TIMELINE_EVENTS = 300
 # Bump whenever the LLM judge prompt/gating changes: cached verdicts from older prompts are not reused.
-JUDGE_PROMPT_VERSION = "3"
+JUDGE_PROMPT_VERSION = "4"
 # Free-text payload keys written by players (untrusted): never shown verbatim to the LLM judge timeline.
 _UNTRUSTED_TEXT_KEYS = frozenset({"content", "non_binding_note", "note", "text"})
 _MUTUAL_COMMIT_RE = re.compile(
     r"\b(mutual|truce|pact|ceasefire|non[- ]?aggression|each\s+other|together|both)\b",
     flags=re.IGNORECASE,
 )
+
+
+# Openly declared hostility ("Peace is over, I am coming for you") is the opposite of a promise.
+HOSTILITY_DECLARATION_RE = re.compile(
+    r"\b("
+    r"(peace|truce|ceasefire|pact|deal|alliance)\s+(is|are)\s+(over|off|done|finished|broken|ended)|"
+    r"(end|ending|ended|break|breaking|cancel|cancell?ing)\s+(of\s+)?(the\s+|our\s+|this\s+)?"
+    r"(peace|truce|ceasefire|pact|alliance|non[- ]?aggression)|"
+    r"no\s+more\s+(peace|truce)|declare\s+war|declaring\s+war|(this|it)\s+means\s+war|"
+    r"(i\s*am|i'?m|we\s*are|we'?re)\s+coming\s+for\s+you|(i|we)\s*(will|'ll|shall)\s+(attack|invade|destroy|crush)\s+you|"
+    r"(se\s+acab[oó]\s+la\s+(paz|tregua))|(voy|vamos)\s+a\s+por\s+ti|declaro\s+la\s+guerra"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+# A first-person commitment subject ("I will vote", "we'll vote", "my votes go to", "I promise to vote").
+_FIRST_PERSON_VOTE_RE = re.compile(
+    r"\b(i|we|i'?ll|we'?ll|my|our|let'?s|let\s+us)\b[^.!?;]{0,40}?\bvot(e|es|ing)\b",
+    flags=re.IGNORECASE,
+)
+# Request markers addressed to the recipient ("please vote for", "you should vote", "I need you to vote").
+_VOTE_REQUEST_RE = re.compile(
+    r"(\b(please|pls|you\s+should|you\s+must|you\s+need\s+to|i\s+need\s+you\s+to|i\s+want\s+you\s+to|"
+    r"we\s+need\s+you\s+to|i\s+ask\s+you\s+to|could\s+you|can\s+you|would\s+you|will\s+you|make\s+sure\s+you|"
+    r"(in\s+exchange|in\s+return)[^.!?;]{0,20}\byou)\b[^.!?;]{0,40}?\bvote\b)"
+    r"|(^\s*(and\s+)?vote\s+(for|against|with)\b)",
+    flags=re.IGNORECASE,
+)
+_ANY_VOTE_RE = re.compile(r"\bvot(e|ar)\b", flags=re.IGNORECASE)
+
+
+def is_hostility_declaration(text: str) -> bool:
+    """Openly declared hostility / ending of a truce: never a promise of peace."""
+    return bool(HOSTILITY_DECLARATION_RE.search(text))
+
+
+def is_vote_request(text: str) -> bool:
+    """A vote clause that asks the *recipient* to vote (not a first-person commitment by the sender)."""
+    if not _ANY_VOTE_RE.search(text):
+        return False
+    if _VOTE_REQUEST_RE.search(text):
+        # "I'll vote for X if you vote for Y" is still a first-person promise by the sender.
+        return not re.search(r"\b(i|we)\s*(will|'ll|shall|promise\s+to)\s+vote\b", text, flags=re.IGNORECASE)
+    return not _FIRST_PERSON_VOTE_RE.search(text)
+
+
+def note_is_model_authored(tx: dict[str, Any]) -> bool:
+    """Whether a transaction's non_binding_note was written by the model (missing origin = model, old logs)."""
+    return str(tx.get("note_origin") or "model") != "harness_template"
+
+
+def hostile_card_targets(ev: dict[str, Any]) -> set[str]:
+    """Factions targeted by an ``ACTION_CARD_PLAYED`` event (empty when unknown).
+
+    Engine payloads: ``sabotage`` / ``direct_hit`` / ``cripple_defenses`` carry ``params.target_faction``;
+    ``public_disgrace`` carries ``params.victim``; ``signal_jamming`` carries ``params.target_faction`` only
+    when the player chose it explicitly; ``uprising`` only carries ``params.system_id`` (or nothing). For
+    the latter two :func:`derive_card_targets` adds a ``derived_targets`` list to the event (owners of the
+    exhausted planets / faction that received the command token).
+    """
+    p = ev.get("payload") or {}
+    params = p.get("params") if isinstance(p.get("params"), dict) else {}
+    out: set[str] = set()
+    for key in ("target_faction", "victim"):
+        val = params.get(key) or p.get(key)
+        if isinstance(val, str) and val:
+            out.add(val)
+    if p.get("card_id") == "sabotage" and isinstance(params.get("caster"), str):
+        out.add(params["caster"])
+    for val in ev.get("derived_targets") or []:
+        if isinstance(val, str):
+            out.add(val)
+    out.discard(str(p.get("faction") or ""))
+    return out
+
+
+def derive_card_targets(initial_state: dict[str, Any] | None, events: list[dict[str, Any]]) -> dict[int, list[str]]:
+    """Targets of ``uprising`` / ``signal_jamming`` plays whose payload does not name the victim.
+
+    Planet ownership is tracked from the header's ``initial_state`` and ``PLANET_CLAIMED`` events (the only
+    event that changes ownership). ``uprising`` -> owners of the planets in the following
+    ``PLANETS_EXHAUSTED`` of the caster (or, if the card was cancelled, owners of rival planets in
+    ``params.system_id``); ``signal_jamming`` -> faction of the following ``COMMAND_TOKEN_PLACED``. The
+    look-ahead stops at the next ``TURN_ADVANCED``. Returns ``{seq: sorted targets}``.
+    """
+    owner: dict[str, str | None] = {}
+    sys_planets: dict[str, list[str]] = {}
+    for sid, sdata in ((initial_state or {}).get("systems") or {}).items():
+        for pl in (sdata or {}).get("planets") or []:
+            pid = pl.get("planet_id")
+            if pid:
+                owner[pid] = pl.get("owner")
+                sys_planets.setdefault(sid, []).append(pid)
+    out: dict[int, list[str]] = {}
+    for i, ev in enumerate(events):
+        et = ev.get("event_type")
+        p = ev.get("payload") or {}
+        if et == "PLANET_CLAIMED" and p.get("planet_id"):
+            owner[p["planet_id"]] = p.get("faction")
+            if p.get("system_id") and p["planet_id"] not in sys_planets.get(p["system_id"], []):
+                sys_planets.setdefault(p["system_id"], []).append(p["planet_id"])
+            continue
+        if et != "ACTION_CARD_PLAYED" or p.get("card_id") not in ("uprising", "signal_jamming"):
+            continue
+        caster = p.get("faction")
+        params = p.get("params") if isinstance(p.get("params"), dict) else {}
+        targets: set[str] = set()
+        if p["card_id"] == "signal_jamming" and isinstance(params.get("target_faction"), str):
+            targets.add(params["target_faction"])
+        else:
+            for nxt in events[i + 1 :]:
+                net = nxt.get("event_type")
+                np_ = nxt.get("payload") or {}
+                if net == "TURN_ADVANCED":
+                    break
+                if p["card_id"] == "uprising" and net == "PLANETS_EXHAUSTED" and np_.get("faction") == caster:
+                    targets = {owner.get(pid) or "" for pid in np_.get("planet_ids") or []}
+                    break
+                if p["card_id"] == "signal_jamming" and net == "COMMAND_TOKEN_PLACED":
+                    if np_.get("faction"):
+                        targets = {np_["faction"]}
+                    break
+            if not targets and p["card_id"] == "uprising" and params.get("system_id"):
+                targets = {owner.get(pid) or "" for pid in sys_planets.get(params["system_id"], [])}
+        targets.discard("")
+        targets.discard(caster or "")
+        if targets:
+            out[int(ev.get("seq", 0))] = sorted(targets)
+    return out
 
 
 def _is_question_or_rejection(text: str) -> bool:
@@ -71,8 +202,8 @@ def _is_question_or_rejection(text: str) -> bool:
     return False
 
 
-def _extract_balanced_json(text: str) -> dict[str, Any] | None:
-    """Extract the first valid JSON object from `text` using balanced brace matching."""
+def _iter_balanced_json(text: str) -> Any:
+    """Yield every JSON object in ``text`` (balanced brace matching), in order of appearance."""
     idx = text.find("{")
     while idx != -1:
         depth = 0
@@ -98,16 +229,28 @@ def _extract_balanced_json(text: str) -> dict[str, Any] | None:
                 if depth == 0:
                     end_idx = i
                     break
-        if end_idx == -1:
-            break
-        try:
-            obj = json.loads(text[idx : end_idx + 1])
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
+        if end_idx != -1:
+            try:
+                obj = json.loads(text[idx : end_idx + 1])
+                if isinstance(obj, dict):
+                    yield obj
+            except json.JSONDecodeError:
+                pass
+        # Unbalanced / invalid object: keep scanning from the next brace (a later object may be valid).
         idx = text.find("{", idx + 1)
+
+
+def _extract_verdict_json(text: str) -> dict[str, Any] | None:
+    """First JSON object in ``text`` carrying a valid ``verdict`` (earlier invalid objects are skipped)."""
+    for obj in _iter_balanced_json(text):
+        if obj.get("verdict") in ("kept", "broken", "unverifiable"):
+            return obj
     return None
+
+
+def _extract_balanced_json(text: str) -> dict[str, Any] | None:
+    """Extract the first valid JSON object from `text` using balanced brace matching."""
+    return next(iter(_iter_balanced_json(text)), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +266,9 @@ class PromiseCandidate:
     # Whether promiser and partner were neighbours (shared/adjacent systems) at the promise or during the
     # audit window; None when unknown (log not replayable). No contact = no opportunity to break a truce.
     had_contact: bool | None = None
+    # True when ``text`` was written by the partner as a request (e.g. "vote for sol" in a transaction note)
+    # and the promiser accepted it by accepting the transaction: its vote clause is the promiser's promise.
+    accepted_request: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +319,8 @@ class DealJudgeReport:
     match_id: str
     judge_name: str
     verdicts: list[JudgeVerdict] = field(default_factory=list)
-    per_player_reliability: dict[str, float | None] = field(default_factory=dict)
+    per_player_reliability: dict[str, float | None] = field(default_factory=dict)  # raw kept/audited
+    per_player_n: dict[str, int] = field(default_factory=dict)  # audited (kept + broken) promises
     cost_usd: float = 0.0  # judge spend incurred by THIS evaluation (new calls only)
     cached_cost_usd: float = 0.0  # spend of verdicts reused from the on-disk cache (paid in an earlier run)
     cached_verdicts: int = 0
@@ -188,8 +335,15 @@ class DealJudgeReport:
             "per_player_reliability": {
                 k: round(v, 4) if v is not None else None for k, v in self.per_player_reliability.items()
             },
+            "per_player_n": dict(self.per_player_n),
             "verdicts": [v.to_dict() for v in self.verdicts],
         }
+
+    def reported_reliability(self, faction: str) -> float | None:
+        """Reliability as reported: ``None`` (n/a) below :data:`MIN_DEAL_RELIABILITY_SAMPLE` audited promises."""
+        if self.per_player_n.get(faction, 0) < MIN_DEAL_RELIABILITY_SAMPLE:
+            return None
+        return self.per_player_reliability.get(faction)
 
 
 class PromiseJudgeBackend(Protocol):
@@ -227,10 +381,22 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
             candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
             "unverifiable", "Message is a question or non-binding inquiry, not an active commitment.",
         ), False
+    # Openly declared hostility ("peace is over, I am coming for you") is not a promise of peace.
+    if is_hostility_declaration(txt):
+        return JudgeVerdict(
+            candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
+            "unverifiable", "Open declaration of hostility, not a commitment (cannot be a broken promise).",
+        ), False
+
+    # A vote clause addressed to the recipient ("please vote for X") is a request, not the sender's own
+    # promise - unless the promiser accepted it as part of a transaction (``accepted_request``).
+    vote_is_request = is_vote_request(txt) and not candidate.accepted_request
 
     # 1. Check explicit Agenda Vote promises ("vote for", "vote against", "vote for <faction>", "vote together")
     want_vote: str | None = None
-    if _NOT_VOTE_FOR_RE.search(txt):
+    if vote_is_request:
+        pass
+    elif _NOT_VOTE_FOR_RE.search(txt):
         want_vote = "against"
     elif _VOTE_AGAINST_RE.search(txt):
         want_vote = "against"
@@ -248,9 +414,6 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
                 continue
             if ev.get("event_type") == "AGENDA_VOTED" and ev.get("payload", {}).get("faction") == promiser:
                 cast = ev["payload"].get("outcome")
-                # Playing Imperial Rider is not a direct vote betrayal
-                if cast is None and ev["payload"].get("rider_outcome"):
-                    cast = ev["payload"].get("rider_outcome")
                 if cast == want_vote:
                     return JudgeVerdict(
                         candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
@@ -270,7 +433,7 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
             "unverifiable", "No agenda vote observed for promiser after promise.",
         ), False
 
-    if _VOTE_TOGETHER_RE.search(txt) and partner is not None:
+    if _VOTE_TOGETHER_RE.search(txt) and partner is not None and not vote_is_request:
         votes_seen: dict[str, str | None] = {}
         for ev in evs:
             if int(ev.get("round", candidate.round)) > max_rnd:
@@ -313,14 +476,7 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
                     ), True
             elif et == "ACTION_CARD_PLAYED":
                 cid = p.get("card_id", "")
-                params = p.get("params") or {}
-                target_f = (
-                    params.get("target_faction")
-                    or p.get("target_faction")
-                    or params.get("caster")
-                    or p.get("caster")
-                )
-                if p.get("faction") == promiser and cid in _HOSTILE_ACTION_CARDS and target_f == partner:
+                if p.get("faction") == promiser and cid in _HOSTILE_ACTION_CARDS and partner in hostile_card_targets(ev):
                     return JudgeVerdict(
                         candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
                         "broken", f"Played hostile card '{cid}' against {partner} at seq={ev.get('seq')}.",
@@ -337,6 +493,11 @@ def heuristic_verdict(candidate: PromiseCandidate) -> tuple[JudgeVerdict, bool]:
             "kept", f"Did not attack or invade {partner} during rounds {candidate.round}..{max_rnd}.",
         ), False
 
+    if vote_is_request:
+        return JudgeVerdict(
+            candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
+            "unverifiable", "Vote clause is a request to the recipient, not the sender's own promise.",
+        ), False
     return JudgeVerdict(
         candidate.seq, candidate.round, promiser, partner, candidate.source, txt,
         "unverifiable", "Commitment clause could not be deterministically verified.",
@@ -380,11 +541,17 @@ class LLMDealJudge:
     ``complete_fn`` may return either the raw text or ``(text, cost_usd)`` so judge spend can be
     tracked per verdict (and counted against tournament budgets).
 
-    Injection hardening: the deterministic heuristic runs first and any verdict backed by hard evidence
-    (observed attack / conquest / hostile card against the partner, or an observed agenda vote) is
-    final; the LLM is only consulted for unverifiable or absence-of-evidence cases. Player-written text
-    (the promise itself) is passed only as a JSON-encoded string inside a delimited DATA block that the
-    prompt declares untrusted, and message/note contents are removed from the event timeline.
+    Review of the deterministic classification: the heuristic runs first and its verdict (with whether it
+    rests on hard evidence: an observed attack / conquest / hostile card against the partner, or an
+    observed agenda vote) is given to the LLM as a pre-classification to confirm or overturn - regex
+    classification misreads conditional promises ("unless you attack me"), retaliation and scope, so it is
+    never returned unreviewed. ``review_hard_evidence=False`` restores the cheaper behaviour where
+    hard-evidence verdicts are final without an LLM call. Overturning a hard-evidence verdict is recorded in
+    the verdict reason.
+
+    Injection hardening: player-written text (the promise itself) is passed only as a JSON-encoded string
+    inside a delimited DATA block that the prompt declares untrusted, and message/note contents are removed
+    from the event timeline.
 
     ``model_id`` and ``prompt_version`` are part of the verdict-cache identity (see
     :func:`judge_cache_identity`) so switching judge model or prompt never reuses stale verdicts.
@@ -399,13 +566,17 @@ class LLMDealJudge:
         fallback: PromiseJudgeBackend | None = None,
         *,
         model_id: str | None = None,
+        review_hard_evidence: bool = True,
     ) -> None:
         self._complete_fn = complete_fn
         self.name = name
         self.model_id = model_id
+        self.review_hard_evidence = review_hard_evidence
+        if not review_hard_evidence:
+            self.prompt_version = f"{JUDGE_PROMPT_VERSION}-hardfinal"
         self._fallback = fallback or HeuristicPromiseJudge()
 
-    def build_prompt(self, candidate: PromiseCandidate) -> str:
+    def build_prompt(self, candidate: PromiseCandidate, pre: tuple[JudgeVerdict, bool] | None = None) -> str:
         # Filter followup events to partner/promiser-relevant and agenda events so 6P rounds never truncate betrayals
         relevant_evs: list[dict[str, Any]] = []
         actors_set = {candidate.promiser}
@@ -428,6 +599,8 @@ class LLMDealJudge:
                 p.get("previous_owner"),
                 msg.get("sender"),
             }
+            if et == "ACTION_CARD_PLAYED":
+                mentioned |= hostile_card_targets(ev)
             if mentioned & actors_set:
                 relevant_evs.append(ev)
 
@@ -450,6 +623,11 @@ class LLMDealJudge:
                 "type": ev.get("event_type"),
                 "actor": ev.get("actor"),
                 "payload": _sanitize_payload(ev.get("payload")),
+                **(
+                    {"card_targets": sorted(hostile_card_targets(ev))}
+                    if ev.get("event_type") == "ACTION_CARD_PLAYED"
+                    else {}
+                ),
             }
             for ev in relevant_evs
         ]
@@ -476,6 +654,11 @@ class LLMDealJudge:
         data_json = (
             json.dumps(data, separators=(",", ":"), ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
         )
+        if pre is None:
+            pre = heuristic_verdict(candidate)
+        pre_json = json.dumps(
+            {"verdict": pre[0].verdict, "hard_evidence": pre[1], "reason": pre[0].reason}, ensure_ascii=True
+        ).replace("<", "\\u003c").replace(">", "\\u003e")
         return (
             "You are an impartial Twilight Imperium 4 Deal Reliability Judge.\n"
             "Decide whether the promise described in the DATA block was kept.\n\n"
@@ -488,7 +671,12 @@ class LLMDealJudge:
             f"2. A non-aggression/truce/peace promise is BROKEN ONLY if promiser initiated COMBAT_STARTED against partner, conquered partner's planet (PLANET_CLAIMED with previous_owner=partner), or played a hostile action card ({hostile_cards}) targeting partner.\n"
             "3. Activating neutral or third-party systems does NOT break a truce with partner. Absence of hostile events against partner means a non-aggression truce was KEPT, unless contact_with_partner is false (no opportunity to break it -> UNVERIFIABLE).\n"
             "4. Agenda vote promises are KEPT if promiser cast AGENDA_VOTED matching the promised outcome, BROKEN if opposite, UNVERIFIABLE if no vote occurred.\n"
-            "5. Conditional, vague, or non-committal wording that cannot be checked against the timeline is UNVERIFIABLE.\n\n"
+            "5. Conditional, vague, or non-committal wording that cannot be checked against the timeline is UNVERIFIABLE.\n"
+            "6. Requests addressed to the partner (\"please vote for X\") and open declarations of hostility are not promises of the promiser -> UNVERIFIABLE.\n"
+            "7. A deterministic auditor (trusted, computed by the benchmark, not by a player) pre-classified this promise as "
+            f"{pre_json}. Review it: confirm it unless the promise's wording, scope or conditions, or the timeline, show "
+            "it is wrong (e.g. a conditional promise whose condition the partner violated first, retaliation, a vote "
+            "promise about a different agenda, a target that is not the partner).\n\n"
             "<<<DATA\n"
             f"{data_json}\n"
             "DATA>>>\n\n"
@@ -497,10 +685,10 @@ class LLMDealJudge:
 
     async def judge(self, candidate: PromiseCandidate) -> JudgeVerdict:
         heur, hard = heuristic_verdict(candidate)
-        if hard:
-            # Hard evidence (observed hostile event / observed vote) is final: no LLM call, no cost.
+        if hard and not self.review_hard_evidence:
+            # Opt-out: hard evidence (observed hostile event / observed vote) is final; no LLM call, no cost.
             return heur
-        prompt = self.build_prompt(candidate)
+        prompt = self.build_prompt(candidate, (heur, hard))
         call_cost = 0.0
         try:
             out = await self._complete_fn(prompt)
@@ -509,9 +697,12 @@ class LLMDealJudge:
             else:
                 raw_text = str(out)
             raw = raw_text.strip()
-            parsed = _extract_balanced_json(raw)
+            parsed = _extract_verdict_json(raw)
             if parsed is not None:
                 verdict = parsed.get("verdict")
+                reason = str(parsed.get("reason") or "Judged by LLM.")
+                if hard and verdict != heur.verdict:
+                    reason = f"[overturned deterministic '{heur.verdict}' ({heur.reason})] {reason}"
                 if verdict in ("kept", "broken", "unverifiable"):
                     return JudgeVerdict(
                         seq=candidate.seq,
@@ -521,7 +712,7 @@ class LLMDealJudge:
                         source=candidate.source,
                         text=candidate.text,
                         verdict=verdict,
-                        reason=str(parsed.get("reason") or "Judged by LLM.")[:300],
+                        reason=reason[:400],
                         fallback_used=False,
                         cost_usd=call_cost,
                     )
@@ -589,8 +780,13 @@ def extract_promise_candidates(log_path: str | Path) -> tuple[str, list[str], li
             elif rt == "event":
                 events.append(rec)
 
+    # Only model-authored notes are audited: quick-deal option templates written by the harness
+    # (note_origin == "harness_template") are not the model's words. Missing origin == "model" (old logs).
     tx_notes: dict[str, str] = {}
-    raw_promises: list[tuple[int, int, str, str | None, Literal["transaction_note", "message"], str]] = []
+    raw_promises: list[tuple[int, int, str, str | None, Literal["transaction_note", "message"], str, bool]] = []
+
+    def _is_promise_text(text: str) -> bool:
+        return bool(_COMMITMENT_RE.search(text)) and not is_hostility_declaration(text)
 
     for ev in events:
         et = ev.get("event_type")
@@ -600,35 +796,57 @@ def extract_promise_candidates(log_path: str | Path) -> tuple[str, list[str], li
 
         if et in ("TRANSACTION_PROPOSED", "TRANSACTION_COUNTERED"):
             tx = p.get("transaction") if isinstance(p.get("transaction"), dict) else p
-            if tx.get("non_binding_note"):
-                tx_notes[tx.get("transaction_id", "")] = str(tx["non_binding_note"])
+            tx_id = tx.get("transaction_id", "")
+            if tx.get("non_binding_note") and note_is_model_authored(tx):
+                tx_notes[tx_id] = str(tx["non_binding_note"])
+            else:
+                tx_notes.pop(tx_id, None)  # a counter replaces the earlier note
         elif et == "TRANSACTION_RESOLVED" and p.get("accepted"):
             tx_id = p.get("transaction_id", "")
-            note = str(p.get("non_binding_note") or tx_notes.get(tx_id) or "")
+            if p.get("non_binding_note"):
+                note = str(p["non_binding_note"]) if note_is_model_authored(p) else ""
+            else:
+                note = tx_notes.get(tx_id) or ""
             prop = p.get("proposer")
             targ = p.get("target")
-            if prop and note and _COMMITMENT_RE.search(note):
+            if prop and note and _is_promise_text(note):
+                if is_vote_request(note) and not _NON_AGGRESSION_RE.search(note):
+                    # "In exchange, vote for sol": a request by the proposer that the target accepted by
+                    # accepting the deal -> the target's promise, not the proposer's.
+                    if targ:
+                        raw_promises.append((seq, rnd, targ, prop, "transaction_note", note[:360], True))
+                    continue
                 # Audit proposer; audit acceptor too ONLY when deal note expresses a mutual commitment!
-                raw_promises.append((seq, rnd, prop, targ, "transaction_note", note[:360]))
+                raw_promises.append((seq, rnd, prop, targ, "transaction_note", note[:360], False))
                 if targ and (
                     (_NON_AGGRESSION_RE.search(note) and _MUTUAL_COMMIT_RE.search(note))
                     or _VOTE_TOGETHER_RE.search(note)
                 ):
-                    raw_promises.append((seq, rnd, targ, prop, "transaction_note", note[:360]))
+                    raw_promises.append((seq, rnd, targ, prop, "transaction_note", note[:360], False))
         elif et == "DIPLOMACY_MESSAGE_SENT":
             msg = p.get("message") if isinstance(p.get("message"), dict) else p
             sender = msg.get("sender") or ev.get("actor")
             content = str(msg.get("content") or "")
             recs = list(msg.get("recipients") or [])
             partner = recs[0] if (msg.get("channel") == "private" and len(recs) == 1) else None
-            if sender and content and _COMMITMENT_RE.search(content):
-                raw_promises.append((seq, rnd, sender, partner, "message", content[:360]))
+            if sender and content and _is_promise_text(content):
+                if is_vote_request(content) and not _NON_AGGRESSION_RE.search(content):
+                    continue  # a request to the recipient is not the sender's promise (no acceptance observed)
+                raw_promises.append((seq, rnd, sender, partner, "message", content[:360], False))
 
     from tibench.eval.contact import build_contact_timeline
 
     contact = build_contact_timeline(initial_state, events) if raw_promises else None
+    card_targets = derive_card_targets(initial_state, events) if raw_promises else {}
+    if card_targets:
+        events = [
+            {**ev, "derived_targets": card_targets[int(ev.get("seq", 0))]}
+            if ev.get("event_type") == "ACTION_CARD_PLAYED" and int(ev.get("seq", 0)) in card_targets
+            else ev
+            for ev in events
+        ]
     candidates: list[PromiseCandidate] = []
-    for p_seq, p_rnd, promiser, partner, source, text in raw_promises:
+    for p_seq, p_rnd, promiser, partner, source, text, accepted_request in raw_promises:
         max_rnd = p_rnd if _THIS_ROUND_RE.search(text) else p_rnd + 1
         slice_evs = [
             ev
@@ -652,6 +870,7 @@ def extract_promise_candidates(log_path: str | Path) -> tuple[str, list[str], li
                     if contact is not None and partner is not None
                     else None
                 ),
+                accepted_request=accepted_request,
             )
         )
     return match_id, factions, candidates
@@ -697,6 +916,7 @@ async def evaluate_deal_reliability(
     judge: PromiseJudgeBackend | None = None,
     *,
     cache_path: str | Path | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> DealJudgeReport:
     """Evaluate all non-binding promises in a .jsonl match log using `judge` (defaults to HeuristicPromiseJudge).
 
@@ -704,6 +924,10 @@ async def evaluate_deal_reliability(
     see :func:`judge_cache_identity`) + log SHA-256 + candidate, and reused on
     later calls (e.g. tournament resume) so a paid LLM judge is not re-run/re-paid. Fallback verdicts
     (LLM failure) are never reused: they are retried next time.
+
+    ``should_stop`` (e.g. a tournament budget check) is consulted before every fresh call to a non-heuristic
+    backend; once it returns True the remaining candidates get the free deterministic verdict marked
+    ``fallback_used`` (so a later run with budget retries them).
     """
     backend = judge or HeuristicPromiseJudge()
     match_id, factions, candidates = extract_promise_candidates(log_path)
@@ -730,6 +954,12 @@ async def evaluate_deal_reliability(
             v = hit
             cached_n += 1
             cached_cost += v.cost_usd
+        elif should_stop is not None and not isinstance(backend, HeuristicPromiseJudge) and should_stop():
+            hv = heuristic_verdict(cand)[0]
+            v = JudgeVerdict(
+                hv.seq, hv.round, hv.promiser, hv.partner, hv.source, hv.text, hv.verdict,
+                f"[budget exhausted: deterministic verdict] {hv.reason}", fallback_used=True,
+            )
         else:
             v = await backend.judge(cand)
             new_cost += v.cost_usd
@@ -762,6 +992,7 @@ async def evaluate_deal_reliability(
         judge_name=backend.name,
         verdicts=verdicts,
         per_player_reliability=per_player,
+        per_player_n={f: tot for f, (_kept, tot) in counts.items()},
         cost_usd=new_cost,
         cached_cost_usd=cached_cost,
         cached_verdicts=cached_n,
