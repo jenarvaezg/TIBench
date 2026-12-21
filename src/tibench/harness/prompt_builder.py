@@ -343,11 +343,16 @@ def _decision_call_guide(
                 "TRADE GUARDRAIL: NEVER give away Trade Goods, Action Cards, or Support for the Throne (+1 VP!) for 0 in return unless stopping the VP leader."
             )
             if tx.get("counter_count", 0) < 1:
+                my_tg = int(legal_domain.get("your_trade_goods", 0))
+                my_cm = int(legal_domain.get("your_commodities", 0))
+                p_tg = int(legal_domain.get("partner_trade_goods", 0))
+                p_cm = int(legal_domain.get("partner_commodities", 0))
+                ex_off = '{"commodities": 1}' if my_cm > 0 else ('{"trade_goods": 1}' if my_tg > 0 else "{}")
+                ex_req = '{"commodities": 1}' if p_cm > 0 else ('{"trade_goods": 1}' if p_tg > 0 else "{}")
                 lines.append(
-                    f'OR send 1 non-empty counter-offer via `respond_transaction({{"decision": "counter_offer", "offer": {{"commodities": 1}}, "request": {{"trade_goods": 1}}}})` '
-                    f"(MUST include `decision`, do NOT include `target_player`!). Balances: "
-                    f"you={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm; "
-                    f"{legal_domain.get('partner_faction')}={legal_domain.get('partner_trade_goods', 0)}TG/{legal_domain.get('partner_commodities', 0)}Cm; "
+                    f'OR send 1 non-empty counter-offer via `respond_transaction({{"decision": "counter_offer", "offer": {ex_off}, "request": {ex_req}}})` '
+                    f"(MUST include `decision`, do NOT include `target_player`! Never request trade_goods if partner has 0TG; requesting commodities gives you TG!). Balances: "
+                    f"you={my_tg}TG/{my_cm}Cm; {legal_domain.get('partner_faction')}={p_tg}TG/{p_cm}Cm; "
                     f"action_cards allowed={legal_domain.get('can_trade_action_cards', False)}."
                 )
         elif k == "move_ships":
@@ -380,9 +385,8 @@ def _decision_call_guide(
                 for p in partners
             ) or "none"
             lines.append(
-                f"BALANCES: You ({decision.player_id.value})={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
-                f"Eligible partners: {p_bal} | Action cards tradeable ONLY if Hacan is involved. "
-                f"Never address yourself (`{decision.player_id.value}`) or repeat prior messages verbatim."
+                f"BALANCES: You({decision.player_id.value})={legal_domain.get('your_trade_goods', 0)}TG/{legal_domain.get('your_commodities', 0)}Cm | "
+                f"Partners: {p_bal} | Requesting commodities gives you TG (never ask 0TG partner for TG)."
             )
             if already_messaged:
                 lines.append(
@@ -681,12 +685,13 @@ class ThreeBlockPromptBuilder:
         compact_you = dict(view["you"])
         if compact_you.get("action_cards"):
             compact_you["action_cards"] = [
-                {
-                    "id": ac["id"],
-                    "t": ac["timing"],
-                    "d": (ac.get("desc") or "")[:68],
-                }
+                {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:48]}
                 for ac in compact_you["action_cards"]
+            ]
+        if compact_you.get("secret_objectives"):
+            compact_you["secret_objectives"] = [
+                {"id": so["id"], "vp": so["vp"], "prog": so.get("progress", ""), "desc": so["description"]}
+                for so in compact_you["secret_objectives"]
             ]
 
         compact_pub_objs: list[dict[str, Any]] = []

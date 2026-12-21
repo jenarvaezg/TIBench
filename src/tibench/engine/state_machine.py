@@ -782,9 +782,15 @@ class GameEngine:
     ) -> tuple[bool, str, str]:
         pl = self.state.players[sender]
         if bundle.trade_goods > pl.trade_goods:
-            return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.trade_goods} trade goods."
+            extra = (
+                f" (they have {pl.commodities} commodities — request `commodities` to receive them as Trade Goods!)"
+                if pl.commodities > 0
+                else ""
+            )
+            return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.trade_goods} trade goods{extra}."
         if bundle.commodities > pl.commodities:
-            return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.commodities} commodities."
+            extra = f" (they have {pl.trade_goods} trade goods)" if pl.trade_goods > 0 else ""
+            return False, "INSUFFICIENT_RESOURCES", f"{sender.value} only has {pl.commodities} commodities{extra}."
         if len(bundle.promissory_notes) > 1:
             return False, "PROMISSORY_LIMIT_EXCEEDED", "Official TI4 rule: max 1 promissory note per side per transaction."
         for note in bundle.promissory_notes:
