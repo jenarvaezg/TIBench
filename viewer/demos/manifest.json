@@ -1,8 +1,8 @@
 [
   {
-    "name": "Demo 6J — Diplomacia completa (Sol gana)",
+    "name": "Demo 6J — Diplomacia completa (Hacan gana)",
     "url": "./demos/demo_6p_v2_diplomacy.jsonl",
-    "size": 946437
+    "size": 947963
   },
   {
     "name": "LLM 4J — 4× Qwen2.5 7B (10 PV, 30 combates)",
