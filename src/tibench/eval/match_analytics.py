@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tibench.harness.metrics import compliance_from_counts, trace_compliance
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,6 +36,7 @@ class PlayerStrategicProfile:
     techs_researched: int = 0
     action_cards_played: int = 0
     llm_calls: int = 0
+    legal_actions: int = 0  # rule_compliance numerator (see tibench.harness.metrics.compliance_from_counts)
     illegal_attempts: int = 0
     fallbacks_used: int = 0
     api_errors: int = 0
@@ -67,10 +70,12 @@ class PlayerStrategicProfile:
 
     @property
     def rule_compliance(self) -> float | None:
-        """Share of model responses that were legal; ``None`` when the seat produced no model responses."""
-        if self.llm_calls <= 0:
-            return None
-        return max(0.0, 1.0 - (self.illegal_attempts / self.llm_calls))
+        """legal / (legal + illegal) game actions (harness definition); ``None`` without samples."""
+        return compliance_from_counts(self.legal_actions, self.illegal_attempts)
+
+    @property
+    def compliance_samples(self) -> int:
+        return self.legal_actions + self.illegal_attempts
 
     @property
     def cache_hit_rate(self) -> float:
@@ -112,6 +117,7 @@ class PlayerStrategicProfile:
             "techs_researched": self.techs_researched,
             "action_cards_played": self.action_cards_played,
             "llm_calls": self.llm_calls,
+            "legal_actions": self.legal_actions,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
             "api_errors": self.api_errors,
@@ -139,6 +145,8 @@ class MatchAnalyticsReport:
     # "replay" = VPs reconstructed via engine apply_event (authoritative); "events" = best-effort mirror
     vp_authority: str = "events"
     vp_discrepancies: list[str] = field(default_factory=list)
+    # GAME_ENDED reason ("vp_threshold_reached", "max_rounds_reached", "public_objectives_exhausted", ...)
+    end_reason: str | None = None
 
     @property
     def vp_consistent(self) -> bool:
@@ -153,6 +161,7 @@ class MatchAnalyticsReport:
             "total_events": self.total_events,
             "completed": self.completed,
             "winner": self.winner,
+            "end_reason": self.end_reason,
             "final_rankings": list(self.final_rankings),
             "agendas_resolved": self.agendas_resolved,
             "total_combats": self.total_combats,
@@ -166,7 +175,7 @@ class MatchAnalyticsReport:
         lines = [
             f"# Match Analytics: `{self.match_id}`",
             "",
-            f"- **Seed:** {self.seed} | **Players:** {self.num_players} | **Rounds:** {self.rounds_played} | **Winner:** `{self.winner}`",
+            f"- **Seed:** {self.seed} | **Players:** {self.num_players} | **Rounds:** {self.rounds_played} | **Winner:** `{self.winner}` ({self.end_reason or '?'})",
             f"- **Events:** {self.total_events} | **Combats:** {self.total_combats} | **Agendas Resolved:** {self.agendas_resolved}",
         ]
         if self.vp_discrepancies:
@@ -277,6 +286,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
     rounds_played = 1
     total_events = 0
     completed = False
+    end_reason: str | None = None
     winner: str | None = None
     final_rankings: list[str] = []
     agendas_resolved = 0
@@ -525,6 +535,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
 
                 elif et == "GAME_ENDED":
                     completed = True
+                    end_reason = str(p.get("reason")) if p.get("reason") else None
                     winner = p.get("winner")
                     final_rankings = list(p.get("final_rankings") or [])
                     if p.get("vps"):
@@ -546,8 +557,13 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     prof.api_errors += 1
                 else:
                     prof.llm_calls += 1
-                    if verr:
-                        prof.illegal_attempts += 1
+                # One rule_compliance definition shared with the harness (SPEC §2 inv. 2): truncations,
+                # refusals, read-only aux queries, infra errors and fallbacks are not samples.
+                verdict = trace_compliance(rec)
+                if verdict == "illegal":
+                    prof.illegal_attempts += 1
+                elif verdict == "legal":
+                    prof.legal_actions += 1
                 prof.input_tokens += int(rec.get("input_tokens") or 0)
                 prof.cache_read_tokens += int(rec.get("cache_read_tokens") or 0)
                 prof.cache_write_tokens += int(rec.get("cache_write_tokens") or 0)
@@ -637,6 +653,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
         per_player=profiles,
         vp_authority=authority,
         vp_discrepancies=discrepancies,
+        end_reason=end_reason,
     )
 
 

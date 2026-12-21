@@ -19,7 +19,9 @@ from tibench.bots import AgentProtocol, HeuristicBot, RandomBot
 from tibench.engine import GameEngine, MatchLogger, ReplayVerificationError, replay_match
 from tibench.engine.map_gen import default_factions_for_count
 from tibench.eval import (
+    MIN_DEAL_RELIABILITY_SAMPLE,
     DealJudgeReport,
+    HeuristicPromiseJudge,
     MatchAnalyticsReport,
     MatchDiplomacyReport,
     PromiseJudgeBackend,
@@ -27,7 +29,6 @@ from tibench.eval import (
     analyze_match_diplomacy,
     evaluate_deal_reliability,
     judge_cache_identity,
-    uncached_candidate_count,
 )
 from tibench.harness import (
     LLMAgent,
@@ -36,10 +37,24 @@ from tibench.harness import (
     lookup_pricing,
     run_harness_match,
 )
+from tibench.harness.adapters import GenerationSettings
 from tibench.rules.types import FactionId
-from tibench.tournament.ratings import PlackettLuceModel
+from tibench.tournament.ratings import SEPARATION_PROBABILITY, BatchFit, PlackettLuceModel
 
 logger = logging.getLogger(__name__)
+
+# Seed-block bootstrap CIs are only reported from this many rated seeds on (with 2-4 seeds the percentile
+# bootstrap degenerates, e.g. "0-0%" when no resampled seed contains a win).
+MIN_BOOTSTRAP_SEEDS = 5
+
+
+def spec_base(spec: str) -> str:
+    """Model spec without its optional ``#label`` suffix (``mock:heuristic#2`` -> ``mock:heuristic``).
+
+    A label lets the same policy appear several times as distinct participants (A/A sanity runs); it is
+    ignored when building the agent and when pricing.
+    """
+    return spec.split("#", 1)[0].strip()
 
 
 def _wilson_ci95(wins: int, total: int) -> tuple[float, float]:
@@ -81,6 +96,14 @@ class TournamentConfig:
     mirror_seating: bool = True
     # Optional per-match cost estimate (USD) used for budget reservations; None -> pricing-table estimate
     match_cost_estimate_usd: float | None = None
+    # Harness scaffolding for every LLM seat ("neutral" default | "assisted"; recorded in each match header)
+    scaffolding: str = "neutral"
+    # Explicit generation settings for every LLM seat (None -> equal adapter defaults); recorded in the header
+    generation: GenerationSettings | None = None
+    # LLM-judge spend reserved per match under max_budget_usd (None -> max judge spend seen per match so far)
+    judge_cost_estimate_usd: float | None = None
+    # A/A sanity run: every spec is a copy (``#label``) of one policy; the report gives the rating spread
+    aa_sanity: bool = False
 
 
 @dataclass
@@ -119,11 +142,14 @@ class ModelTournamentSummary:
     vp_sources: dict[str, int] = field(default_factory=dict)
     failed_matches: int = 0  # scheduled matches with this model seated that failed (exception / incomplete)
     budget_skipped_matches: int = 0  # scheduled matches with this model seated that the budget cap skipped
-    bootstrap_match_win_rate_ci95: tuple[float, float] | None = None  # seed-block bootstrap (>= 2 seeds)
+    bootstrap_match_win_rate_ci95: tuple[float, float] | None = None  # seed-block bootstrap (>= 5 seeds)
     bootstrap_avg_vp_ci95: tuple[float, float] | None = None
     pl_mu: float = 25.0
     pl_sigma: float = 25.0 / 3.0
     pl_ordinal: float = 0.0
+    rated: bool = False  # appears in >= 1 completed match against another model (PL rating identified)
+    tier: int | None = None  # statistical-tie tier (1 = best); models sharing a tier are not separable
+    wins_by_reason: dict[str, int] = field(default_factory=dict)  # GAME_ENDED reason of each match won
 
     @property
     def win_rate(self) -> float:
@@ -202,7 +228,13 @@ class ModelTournamentSummary:
 
     @property
     def deal_reliability(self) -> float | None:
+        """Raw judge Deal Reliability (kept / audited); see ``reported_deal_reliability``."""
         return self.promises_kept / self.promises_audited if self.promises_audited > 0 else None
+
+    @property
+    def reported_deal_reliability(self) -> float | None:
+        """Deal Reliability as reported: n/a (``None``) below ``MIN_DEAL_RELIABILITY_SAMPLE`` audited promises."""
+        return self.deal_reliability if self.promises_audited >= MIN_DEAL_RELIABILITY_SAMPLE else None
 
     @property
     def avg_diplomacy_initiative(self) -> float:
@@ -212,6 +244,8 @@ class ModelTournamentSummary:
         ci_lo, ci_hi = self.match_win_rate_ci95
         return {
             "model_spec": self.model_spec,
+            "rated": self.rated,
+            "tier": self.tier,
             "seats_played": self.seats_played,
             "wins": self.wins,
             "win_rate": round(self.win_rate, 4),
@@ -244,9 +278,13 @@ class ModelTournamentSummary:
             "messages_sent": self.messages_sent,
             "transactions_proposed": self.transactions_proposed,
             "transactions_accepted": self.transactions_accepted,
-            "deal_reliability": round(self.deal_reliability, 4) if self.deal_reliability is not None else None,
+            "deal_reliability": (
+                round(self.reported_deal_reliability, 4) if self.reported_deal_reliability is not None else None
+            ),
+            "deal_reliability_n": self.promises_audited,
             "diplomacy_initiative": round(self.avg_diplomacy_initiative, 4),
             "vp_sources": dict(self.vp_sources),
+            "wins_by_reason": dict(sorted(self.wins_by_reason.items())),
             "failed_matches": self.failed_matches,
             "budget_skipped_matches": self.budget_skipped_matches,
             "bootstrap_match_win_rate_ci95": _round_pair(self.bootstrap_match_win_rate_ci95, 4),
@@ -274,10 +312,24 @@ class TournamentReport:
     budget_skipped_matches: int = 0
     vp_discrepancies: dict[str, list[str]] = field(default_factory=dict)
     cost_known: bool = True  # False if any model call had unknown pricing (total_cost_usd is a lower bound)
-    rated_matches: int = 0  # matches from complete seed blocks (the only ones used for the leaderboard)
-    incomplete_seed_blocks: list[dict[str, int]] = field(default_factory=list)
+    rated_matches: int = 0  # completed matches with >= 2 distinct models (all of them feed the ratings)
+    incomplete_seed_blocks: list[dict[str, int]] = field(default_factory=list)  # rotation imbalance (still rated)
     rated_balance: dict[str, Any] = field(default_factory=dict)
-    failed_spend_usd: float = 0.0  # model spend booked for failed matches (included in total_cost_usd)
+    failed_spend_usd: float = 0.0  # spend booked for failed / budget-aborted matches (included in total_cost_usd)
+    budget_aborted_matches: int = 0  # matches stopped mid-game because live spend reached the budget cap
+    judge_errors: int = 0  # matches whose judge raised; scored with the deterministic heuristic judge instead
+    pairwise_prob: dict[str, dict[str, float]] = field(default_factory=dict)  # P(row > column) from the PL fit
+    end_reasons: dict[str, int] = field(default_factory=dict)  # GAME_ENDED reason counts over completed matches
+    aa_sanity: dict[str, Any] | None = None
+    scaffolding: str | None = None  # harness scaffolding mode(s) of the matches ("neutral" / "assisted")
+
+    @property
+    def rated_models(self) -> list[ModelTournamentSummary]:
+        return [m for m in self.leaderboard if m.rated]
+
+    @property
+    def unrated_models(self) -> list[ModelTournamentSummary]:
+        return [m for m in self.leaderboard if not m.rated]
 
     def balance_summary(self) -> str:
         bal = self.rated_balance or {}
@@ -287,7 +339,7 @@ class TournamentReport:
         ]
         if self.incomplete_seed_blocks:
             parts.append(
-                "Incomplete seed blocks excluded from ratings: "
+                "Incomplete seed blocks (rated anyway; seat/faction/opponent rotation is unbalanced): "
                 + ", ".join(f"seed {b['seed']} ({b['completed']}/{b['scheduled']})" for b in self.incomplete_seed_blocks)
             )
         meet = bal.get("pair_meetings") or {}
@@ -300,23 +352,38 @@ class TournamentReport:
             "num_players": self.num_players,
             "seeds": self.seeds,
             "duplicate_bridge": self.duplicate_bridge,
+            "scaffolding": self.scaffolding,
             "matches_played": self.matches_played,
             "resumed_matches": self.resumed_matches,
             "failed_matches": self.failed_matches,
             "failures": list(self.failures),
             "budget_stopped": self.budget_stopped,
             "budget_skipped_matches": self.budget_skipped_matches,
+            "budget_aborted_matches": self.budget_aborted_matches,
             "total_cost_usd": round(self.total_cost_usd, 6),
             "cost_known": self.cost_known,
             "judge_name": self.judge_name,
             "judge_cost_usd": round(self.judge_cost_usd, 6),
+            "judge_errors": self.judge_errors,
             "vp_discrepancies": dict(self.vp_discrepancies),
             "rated_matches": self.rated_matches,
             "incomplete_seed_blocks": list(self.incomplete_seed_blocks),
             "rated_balance": self.rated_balance,
             "failed_spend_usd": round(self.failed_spend_usd, 6),
+            "end_reasons": dict(sorted(self.end_reasons.items())),
             "rating_scale": RATING_SCALE_NOTE,
-            "leaderboard": [m.to_dict() for m in self.leaderboard],
+            "rating_seats": RATING_SEATS_NOTE,
+            "significance": {
+                "separation_probability": SEPARATION_PROBABILITY,
+                "pairwise_prob_row_beats_column": self.pairwise_prob,
+                "tiers": {m.model_spec: m.tier for m in self.rated_models},
+                "min_bootstrap_seeds": MIN_BOOTSTRAP_SEEDS,
+                "min_deal_reliability_sample": MIN_DEAL_RELIABILITY_SAMPLE,
+            },
+            "aa_sanity": self.aa_sanity,
+            # Ranked list: rated models only, in rank order. Unrated models are listed separately, unranked.
+            "leaderboard": [m.to_dict() for m in self.rated_models],
+            "unrated_models": [m.to_dict() for m in self.unrated_models],
             "faction_stats": self.faction_stats,
             "head_to_head": self.head_to_head,
             "match_logs": self.match_logs,
@@ -329,40 +396,106 @@ class TournamentReport:
             f"- **Players per match:** {self.num_players}",
             f"- **Seeds:** {self.seeds}",
             f"- **Duplicate Bridge Rotation:** {self.duplicate_bridge}",
+            f"- **Harness scaffolding:** `{self.scaffolding or 'neutral'}`",
             f"- **Matches Completed:** {self.matches_played} (resumed: {self.resumed_matches}, failed: {self.failed_matches}, "
-            f"budget-skipped: {self.budget_skipped_matches})",
-            f"- **Rated Matches (complete seed blocks only):** {self.rated_matches}"
+            f"budget-skipped: {self.budget_skipped_matches}, budget-aborted: {self.budget_aborted_matches})",
+            f"- **Rated Matches:** {self.rated_matches} (every completed match with >= 2 distinct models)"
             + (
-                " — excluded incomplete seeds: "
+                " — unbalanced rotation, incomplete seeds: "
                 + ", ".join(f"{b['seed']} ({b['completed']}/{b['scheduled']})" for b in self.incomplete_seed_blocks)
                 if self.incomplete_seed_blocks
                 else ""
             ),
+            "- **Game end reasons:** "
+            + (", ".join(f"{k}: {v}" for k, v in sorted(self.end_reasons.items())) if self.end_reasons else "—"),
             f"- **Total Spend:** ${self.total_cost_usd:.4f} models + ${self.judge_cost_usd:.4f} judge"
             + ("" if self.cost_known else " *(LOWER BOUND: some models have unknown pricing)*")
-            + (f" *(stopped at budget cap, {self.budget_skipped_matches} matches skipped)*" if self.budget_stopped else ""),
-            f"- **Deal Reliability judge:** `{self.judge_name}`",
+            + (
+                f" *(stopped at budget cap: {self.budget_skipped_matches} skipped, "
+                f"{self.budget_aborted_matches} aborted)*"
+                if self.budget_stopped
+                else ""
+            ),
+            f"- **Deal Reliability judge:** `{self.judge_name}`"
+            + (f" ({self.judge_errors} match(es) fell back to the heuristic judge after a judge error)" if self.judge_errors else ""),
             "",
-            "Match Win% = share of matches won by any of the model's seats; 95% Wilson CI computed over matches.",
-            "",
-            f"PL rating: {RATING_SCALE_NOTE}",
-            "",
-            "| Rank | Model | PL Ordinal (μ±σ) | Match Win% (95% CI) | Avg VP | Planets | Mecatol | Techs | Tactic Eff. | Rule Comp. | Cache% | Cost ($) | Deal Rel. |",
-            "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
-        for idx, m in enumerate(self.leaderboard, start=1):
-            rel = f"{m.deal_reliability * 100:.0f}%" if m.deal_reliability is not None else "—"
-            teff = f"{m.tactic_efficiency * 100:.0f}%" if m.tactic_efficiency is not None else "—"
-            lo, hi = m.match_win_rate_ci95
-            ci_str = f"{m.match_win_rate * 100:.1f}% [{lo * 100:.0f}–{hi * 100:.0f}%]"
-            rc = f"{m.rule_compliance * 100:.1f}%" if m.rule_compliance is not None else "—"
-            lines.append(
-                f"| {idx} | `{m.model_spec}` | {m.pl_ordinal:.2f} ({m.pl_mu:.1f}±{m.pl_sigma:.1f}) "
-                f"| {ci_str} | {m.avg_vp:.2f} | {m.avg_planets_claimed:.1f} | {m.avg_mecatol_rounds:.1f} "
-                f"| {m.avg_techs_researched:.1f} | {teff} | {rc} "
-                f"| {m.cache_hit_rate * 100:.1f}% | ${m.total_cost_usd:.4f} | {rel} |"
-            )
-        if self.head_to_head:
+        rated = self.rated_models
+        if not rated:
+            lines.extend([
+                "**No rated matches: no ranking is shown.** Every model needs at least one completed match "
+                "against another model.",
+                "",
+            ])
+        else:
+            lines.extend([
+                "Match Win% = share of matches won by any of the model's seats; 95% Wilson CI computed over matches.",
+                "",
+                f"PL rating: {RATING_SCALE_NOTE}",
+                "",
+                f"Tier: models sharing a tier are statistical ties (no pair separated with P(A>B) >= "
+                f"{SEPARATION_PROBABILITY:.2f} from the Laplace covariance of the fit). Deal Rel. is n/a below "
+                f"{MIN_DEAL_RELIABILITY_SAMPLE} audited promises (n in brackets).",
+                "",
+                "| Rank | Tier | Model | PL Ordinal (μ±σ) | Match Win% (95% CI) | Avg VP | Planets | Mecatol | Techs | Tactic Eff. | Rule Comp. | Cache% | Cost ($) | Deal Rel. (n) |",
+                "|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ])
+            for idx, m in enumerate(rated, start=1):
+                rrel = m.reported_deal_reliability
+                rel = f"{rrel * 100:.0f}% (n={m.promises_audited})" if rrel is not None else f"n/a (n={m.promises_audited})"
+                teff = f"{m.tactic_efficiency * 100:.0f}%" if m.tactic_efficiency is not None else "—"
+                lo, hi = m.match_win_rate_ci95
+                ci_str = f"{m.match_win_rate * 100:.1f}% [{lo * 100:.0f}–{hi * 100:.0f}%]"
+                rc = f"{m.rule_compliance * 100:.1f}%" if m.rule_compliance is not None else "—"
+                lines.append(
+                    f"| {idx} | {m.tier if m.tier is not None else '—'} | `{m.model_spec}` "
+                    f"| {m.pl_ordinal:.2f} ({m.pl_mu:.1f}±{m.pl_sigma:.1f}) "
+                    f"| {ci_str} | {m.avg_vp:.2f} | {m.avg_planets_claimed:.1f} | {m.avg_mecatol_rounds:.1f} "
+                    f"| {m.avg_techs_researched:.1f} | {teff} | {rc} "
+                    f"| {m.cache_hit_rate * 100:.1f}% | ${m.total_cost_usd:.4f} | {rel} |"
+                )
+        unrated = self.unrated_models
+        if unrated:
+            lines.extend([
+                "",
+                "**Unrated (not ranked):** "
+                + ", ".join(
+                    f"`{m.model_spec}` ({m.matches_played} completed matches, {m.failed_matches} failed)" for m in unrated
+                ),
+            ])
+        if len(rated) >= 2 and self.pairwise_prob:
+            keys = [m.model_spec for m in rated]
+            short = _short_labels(keys)
+            lines.extend([
+                "",
+                "## Pairwise P(row > column)",
+                "",
+                "Posterior probability that the row model's PL strength exceeds the column's (Laplace approximation).",
+                "",
+                "| Model | " + " | ".join(f"`{short[k]}`" for k in keys) + " |",
+                "|---|" + "|".join("---:" for _ in keys) + "|",
+            ])
+            for a in keys:
+                cells = [
+                    "—" if a == b else f"{self.pairwise_prob.get(a, {}).get(b, 0.0):.2f}" for b in keys
+                ]
+                lines.append(f"| `{short[a]}` | " + " | ".join(cells) + " |")
+        if self.aa_sanity:
+            aa = self.aa_sanity
+            lines.extend([
+                "",
+                "## A/A Sanity Check",
+                "",
+                f"All participants are copies of `{aa.get('policy')}`; any difference is noise.",
+                "",
+                f"- Spread of PL strength θ (max − min): **{aa.get('theta_spread', 0.0):.3f}** logit "
+                f"(μ spread {aa.get('mu_spread', 0.0):.2f})",
+                f"- Max pairwise P(A>B): {aa.get('max_pairwise_prob', 0.5):.3f}; "
+                f"falsely separated pairs (P >= {SEPARATION_PROBABILITY:.2f}): {aa.get('false_separations', 0)}",
+                f"- Tiers: {aa.get('n_tiers', 0)} (1 expected)",
+                f"- Verdict: **{'PASS' if aa.get('passed') else 'FAIL'}**",
+            ])
+        if self.head_to_head and rated:
             lines.extend([
                 "",
                 "## Pairwise Head-to-Head (Row beats Column)",
@@ -371,11 +504,9 @@ class TournamentReport:
                 "in that match wins (tie = 0.5).",
                 "",
             ])
-            model_keys = [m.model_spec for m in self.leaderboard if m.model_spec in self.head_to_head]
+            model_keys = [m.model_spec for m in rated if m.model_spec in self.head_to_head]
             if model_keys:
-                short = {k: k.split(":")[-1].split("/")[-1][:18] for k in model_keys}
-                if len(set(short.values())) != len(short):  # e.g. `heuristic` vs `mock:heuristic`
-                    short = {k: k[-24:] for k in model_keys}
+                short = _short_labels(model_keys)
                 lines.append("| Model | " + " | ".join(f"`{short[k]}`" for k in model_keys) + " |")
                 lines.append("|---|" + "|".join("---:" for _ in model_keys) + "|")
                 for a in model_keys:
@@ -396,17 +527,23 @@ class TournamentReport:
                 lines.append(
                     f"| `{fid}` | {fs['games']} | {fs['wins']} | {fs['win_rate'] * 100:.1f}% | {fs['avg_vp']:.2f} |"
                 )
-        if any(m.bootstrap_match_win_rate_ci95 is not None for m in self.leaderboard):
+        if any(m.wins_by_reason for m in rated):
+            lines.extend(["", "## Wins by Game-End Reason", "", "| Model | Wins by reason |", "|---|---|"])
+            for m in rated:
+                wr = ", ".join(f"{k}: {v}" for k, v in sorted(m.wins_by_reason.items())) or "—"
+                lines.append(f"| `{m.model_spec}` | {wr} |")
+        if any(m.bootstrap_match_win_rate_ci95 is not None for m in rated):
             lines.extend([
                 "",
                 "## Seed-Block Bootstrap 95% CI",
                 "",
-                f"Whole seeds resampled with replacement ({BOOTSTRAP_RESAMPLES} draws, fixed RNG seed).",
+                f"Whole seeds resampled with replacement ({BOOTSTRAP_RESAMPLES} draws, fixed RNG seed; "
+                f"needs >= {MIN_BOOTSTRAP_SEEDS} seeds).",
                 "",
                 "| Model | Match Win% CI | Avg VP CI |",
                 "|---|---|---|",
             ])
-            for m in self.leaderboard:
+            for m in rated:
                 w, v = m.bootstrap_match_win_rate_ci95, m.bootstrap_avg_vp_ci95
                 ws = f"{w[0] * 100:.0f}–{w[1] * 100:.0f}%" if w else "—"
                 vs = f"{v[0]:.2f}–{v[1]:.2f}" if v else "—"
@@ -430,10 +567,23 @@ class TournamentReport:
         return "\n".join(lines)
 
 
+def _short_labels(keys: list[str]) -> dict[str, str]:
+    short = {k: k.split(":")[-1].split("/")[-1][:18] for k in keys}
+    if len(set(short.values())) != len(short):  # e.g. `heuristic` vs `mock:heuristic`
+        short = {k: k[-24:] for k in keys}
+    return short
+
+
 RATING_SCALE_NOTE = (
     "μ = 25 + 4·θ where θ is the mean-zero Plackett-Luce log-strength (exact MAP, Gaussian prior); "
     "σ = 4·SE from the sum-to-zero-constrained inverse Hessian; ordinal = μ − 3σ. "
     "Not on the OpenSkill/TrueSkill scale; only differences between models are meaningful."
+)
+RATING_SEATS_NOTE = (
+    "With fewer models than seats a model holds several seats of one match: each seat is a separate entry "
+    "of the Plackett-Luce ranking sharing the model's single strength (it enters every stage's risk set "
+    "once per seat and a stage won by any of its seats credits the model). Matches with a single distinct "
+    "model (pure self-play) carry no signal and are not rated."
 )
 
 
@@ -664,7 +814,7 @@ def build_duplicate_bridge_schedule(
             lineups = deduped
 
     schedule: list[MatchScheduleEntry] = []
-    for seed in seeds:
+    for seed in dict.fromkeys(seeds):  # a repeated seed would replay identical matches (double counting)
         for rot, lineup in enumerate(lineups):
             seat_specs = {factions[i]: lineup[i] for i in range(num_players)}
             fp = _match_fingerprint(seat_specs, seed, num_players, max_rounds)
@@ -691,18 +841,22 @@ def _build_participant(
     engine: GameEngine,
     seed: int,
     max_retries: int,
+    scaffolding: str = "neutral",
+    generation: GenerationSettings | None = None,
 ) -> LLMAgent | AgentProtocol:
-    s = spec.strip()
+    s = spec_base(spec)
     if s == "heuristic":
         return HeuristicBot(seed=seed, name="HeuristicBot")
     if s == "random":
         return RandomBot(seed=seed, name="RandomBot")
-    adapter = create_adapter(s, seed=seed)
-    return LLMAgent(faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries)
+    adapter = create_adapter(s, seed=seed, generation=generation)
+    return LLMAgent(
+        faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries, scaffolding=scaffolding
+    )
 
 
 def _spec_provider_model(spec: str) -> tuple[str | None, str]:
-    s = spec.strip()
+    s = spec_base(spec)
     if s.lower() in ("heuristic", "random"):
         return "local_bot", s.lower()
     if ":" in s:
@@ -735,7 +889,7 @@ def specs_with_unknown_pricing(specs: list[str]) -> list[str]:
 def estimate_match_cost_usd(entry: MatchScheduleEntry, num_players: int, max_rounds: int) -> float | None:
     """Pricing-table estimate of one match's model spend, scaled linearly by ``max_rounds / 9``."""
     try:
-        lineup = list(entry.seat_specs.values())  # exactly num_players specs, in seat order
+        lineup = [spec_base(sp) for sp in entry.seat_specs.values()]  # exactly num_players specs, in seat order
         base_calls = 160 if num_players == 4 else 145
         est = estimate_tournament_cost(
             lineup,
@@ -814,11 +968,11 @@ def _safe_name(name: str) -> str:
 
 def _write_leaderboard_csv(path: Path, rows: list[ModelTournamentSummary]) -> None:
     fieldnames = [
-        "rank", "model_spec", "seats_played", "wins", "win_rate", "matches_played", "match_wins",
+        "rank", "tier", "rated", "model_spec", "seats_played", "wins", "win_rate", "matches_played", "match_wins",
         "match_win_rate", "match_win_rate_ci95_lo", "match_win_rate_ci95_hi",
         "avg_vp", "avg_rank", "pl_mu", "pl_sigma", "pl_ordinal", "rule_compliance", "fallbacks", "api_errors",
         "cache_hit_rate", "total_cost_usd", "cost_per_match_usd", "cost_per_seat_usd", "avg_planets_claimed",
-        "avg_mecatol_rounds", "avg_techs_researched", "deal_reliability", "diplomacy_initiative",
+        "avg_mecatol_rounds", "avg_techs_researched", "deal_reliability", "deal_reliability_n", "diplomacy_initiative",
         "failed_matches", "budget_skipped_matches",
     ]
     with path.open("w", encoding="utf-8", newline="") as fh:
@@ -826,9 +980,12 @@ def _write_leaderboard_csv(path: Path, rows: list[ModelTournamentSummary]) -> No
         w.writeheader()
         for rank, m in enumerate(rows, start=1):
             lo, hi = m.match_win_rate_ci95
+            rrel = m.reported_deal_reliability
             w.writerow(
                 {
-                    "rank": rank,
+                    "rank": rank if m.rated else "",
+                    "tier": m.tier if m.tier is not None else "",
+                    "rated": m.rated,
                     "model_spec": m.model_spec,
                     "seats_played": m.seats_played,
                     "wins": m.wins,
@@ -853,7 +1010,8 @@ def _write_leaderboard_csv(path: Path, rows: list[ModelTournamentSummary]) -> No
                     "avg_planets_claimed": round(m.avg_planets_claimed, 2),
                     "avg_mecatol_rounds": round(m.avg_mecatol_rounds, 2),
                     "avg_techs_researched": round(m.avg_techs_researched, 2),
-                    "deal_reliability": round(m.deal_reliability, 4) if m.deal_reliability is not None else "",
+                    "deal_reliability": round(rrel, 4) if rrel is not None else "",
+                    "deal_reliability_n": m.promises_audited,
                     "diplomacy_initiative": round(m.avg_diplomacy_initiative, 4),
                     "failed_matches": m.failed_matches,
                     "budget_skipped_matches": m.budget_skipped_matches,
@@ -865,18 +1023,98 @@ class _BudgetSkip(Exception):
     """Internal signal: the match was not started because it would exceed the budget cap."""
 
 
+class _BudgetAbort(BaseException):  # noqa: N818 - BaseException so no broad `except Exception` swallows it
+    """Internal signal raised from the match logger: live spend reached the budget cap mid-match."""
+
+
+class _MeteredMatchLogger(MatchLogger):
+    """MatchLogger that reports every ``llm_trace`` cost to the tournament's live budget meter."""
+
+    def __init__(self, path: Path, on_cost: Any) -> None:
+        super().__init__(path)
+        self._on_cost = on_cost
+
+    def write_llm_trace(self, trace: dict[str, Any]) -> None:
+        super().write_llm_trace(trace)
+        cost = trace.get("cost_usd")
+        self._on_cost(float(cost) if cost else 0.0)
+
+
+class _MeteredJudge:
+    """Judge proxy reporting each verdict's cost to the live budget meter (cache identity unchanged)."""
+
+    def __init__(self, inner: PromiseJudgeBackend, on_cost: Any) -> None:
+        self._inner = inner
+        self._on_cost = on_cost
+        self.name = inner.name
+
+    def __getattr__(self, item: str) -> Any:  # model_id, prompt_version, ... (cache identity)
+        return getattr(self._inner, item)
+
+    async def judge(self, candidate: Any) -> Any:
+        verdict = await self._inner.judge(candidate)
+        self._on_cost(float(getattr(verdict, "cost_usd", 0.0) or 0.0))
+        return verdict
+
+
+def validate_judge(judge: Any) -> None:
+    """Raise ``ValueError`` unless ``judge`` is a PromiseJudgeBackend instance (``.name`` + async ``.judge``)."""
+    import inspect
+
+    if inspect.isclass(judge):
+        raise ValueError(f"judge {judge!r} is a class, not an instance; instantiate it first")
+    name = getattr(judge, "name", None)
+    fn = getattr(judge, "judge", None)
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"judge {judge!r} has no string `.name`")
+    if fn is None or not callable(fn):
+        raise ValueError(f"judge {judge!r} has no callable `.judge(candidate)`")
+    if not inspect.iscoroutinefunction(fn):
+        raise ValueError(f"judge {judge!r}: `.judge` must be an async method (async def judge(self, candidate))")
+    try:
+        inspect.signature(fn).bind(object())
+    except TypeError as exc:
+        raise ValueError(f"judge {judge!r}: `.judge` must accept exactly one candidate argument ({exc})") from None
+
+
+def _header_field(log_path: Path, key: str) -> Any:
+    try:
+        with log_path.open("r", encoding="utf-8") as fh:
+            rec = json.loads(fh.readline() or "{}")
+    except (OSError, ValueError):
+        return None
+    return rec.get(key) if isinstance(rec, dict) else None
+
+
 class TournamentRunner:
     """Executes multi-seed duplicate-bridge tournaments with concurrency, auto-resume, budget control, and Deal Judge.
 
-    Budget control: before a match starts, its estimated cost (``match_cost_estimate_usd`` or the
-    pricing-table estimate) is *reserved*; a match only starts if ``spent + reserved + estimate`` stays
-    within ``max_budget_usd``. After the match the reservation is replaced by the actual model spend
-    plus any LLM-judge spend. If no estimate is available, matches run one at a time under the cap.
+    Budget control (``max_budget_usd`` is a hard cap on models + LLM judge):
+
+    - *Launch*: a match starts only if ``committed + estimate + judge_reserve <= cap``, where ``committed`` is
+      the booked spend of finished matches plus, for each in-flight match, the larger of its reservation and
+      its live spend. The estimate is ``match_cost_estimate_usd`` (or the pricing-table estimate), raised to
+      the mean actual cost of completed matches once known; ``judge_reserve`` is ``judge_cost_estimate_usd``
+      (or the largest judge spend per match seen so far) when an LLM judge is configured.
+    - *Live*: every ``llm_trace`` cost of a running match is metered as it is logged. When booked + live
+      spend (+ judge reserve of in-flight matches) exceeds the cap, launching stops and every running match
+      is aborted at its next logged call (``budget_aborted_matches``; partial spend is booked). The cap can
+      therefore be exceeded by at most one model call per concurrently running match.
+    - *Judge*: judge calls are metered too; once the cap is reached remaining promises get the free
+      deterministic verdict (marked ``fallback_used`` so a resumed run with budget re-judges them).
+
+    If no estimate is available, matches run one at a time under the cap.
     """
 
     def __init__(self, config: TournamentConfig) -> None:
         self.config = config
         self.rating_model = PlackettLuceModel()
+        self._cost_hooks: dict[str, Any] = {}
+
+    def _open_match_logger(self, entry: MatchScheduleEntry, log_path: Path) -> MatchLogger:
+        """Match logger for ``entry``: metered against the live budget when a cap is active."""
+        hook = self._cost_hooks.get(entry.match_id)
+        return _MeteredMatchLogger(log_path, hook) if hook is not None else MatchLogger(log_path)
 
     async def _play_match(self, entry: MatchScheduleEntry, log_path: Path) -> float | None:
         """Run one scheduled match, writing the .jsonl log to ``log_path``.
@@ -898,8 +1136,10 @@ class TournamentRunner:
                 engine=engine,
                 seed=derive_seat_seed(entry.seed, entry.rotation_idx, seat_i),
                 max_retries=cfg.max_retries,
+                scaffolding=cfg.scaffolding,
+                generation=cfg.generation,
             )
-        with MatchLogger(log_path) as match_logger:
+        with self._open_match_logger(entry, log_path) as match_logger:
             report = await run_harness_match(engine, participants, logger=match_logger)
         if getattr(report, "cost_known", True) is False or report.total_cost_usd is None:
             return None
@@ -914,10 +1154,23 @@ class TournamentRunner:
 
     async def run(self) -> TournamentReport:
         cfg = self.config
+        if cfg.judge is not None:
+            validate_judge(cfg.judge)  # fail before any match is played, not after
+        seeds = list(dict.fromkeys(cfg.seeds))
+        if len(seeds) != len(cfg.seeds):
+            dupes = sorted({s for s in cfg.seeds if cfg.seeds.count(s) > 1})
+            logger.warning("Duplicate seeds %s ignored (each seed is played once): %s", dupes, seeds)
+        if cfg.aa_sanity:
+            bases = {spec_base(m) for m in cfg.models}
+            if len(bases) != 1 or len(set(cfg.models)) < 2:
+                raise ValueError(
+                    "aa_sanity needs >= 2 distinct labelled copies of ONE policy (e.g. mock:heuristic#1, "
+                    f"mock:heuristic#2), got {cfg.models}"
+                )
         cfg.out_dir.mkdir(parents=True, exist_ok=True)
         schedule = build_duplicate_bridge_schedule(
             models=cfg.models,
-            seeds=cfg.seeds,
+            seeds=seeds,
             num_players=cfg.num_players,
             duplicate_bridge=cfg.duplicate_bridge,
             max_rounds=cfg.max_rounds,
@@ -937,42 +1190,95 @@ class TournamentRunner:
                     f"match_cost_estimate_usd / --match-cost-estimate-usd, or drop the budget cap."
                 )
 
+        cap = cfg.max_budget_usd
         cond = asyncio.Condition()
         cost_unverifiable = False
-        spent_usd = 0.0
+        spent_usd = 0.0  # booked spend of finished matches (models + judge)
         judge_cost_usd = 0.0
-        failed_spend_usd = 0.0  # model spend booked for matches that crashed / did not complete
-        reserved_usd = 0.0
+        failed_spend_usd = 0.0  # spend booked for matches that crashed / did not complete / were aborted
+        live_usd: dict[str, float] = {}  # in-flight match -> live (metered) spend so far
+        reservations: dict[str, float] = {}  # in-flight match -> reserved estimate (match + judge)
         in_flight = 0
         budget_stopped = False
+        stop_launching = False
+        actual_costs: list[float] = []  # actual model spend of completed matches (adaptive estimate)
+        judge_costs: list[float] = []  # judge spend per judged match (judge reservation)
+        judge_errors = 0
         skipped_entries: list[tuple[int, MatchScheduleEntry]] = []
+        aborted_entries: list[tuple[int, MatchScheduleEntry]] = []
         sem = asyncio.Semaphore(max(1, cfg.concurrency))
+
+        def _judge_reserve() -> float:
+            if cfg.judge is None or cap is None:
+                return 0.0
+            if cfg.judge_cost_estimate_usd is not None:
+                return max(0.0, float(cfg.judge_cost_estimate_usd))
+            return max(judge_costs, default=0.0)
 
         def _est(entry: MatchScheduleEntry) -> float | None:
             if cfg.match_cost_estimate_usd is not None:
-                return max(0.0, float(cfg.match_cost_estimate_usd))
-            return estimate_match_cost_usd(entry, cfg.num_players, cfg.max_rounds)
+                est: float | None = max(0.0, float(cfg.match_cost_estimate_usd))
+            else:
+                est = estimate_match_cost_usd(entry, cfg.num_players, cfg.max_rounds)
+            if est is not None and actual_costs:
+                est = max(est, sum(actual_costs) / len(actual_costs))
+            return est
+
+        def _committed() -> float:
+            return spent_usd + sum(max(reservations.get(m, 0.0), live) for m, live in live_usd.items())
+
+        def _live_total() -> float:
+            return spent_usd + sum(live_usd.values())
+
+        def _over_cap() -> bool:
+            nonlocal budget_stopped
+            if cap is not None and _live_total() >= cap - 1e-12:
+                budget_stopped = True
+                return True
+            return False
+
+        def _make_cost_hook(match_id: str, *, abort: bool) -> Any:
+            def _hook(cost: float) -> None:
+                nonlocal budget_stopped, stop_launching
+                live_usd[match_id] = live_usd.get(match_id, 0.0) + cost
+                if cap is None:
+                    return
+                reserve = _judge_reserve() * len(live_usd)
+                if _live_total() + reserve > cap + 1e-12:
+                    if not stop_launching:
+                        logger.error(
+                            "Live spend $%.4f (+ $%.4f judge reserve) reached the $%.4f budget cap: "
+                            "no new matches; aborting running matches.", _live_total(), reserve, cap,
+                        )
+                    stop_launching = True
+                    budget_stopped = True
+                    if abort:
+                        raise _BudgetAbort(match_id)
+            return _hook
 
         async def _reserve(entry: MatchScheduleEntry) -> float:
             """Block until the match fits in the budget; returns the reserved amount or raises _BudgetSkip."""
-            nonlocal reserved_usd, in_flight, budget_stopped
-            cap = cfg.max_budget_usd
-            if cap is not None and cost_unverifiable:
+            nonlocal in_flight, budget_stopped
+            if cap is not None and (cost_unverifiable or stop_launching):
                 budget_stopped = True
                 raise _BudgetSkip(entry.match_id)
             est = _est(entry) if cap is not None else 0.0
             async with cond:
                 while True:
+                    if cap is not None and stop_launching:
+                        budget_stopped = True
+                        raise _BudgetSkip(entry.match_id)
                     if cap is None:
                         fits = True
                     elif est is None:
                         # Unknown cost: be conservative and only run while nothing else is in flight
-                        fits = in_flight == 0 and spent_usd < cap
+                        fits = in_flight == 0 and spent_usd + _judge_reserve() < cap
                     else:
-                        fits = spent_usd + reserved_usd + est <= cap + 1e-12
+                        fits = _committed() + est + _judge_reserve() <= cap + 1e-12
                     if fits:
-                        amount = est or 0.0
-                        reserved_usd += amount
+                        amount = (est or 0.0) + _judge_reserve()
+                        reservations[entry.match_id] = amount
+                        live_usd[entry.match_id] = 0.0
                         in_flight += 1
                         return amount
                     if in_flight == 0:
@@ -980,26 +1286,42 @@ class TournamentRunner:
                         raise _BudgetSkip(entry.match_id)
                     await cond.wait()  # in-flight matches may finish cheaper than reserved
 
-        async def _release(reserved: float, actual: float | None, judge_actual: float) -> None:
-            nonlocal reserved_usd, in_flight, spent_usd, judge_cost_usd, cost_unverifiable
+        async def _release(match_id: str, actual: float | None, judge_actual: float) -> None:
+            nonlocal in_flight, spent_usd, judge_cost_usd, cost_unverifiable
             async with cond:
+                reserved = reservations.pop(match_id, 0.0)
+                live = live_usd.pop(match_id, 0.0)
                 if actual is None:
-                    # Unknown spend: count the reservation as spent and stop starting new matches under a cap
-                    actual = reserved
-                    if cfg.max_budget_usd is not None and not cost_unverifiable:
+                    # Unknown spend: count the larger of reservation / live as spent and stop under a cap
+                    actual = max(reserved, live - judge_actual)
+                    if cap is not None and not cost_unverifiable:
                         cost_unverifiable = True
                         logger.error(
                             "A match reported unknown cost; budget cap can no longer be verified - "
                             "no further matches will be started."
                         )
-                reserved_usd = max(0.0, reserved_usd - reserved)
                 in_flight -= 1
                 spent_usd += actual + judge_actual
                 judge_cost_usd += judge_actual
                 cond.notify_all()
 
-        async def _judge(entry: MatchScheduleEntry, log_path: Path) -> DealJudgeReport:
-            return await evaluate_deal_reliability(log_path, cfg.judge, cache_path=self._judge_cache_path(entry))
+        async def _judge(entry: MatchScheduleEntry, log_path: Path, match_key: str | None) -> DealJudgeReport:
+            """Judge a match; a judge exception never fails a played match (heuristic judge fallback)."""
+            nonlocal judge_errors
+            judge: PromiseJudgeBackend | None = cfg.judge
+            if judge is not None and cap is not None and match_key is not None:
+                judge = _MeteredJudge(judge, _make_cost_hook(match_key, abort=False))  # type: ignore[assignment]
+            try:
+                return await evaluate_deal_reliability(
+                    log_path,
+                    judge,
+                    cache_path=self._judge_cache_path(entry),
+                    should_stop=_over_cap if cap is not None else None,
+                )
+            except Exception:  # noqa: BLE001 - judge bug / outage: keep the match, score with the heuristic
+                judge_errors += 1
+                logger.exception("Judge failed on %s; using the deterministic heuristic judge", entry.match_id)
+                return await evaluate_deal_reliability(log_path, HeuristicPromiseJudge())
 
         async def _verify_cached(idx: int, entry: MatchScheduleEntry) -> MatchAnalyticsReport | None:
             if not cfg.resume:
@@ -1013,24 +1335,23 @@ class TournamentRunner:
             idx: int, entry: MatchScheduleEntry, cached: MatchAnalyticsReport
         ) -> _CompletedMatchRecord:
             """Judge a resumed match under the same concurrency limit and budget cap as fresh matches."""
-            nonlocal spent_usd, judge_cost_usd, budget_stopped
+            nonlocal spent_usd, judge_cost_usd
             log_path = cfg.out_dir / f"{entry.match_id}.jsonl"
+            key = f"judge:{entry.match_id}"
             async with sem:
-                cap = cfg.max_budget_usd
-                if cfg.judge is not None and cap is not None:
-                    need = await asyncio.to_thread(
-                        uncached_candidate_count, log_path, cfg.judge, self._judge_cache_path(entry)
-                    )
-                    if need > 0:
-                        async with cond:
-                            if cost_unverifiable or spent_usd + reserved_usd >= cap:
-                                budget_stopped = True
-                                raise _BudgetSkip(entry.match_id)
-                judge_report = await _judge(entry, log_path)
+                async with cond:
+                    live_usd[key] = 0.0
+                try:
+                    judge_report = await _judge(entry, log_path, key)
+                finally:
+                    async with cond:
+                        live_usd.pop(key, None)
                 async with cond:
                     paid = judge_report.cost_usd + judge_report.cached_cost_usd
                     spent_usd += paid
                     judge_cost_usd += paid
+                    if cfg.judge is not None:
+                        judge_costs.append(judge_report.cost_usd)
                     cond.notify_all()
             return _CompletedMatchRecord(
                 schedule_idx=idx,
@@ -1051,13 +1372,25 @@ class TournamentRunner:
                 except _BudgetSkip:
                     skipped_entries.append((idx, entry))
                     return None
+                if cap is not None:
+                    self._cost_hooks[entry.match_id] = _make_cost_hook(entry.match_id, abort=True)
                 actual: float | None = 0.0
                 judge_actual = 0.0
                 played = False
                 completed = False
+                aborted = False
                 try:
-                    actual = await self._play_match(entry, log_path)
+                    try:
+                        actual = await self._play_match(entry, log_path)
+                    except _BudgetAbort:
+                        aborted = True
+                        aborted_entries.append((idx, entry))
+                        return None
+                    finally:
+                        self._cost_hooks.pop(entry.match_id, None)
                     played = True
+                    if actual is not None:
+                        actual_costs.append(actual)
                     analytics = await asyncio.to_thread(analyze_match, log_path)
                     if not analytics.completed:
                         raise IncompleteMatchError(
@@ -1065,22 +1398,26 @@ class TournamentRunner:
                             f"(round {analytics.rounds_played}, {analytics.total_events} events)"
                         )
                     diplomacy = await asyncio.to_thread(analyze_match_diplomacy, log_path)
-                    judge_report = await _judge(entry, log_path)
+                    judge_report = await _judge(entry, log_path, entry.match_id)
                     judge_actual = judge_report.cost_usd
+                    if cfg.judge is not None:
+                        judge_costs.append(judge_actual)
                     completed = True
                 finally:
                     if not played:
-                        # Crash before a cost was reported: the provider may already have billed calls.
-                        # Book the larger of the reservation and the spend recorded in the partial log.
+                        # Crash / abort before a cost was reported: the provider may already have billed calls.
+                        # Book the largest of the live meter, the spend in the partial log and (crash only)
+                        # the reservation.
                         partial = await asyncio.to_thread(_partial_log_cost_usd, log_path)
-                        actual = max(reserved, partial)
+                        live = live_usd.get(entry.match_id, 0.0)
+                        actual = max(partial, live) if aborted else max(reserved - _judge_reserve(), partial, live)
                     if not completed:
                         failed_spend_usd += actual if actual is not None else reserved
-                    await _release(reserved, actual, judge_actual)
+                    await _release(entry.match_id, actual, judge_actual)
             if cfg.verbose:
                 print(
                     f"  [MATCH {idx + 1}/{len(schedule)}] {entry.match_id} | winner={analytics.winner} "
-                    f"| R{analytics.rounds_played} | ev={analytics.total_events}",
+                    f"({analytics.end_reason}) | R{analytics.rounds_played} | ev={analytics.total_events}",
                     flush=True,
                 )
             return _CompletedMatchRecord(
@@ -1138,7 +1475,7 @@ class TournamentRunner:
             else:
                 cached_ok.append((idx, entry, res))
                 spent_usd += sum(p.cost_usd for p in res.per_player.values())
-        # Phase 1b: judge resumed matches (semaphore + budget like fresh matches)
+        # Phase 1b: judge resumed matches (semaphore + live budget like fresh matches)
         for idx, entry, res in await _gather(_judge_cached, cached_ok):
             if _is_fatal(res):
                 raise res
@@ -1160,6 +1497,7 @@ class TournamentRunner:
         failed_matches = len(failures)
         failures.sort(key=lambda f: int(f["schedule_idx"]))
         skipped_entries.sort(key=lambda t: t[0])
+        aborted_entries.sort(key=lambda t: t[0])
 
         errors_path = cfg.out_dir / "errors.jsonl"
         if failures:
@@ -1169,31 +1507,31 @@ class TournamentRunner:
         elif errors_path.exists():
             errors_path.unlink()
 
-        # Per-model failure / skip visibility (every model seated in the failed or skipped match)
+        # Per-model failure / skip visibility (every model seated in the failed, skipped or aborted match)
         failed_by_model: Counter[str] = Counter()
         for f in failures:
             for spec in f["models"].split(","):
                 failed_by_model[spec] += 1
         skipped_by_model: Counter[str] = Counter()
-        for _idx, entry in skipped_entries:
+        for _idx, entry in skipped_entries + aborted_entries:
             for spec in set(entry.seat_specs.values()):
                 skipped_by_model[spec] += 1
 
-        # Only complete seed blocks are rated: every scheduled match of that seed must have completed.
-        # A partial block (failure or budget skip) would silently break the seat/faction/opponent rotation.
+        # Every completed match with >= 2 distinct models is rated. Seeds whose block did not fully complete
+        # (failure / budget) unbalance the seat/faction/opponent rotation: they are reported, not dropped
+        # (dropping them made one failing adapter zero out the whole leaderboard).
         completed_records = sorted(raw_results, key=lambda r: r.schedule_idx)
+        rated_records = [r for r in completed_records if len(set(r.entry.seat_specs.values())) >= 2]
         per_seed_expected = Counter(e.seed for e in schedule)
         per_seed_done = Counter(r.entry.seed for r in completed_records)
-        incomplete_seeds = sorted(
-            s for s in dict.fromkeys(cfg.seeds) if per_seed_done[s] != per_seed_expected[s]
-        )
-        rated_records = [r for r in completed_records if r.entry.seed not in incomplete_seeds]
         incomplete_blocks = [
-            {"seed": s, "completed": per_seed_done[s], "scheduled": per_seed_expected[s]} for s in incomplete_seeds
+            {"seed": s, "completed": per_seed_done[s], "scheduled": per_seed_expected[s]}
+            for s in seeds
+            if per_seed_done[s] != per_seed_expected[s]
         ]
         if incomplete_blocks:
             logger.warning(
-                "Excluding %d incomplete seed block(s) from ratings/leaderboard: %s",
+                "%d incomplete seed block(s): ratings use every completed match but the rotation is unbalanced: %s",
                 len(incomplete_blocks), incomplete_blocks,
             )
 
@@ -1202,12 +1540,19 @@ class TournamentRunner:
         faction_accum: dict[str, list[int]] = {}  # fid -> [games, wins, vp_sum]
         all_pl_matches: list[list[tuple[str, int]]] = []
         vp_discrepancies: dict[str, list[str]] = {}
+        end_reasons: Counter[str] = Counter()
+        scaffolding_modes: set[str] = set()
         # seed -> spec -> [match_wins, matches, vp_sum, seats] (for the seed-block bootstrap)
         per_seed_stats: dict[int, dict[str, list[float]]] = {}
 
         for rec in completed_records:
             if rec.analytics.vp_discrepancies:
                 vp_discrepancies[rec.entry.match_id] = list(rec.analytics.vp_discrepancies)
+            end_reasons[rec.analytics.end_reason or "unknown"] += 1
+            hcfg = _header_field(rec.log_path, "harness_config")
+            mode = hcfg.get("scaffolding") if isinstance(hcfg, dict) else _header_field(rec.log_path, "scaffolding")
+            if isinstance(mode, str) and mode:
+                scaffolding_modes.add(mode)
 
         for rec in rated_records:
             # Tally judge verdicts per faction for unified Deal Reliability
@@ -1219,8 +1564,8 @@ class TournamentRunner:
                     if v.verdict == "kept":
                         jc[0] += 1
 
-            # Effective ranks for Plackett-Luce: the winner is alone at rank 1 (engine tie-breakers decided
-            # it); other seats with equal VP share a rank.
+            # Effective ranks for Plackett-Luce: GAME_ENDED final_rankings carry the engine's full tie-break
+            # chain; the winner is alone at rank 1, other seats with equal VP share a rank.
             winner = rec.analytics.winner
             pl_input: list[tuple[str, int]] = []
             prev_vp: int | None = None
@@ -1258,6 +1603,8 @@ class TournamentRunner:
                     ms.wins += 1
                     ms.match_wins += 1
                     st[0] += 1
+                    reason = rec.analytics.end_reason or "unknown"
+                    ms.wins_by_reason[reason] = ms.wins_by_reason.get(reason, 0) + 1
 
                 fa = faction_accum.setdefault(fid_str, [0, 0, 0])
                 fa[0] += 1
@@ -1267,7 +1614,7 @@ class TournamentRunner:
                 if prof is not None:
                     ms.total_vp += prof.vp_final
                     ms.rank_sum += rank_pos
-                    ms.total_calls += prof.llm_calls
+                    ms.total_calls += prof.compliance_samples  # legal+illegal game actions (harness definition)
                     ms.illegal_calls += prof.illegal_attempts
                     ms.fallbacks += prof.fallbacks_used
                     ms.api_errors += getattr(prof, "api_errors", 0) or 0
@@ -1289,14 +1636,12 @@ class TournamentRunner:
                         ms.vp_sources[src_k] = ms.vp_sources.get(src_k, 0) + src_v
 
                 jc_f = judge_counts.get(fid_str)
-                judge_rel = jc_f[0] / jc_f[1] if jc_f and jc_f[1] > 0 else None
                 dm = rec.diplomacy.per_player.get(fid_str)
                 if dm is not None:
                     ms.messages_sent += dm.messages_sent
                     ms.transactions_proposed += dm.transactions_proposed
                     ms.transactions_accepted += dm.transactions_accepted
-                    # Same reliability notion as the leaderboard's "Deal Rel." (judge verdicts)
-                    ms.initiative_sum += dm.initiative_score(judge_rel)
+                    ms.initiative_sum += dm.initiative_score()
 
                 if jc_f:
                     ms.promises_kept += jc_f[0]
@@ -1309,20 +1654,45 @@ class TournamentRunner:
             ms.budget_skipped_matches = skipped_by_model.get(spec, 0)
         _seed_block_bootstrap(summaries, per_seed_stats)
 
-        # Fit order-invariant exact-MAP Plackett-Luce ratings across all rated (complete-block) matches
-        batch_ratings = PlackettLuceModel.fit_batch(all_pl_matches)
-        self.rating_model.ratings.update(batch_ratings)
+        # Fit order-invariant exact-MAP Plackett-Luce ratings across all rated matches
+        fit: BatchFit = PlackettLuceModel.fit(all_pl_matches)
+        self.rating_model.ratings.update(fit.ratings)
         for spec, ms in summaries.items():
             r = self.rating_model.get_rating(spec)
             ms.pl_mu = r.mu
             ms.pl_sigma = r.sigma
             ms.pl_ordinal = r.ordinal
+            ms.rated = fit.is_rated(spec)
 
-        ordered = sorted(
-            summaries.values(),
-            key=lambda m: (m.seats_played > 0, m.pl_ordinal, m.win_rate, m.avg_vp),
+        rated_sorted = sorted(
+            (m for m in summaries.values() if m.rated),
+            key=lambda m: (m.pl_ordinal, m.win_rate, m.avg_vp),
             reverse=True,
         )
+        unrated_sorted = [m for m in summaries.values() if not m.rated]
+        tiers = fit.tiers([m.model_spec for m in rated_sorted])
+        for m in rated_sorted:
+            m.tier = tiers.get(m.model_spec)
+        ordered = rated_sorted + unrated_sorted
+        pairwise = fit.pairwise([m.model_spec for m in rated_sorted])
+
+        aa_report: dict[str, Any] | None = None
+        if cfg.aa_sanity:
+            thetas = [fit.theta[fit.models.index(m.model_spec)] for m in rated_sorted]
+            probs = [p for row in pairwise.values() for p in row.values()]
+            false_sep = sum(1 for p in probs if p >= SEPARATION_PROBABILITY)
+            aa_report = {
+                "policy": spec_base(cfg.models[0]),
+                "copies": len(summaries),
+                "rated_copies": len(rated_sorted),
+                "theta_spread": round(max(thetas) - min(thetas), 4) if thetas else 0.0,
+                "mu_spread": round((max(thetas) - min(thetas)) * fit.scale, 3) if thetas else 0.0,
+                "max_pairwise_prob": round(max(probs), 4) if probs else 0.5,
+                "false_separations": false_sep,
+                "n_tiers": len(set(tiers.values())),
+                "passed": false_sep == 0 and len(rated_sorted) >= 2,
+            }
+
         faction_stats = {
             fid: {
                 "games": g,
@@ -1341,9 +1711,10 @@ class TournamentRunner:
         cost_known = all(
             p.cost_unknown_calls == 0 for r in completed_records for p in r.analytics.per_player.values()
         )
+        scaffolding = ",".join(sorted(scaffolding_modes)) or getattr(cfg, "scaffolding", None)
         t_report = TournamentReport(
             num_players=cfg.num_players,
-            seeds=list(cfg.seeds),
+            seeds=seeds,
             duplicate_bridge=cfg.duplicate_bridge,
             matches_played=len(completed_records),
             resumed_matches=resumed_count,
@@ -1364,6 +1735,12 @@ class TournamentRunner:
             incomplete_seed_blocks=incomplete_blocks,
             rated_balance=rated_balance,
             failed_spend_usd=failed_spend_usd,
+            budget_aborted_matches=len(aborted_entries),
+            judge_errors=judge_errors,
+            pairwise_prob=pairwise,
+            end_reasons=dict(end_reasons),
+            aa_sanity=aa_report,
+            scaffolding=scaffolding if isinstance(scaffolding, str) else None,
         )
         if cfg.verbose:
             print(t_report.balance_summary(), flush=True)
@@ -1418,12 +1795,13 @@ def _seed_block_bootstrap(
     """Seed-block bootstrap 95% CIs for match win% and avg VP (resampling whole seeds; deterministic RNG).
 
     Matches inside one seed share the map and are rotated against each other, so seeds - not matches -
-    are the independent units. Needs at least 2 rated seeds; otherwise the CI is left as ``None``.
+    are the independent units. Needs at least ``MIN_BOOTSTRAP_SEEDS`` rated seeds; otherwise the CI is left
+    as ``None`` (with 2-4 seeds the percentile bootstrap is degenerate, e.g. a "0-0%" interval).
     """
     import random
 
     seeds = sorted(per_seed_stats)
-    if len(seeds) < 2:
+    if len(seeds) < MIN_BOOTSTRAP_SEEDS:
         return
     rng = random.Random(_BOOTSTRAP_SEED)
     draws = [[seeds[int(rng.random() * len(seeds))] for _ in seeds] for _ in range(BOOTSTRAP_RESAMPLES)]

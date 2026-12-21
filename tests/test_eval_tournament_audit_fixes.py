@@ -253,19 +253,16 @@ def _reference_pl_mu_deltas(mus: list[float], sigmas: list[float], ranks: list[i
 
 
 def test_weng_lin_tie_symmetry_and_reference_formula() -> None:
-    m = PlackettLuceModel(tau=0.0)
-    m.update_match([("a", 1), ("b", 1), ("c", 1), ("d", 1)])
+    # Third audit: the online Weng-Lin updater was dead code (removed); tie symmetry is now checked on the
+    # batch fit, which is the only rating path. _reference_pl_mu_deltas is kept for documentation.
+    r = PlackettLuceModel.fit_batch([[("a", 1), ("b", 1), ("c", 1), ("d", 1)]])
     for mid in "abcd":
-        assert m.get_rating(mid).mu == pytest.approx(25.0, abs=1e-9)
+        assert r[mid].mu == pytest.approx(25.0, abs=1e-9)
 
-    m2 = PlackettLuceModel(tau=0.0)
     ranks = [1, 2, 2, 4]
-    m2.update_match(list(zip("abcd", ranks, strict=True)))
-    s = 25.0 / 3.0
-    ref = _reference_pl_mu_deltas([25.0] * 4, [s] * 4, ranks, beta=s / 2.0)
-    for mid, d in zip("abcd", ref, strict=True):
-        assert m2.get_rating(mid).mu == pytest.approx(25.0 + d, rel=1e-9)
-    assert m2.get_rating("b").mu == pytest.approx(m2.get_rating("c").mu)
+    r2 = PlackettLuceModel.fit_batch([list(zip("abcd", ranks, strict=True))])
+    assert r2["b"].mu == pytest.approx(r2["c"].mu)
+    assert r2["a"].mu > r2["b"].mu > r2["d"].mu
 
 
 # ---------------------------------------------------------------------------------------------- 5. failures
@@ -445,10 +442,10 @@ async def test_llm_judge_prompt_lists_all_hostile_cards_and_keeps_late_events() 
                "payload": {"faction": "sol", "system_id": f"s{i}"}} for i in range(2, 102)]
     betrayal = {"seq": 500, "round": 2, "event_type": "COMBAT_STARTED", "actor": "sol",
                 "payload": {"attacker": "sol", "defender": "hacan", "system_id": "late"}}
-    # Second audit: a heuristic "broken" on hard evidence is final (no LLM call); use build_prompt to inspect
-    # what the LLM would see for such a timeline.
+    # Third audit: hard-evidence verdicts are final only with review_hard_evidence=False (opt-out); use
+    # build_prompt to inspect what the LLM sees for such a timeline.
     cand = PromiseCandidate(1, 1, "sol", "hacan", "message", "peace", filler + [betrayal], 2)
-    verdict = await LLMDealJudge(capture).judge(cand)
+    verdict = await LLMDealJudge(capture, review_hard_evidence=False).judge(cand)
     assert verdict.verdict == "broken" and not prompts
     prompts.append(LLMDealJudge(capture).build_prompt(cand))
     for card in HOSTILE_ACTION_CARDS:

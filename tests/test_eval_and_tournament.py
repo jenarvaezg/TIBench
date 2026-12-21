@@ -33,10 +33,13 @@ from tibench.tournament import (
 
 
 def test_plackett_luce_ratings_monotone_ordering() -> None:
+    # Third audit: the online Weng-Lin updater (update_match) was dead code and was removed; the batch fit
+    # is the only rating path.
     model = PlackettLuceModel()
     # Model A wins 5 straight 4-player matches against B, C, D
-    for _ in range(5):
-        model.update_match([("model_a", 1), ("model_b", 2), ("model_c", 3), ("model_d", 4)])
+    model.ratings.update(
+        PlackettLuceModel.fit_batch([[("model_a", 1), ("model_b", 2), ("model_c", 3), ("model_d", 4)]] * 5)
+    )
 
     lb = model.leaderboard()
     assert [r.model_id for r in lb] == ["model_a", "model_b", "model_c", "model_d"]
@@ -300,7 +303,11 @@ async def test_tournament_parallel_resume_and_budget_cap(tmp_path: Path, monkeyp
     )
     report_b = await TournamentRunner(cfg_budget).run()
     assert report_b.budget_stopped is True
-    assert 1 <= report_b.matches_played < 4
+    # Third audit: the cap is metered live, so the first match is aborted at its first paid call (the cap
+    # can be exceeded by at most one call per running match) and nothing else starts.
+    assert report_b.matches_played == 0 and report_b.budget_aborted_matches == 1
+    assert report_b.budget_skipped_matches == 3
+    assert report_b.total_cost_usd <= 0.0001 + 0.001 + 1e-12
 
 
 def test_six_player_schedule_and_heuristic_v2_counter_offer() -> None:
