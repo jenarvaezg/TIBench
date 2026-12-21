@@ -17,6 +17,7 @@ class PlayerStrategicProfile:
     won: bool = False
     vp_by_round: dict[int, int] = field(default_factory=dict)
     vp_gain_rounds: list[int] = field(default_factory=list)
+    vp_sources: dict[str, int] = field(default_factory=dict)
     activations_total: int = 0
     activations_productive: int = 0
     fleet_moves: int = 0
@@ -82,6 +83,7 @@ class PlayerStrategicProfile:
             "rank": self.rank,
             "won": self.won,
             "vp_by_round": dict(self.vp_by_round),
+            "vp_sources": dict(self.vp_sources),
             "vp_per_round": round(self.vp_final / max(1, rounds_played), 2),
             "objective_tempo": round(self.objective_tempo, 2) if self.objective_tempo is not None else None,
             "activations_total": self.activations_total,
@@ -266,6 +268,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         prof.mecatol_claimed = True
                         mecatol_owner = fid
                         vp_live[fid] = vp_live.get(fid, 0) + 1
+                        prof.vp_sources["custodians"] = prof.vp_sources.get("custodians", 0) + 1
                         prof.vp_gain_rounds.append(rnd)
                         prof.vp_by_round[rnd] = vp_live[fid]
 
@@ -273,7 +276,13 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     fid = p.get("faction")
                     gain = int(p.get("vp_gained", 1))
                     if fid and gain > 0:
+                        from tibench.rules.cards import OBJECTIVES
+
                         prof = ensure(fid)
+                        oid = str(p.get("objective_id") or "")
+                        odef = OBJECTIVES.get(oid)
+                        src_k = odef.stage.value if odef is not None else "objective"
+                        prof.vp_sources[src_k] = prof.vp_sources.get(src_k, 0) + gain
                         vp_live[fid] = vp_live.get(fid, 0) + gain
                         prof.vp_gain_rounds.extend([rnd] * gain)
                         prof.vp_by_round[rnd] = vp_live[fid]
@@ -284,6 +293,10 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     if fid:
                         prof = ensure(fid)
                         vp_live[fid] = max(0, vp_live.get(fid, 0) + delta)
+                        reason = str(p.get("reason") or "other")
+                        src_k = "imperial" if "imperial" in reason else "agenda"
+                        if delta != 0:
+                            prof.vp_sources[src_k] = max(0, prof.vp_sources.get(src_k, 0) + delta)
                         if delta > 0:
                             prof.vp_gain_rounds.extend([rnd] * delta)
                         prof.vp_by_round[rnd] = vp_live[fid]
@@ -296,6 +309,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                         if rec_fid and any(str(n).endswith(":support_for_the_throne") for n in notes):
                             vp_live[rec_fid] = vp_live.get(rec_fid, 0) + 1
                             prof = ensure(rec_fid)
+                            prof.vp_sources["support"] = prof.vp_sources.get("support", 0) + 1
                             prof.vp_gain_rounds.append(rnd)
                             prof.vp_by_round[rnd] = vp_live[rec_fid]
 
@@ -304,7 +318,9 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     if holder and (p.get("revoke_support") or p.get("vp_penalty")):
                         pen = int(p.get("vp_penalty", 1))
                         vp_live[holder] = max(0, vp_live.get(holder, 0) - pen)
-                        ensure(holder).vp_by_round[rnd] = vp_live[holder]
+                        prof = ensure(holder)
+                        prof.vp_sources["support"] = max(0, prof.vp_sources.get("support", 0) - pen)
+                        prof.vp_by_round[rnd] = vp_live[holder]
 
                 elif et == "COMBAT_STARTED":
                     total_combats += 1

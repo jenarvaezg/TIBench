@@ -555,6 +555,7 @@ class TournamentRunner:
         match_logs: list[str] = []
         resumed_count = 0
         faction_accum: dict[str, list[int]] = {}  # fid -> [games, wins, vp_sum]
+        all_pl_matches: list[list[tuple[str, int]]] = []
 
         for rec in completed_records:
             match_logs.append(str(rec.log_path))
@@ -633,8 +634,11 @@ class TournamentRunner:
                     ms.promises_kept += judge_counts[fid_str][0]
                     ms.promises_audited += judge_counts[fid_str][1]
 
-            self.rating_model.update_match(pl_input)
+            all_pl_matches.append(pl_input)
 
+        # Fit order-invariant Batch MM MLE Plackett-Luce ratings across all completed matches!
+        batch_ratings = PlackettLuceModel.fit_batch(all_pl_matches)
+        self.rating_model.ratings.update(batch_ratings)
         for spec, ms in summaries.items():
             r = self.rating_model.get_rating(spec)
             ms.pl_mu = r.mu
