@@ -344,6 +344,14 @@ HYBRID_OPTION_DECISIONS: frozenset[str] = frozenset(
 )
 
 
+def _hit_source_label(legal_domain: dict[str, Any]) -> str:
+    """Space Cannon hits can target a non-active player (LRR 77.2): say so instead of implying a combat turn."""
+    src = legal_domain.get("source")
+    if src == "space_cannon":
+        return "incoming Space Cannon (enemy PDS fire; you may not be the active player) "
+    return ""
+
+
 def _decision_call_guide(
     decision: PendingDecision,
     legal_domain: dict[str, Any],
@@ -411,7 +419,8 @@ def _decision_call_guide(
             )
         elif k == "combat_assign_hits":
             lines.append(
-                f"Must assign {legal_domain['hits']} hit(s) across `your_ships`. Prefer `choose_option` above (guaranteed legal)."
+                f"Must assign {legal_domain['hits']} {_hit_source_label(legal_domain)}hit(s) across `your_ships`. "
+                "Prefer `choose_option` above (guaranteed legal)."
             )
         elif k == "negotiation_window":
             reason = legal_domain.get("reason", "diplomacy")
@@ -554,7 +563,7 @@ def _decision_call_guide(
     if k == "combat_assign_hits":
         hits = legal_domain.get("hits", 1)
         return (
-            f"Assign EXACTLY {hits} hit(s) across your ships in [{legal_domain['system_id']}].\n"
+            f"Assign EXACTLY {hits} {_hit_source_label(legal_domain)}hit(s) across YOUR ships in [{legal_domain['system_id']}].\n"
             'Example: assign_combat_hits({"assign_hits": [{"unit_type": "fighter", "action": "destroy", "count": 1}]})'
         )
 

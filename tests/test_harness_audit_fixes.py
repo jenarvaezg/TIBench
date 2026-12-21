@@ -527,6 +527,7 @@ def test_technology_secondary_offers_all_eligible_techs(monkeypatch: pytest.Monk
         eng, lambda e, d: d.kind == "resolve_secondary" and str(d.context.get("card_id")) == "technology"
     )
     monkeypatch.setattr(options_mod, "can_research_tech", lambda *a, **k: True)
+    monkeypatch.setattr(options_mod, "tech_research_payment", lambda *a, **k: ([], [], 0))
     opts = build_closed_options(eng.state, dec)
     assert opts is not None
     research = [o for o in opts if o.action.accept and o.action.params.get("tech_id")]

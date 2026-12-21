@@ -1185,6 +1185,8 @@ def _action_to_variant_b_tool(
                 s_args["target"] = p["system_id"]
             if p.get("ready_planets"):
                 s_args["planets"] = list(p["ready_planets"])
+            if p.get("peace_accords_planet"):
+                s_args["extra"] = p["peace_accords_planet"]
         elif c == StrategyCardId.CONSTRUCTION:
             if p.get("planet_id"):
                 s_args["target"] = p["planet_id"]

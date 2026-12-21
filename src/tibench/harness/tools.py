@@ -40,7 +40,7 @@ from tibench.engine.objectives import (
     ready_resources,
     select_planets_for_spend,
 )
-from tibench.harness.options import ClosedOption
+from tibench.harness.options import ClosedOption, peace_accords_candidates
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import FactionId, StrategyCardId
 
@@ -145,7 +145,11 @@ class PlayStrategyCardArgs(BaseModel):
         ),
     )
     extra: str | None = Field(
-        None, description="technology: 2nd tech_id (+6 resources); construction: space_dock|pds (default space_dock)."
+        None,
+        description=(
+            "technology: 2nd tech_id (+6 resources); construction: space_dock|pds (default space_dock); "
+            "diplomacy (Xxcha): Peace Accords planet_id."
+        ),
     )
     pds_planet: str | None = Field(None, description="construction: planet_id for the bonus PDS (default target).")
     planets: list[str] | None = Field(None, description="diplomacy: up to 2 exhausted planet_ids to ready.")
@@ -352,6 +356,8 @@ def _translate_strategy_params(args: PlayStrategyCardArgs) -> dict[str, Any]:
             params["system_id"] = args.target
         if args.planets:
             params["ready_planets"] = list(args.planets)
+        if args.extra:
+            params["peace_accords_planet"] = args.extra
     elif c == StrategyCardId.CONSTRUCTION:
         if args.target:
             params["planet_id"] = args.target
@@ -414,6 +420,13 @@ def _validate_strategy_args(
         bad = [pl for pl in (args.planets or []) if pl not in exhausted]
         if bad or len(args.planets or []) > 2:
             return _arg_error(f"planets must be <=2 of your exhausted planets; invalid: {bad}", f"Exhausted: {exhausted}")
+        if args.extra:
+            pa = peace_accords_candidates(state, pid) if pid == FactionId.XXCHA else []
+            if args.extra not in pa:
+                return _arg_error(
+                    f"Peace Accords planet '{args.extra}' is invalid (Xxcha only; unowned, no units, adjacent).",
+                    f"Valid: {_short_list(pa)}" if pa else "Omit `extra`.",
+                )
     elif c == StrategyCardId.CONSTRUCTION:
         if args.target and args.target not in mine:
             return _arg_error(f"'{args.target}' is not a planet you control.", f"Yours: {_short_list(sorted(mine))}")
