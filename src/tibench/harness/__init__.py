@@ -3,6 +3,7 @@
 from tibench.harness.adapters import (
     AnthropicAdapter,
     GeminiAdapter,
+    HarnessInfraError,
     LLMAdapter,
     LLMResponse,
     MockLLMAdapter,
@@ -22,6 +23,7 @@ from tibench.harness.pricing import (
     compute_cost_usd,
     estimate_tournament_cost,
     lookup_pricing,
+    min_cacheable_prefix_tokens,
     register_model_pricing,
 )
 from tibench.harness.prompt_builder import (
@@ -45,6 +47,7 @@ __all__ = [
     "AnthropicAdapter",
     "ClosedOption",
     "GeminiAdapter",
+    "HarnessInfraError",
     "HarnessMatchReport",
     "LLMAdapter",
     "LLMAgent",
@@ -67,6 +70,7 @@ __all__ = [
     "estimate_tournament_cost",
     "get_game_tool_specs",
     "lookup_pricing",
+    "min_cacheable_prefix_tokens",
     "parse_tool_call",
     "register_model_pricing",
     "run_harness_match",

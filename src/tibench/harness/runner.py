@@ -5,6 +5,7 @@ from __future__ import annotations
 from tibench.bots.base import AgentProtocol, safe_fallback_action
 from tibench.engine.replay import MatchLogger
 from tibench.engine.state_machine import GameEngine
+from tibench.harness.adapters import HarnessInfraError
 from tibench.harness.agent import LLMAgent
 from tibench.harness.metrics import HarnessMatchReport, PlayerHarnessMetrics
 from tibench.rules.types import FactionId, Phase
@@ -18,7 +19,10 @@ async def run_harness_match(
     *,
     write_header: bool = True,
 ) -> HarnessMatchReport:
-    """Run a complete match with any mix of Variant B LLMAgents and local bots."""
+    """Run a complete match with any mix of Variant B LLMAgents and local bots.
+
+    Raises `HarnessInfraError` (no fallback move is made) when an LLM call fails for infrastructure reasons.
+    """
     if logger is not None and write_header:
         logger.write_header(
             engine.state,
@@ -56,7 +60,17 @@ async def run_harness_match(
         if isinstance(actor, LLMAgent):
             bkey = (engine.state.diplomacy_window_id, dec.player_id)
             rem_b = turn_budget_state.get(bkey, actor.max_aux_calls_per_turn)
-            result, new_b = await actor.act(engine, dec, logger=logger, aux_budget_remaining=rem_b)
+            try:
+                result, new_b = await actor.act(engine, dec, logger=logger, aux_budget_remaining=rem_b)
+            except HarnessInfraError as exc:
+                # Infra failure is not a move: flush events already applied (e.g. a sent message) and let the
+                # caller abort / pause / reschedule the match.
+                for agent in llm_agents:
+                    agent.observe_events(exc.events, engine.state)
+                if logger is not None:
+                    for ev in exc.events:
+                        logger.write_event(ev)
+                raise
             turn_budget_state[bkey] = new_b
         else:
             bm = bot_metrics[dec.player_id]

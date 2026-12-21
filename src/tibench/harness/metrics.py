@@ -33,8 +33,9 @@ class PlayerHarnessMetrics:
     transactions_proposed: int = 0
     transactions_accepted: int = 0
     counter_offers_made: int = 0
-    illegal_attempts: int = 0  # Model responses that failed parsing/validation
+    illegal_attempts: int = 0  # Model responses that failed parsing/validation (model_error class only)
     fallbacks_used: int = 0
+    truncated_outputs: int = 0  # truncation class: output hit max tokens (not counted as illegal)
     error_histogram: dict[str, int] = field(default_factory=dict)
     input_tokens: int = 0
     cache_read_tokens: int = 0
@@ -134,6 +135,7 @@ class PlayerHarnessMetrics:
             "counter_offers_made": self.counter_offers_made,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
+            "truncated_outputs": self.truncated_outputs,
             "rule_compliance": _round_or_none(self.rule_compliance, 4),
             "fallback_rate": round(self.fallback_rate, 4),
             "valid": self.valid,

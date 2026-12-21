@@ -17,7 +17,7 @@ from tibench.engine.legal_domain import (
     compute_reachable_sources,
     space_capacity_overflow,
 )
-from tibench.engine.map_gen import count_player_plastic
+from tibench.engine.map_gen import count_player_plastic, get_adjacent_systems
 from tibench.engine.models import (
     ActionCommand,
     AuthoritativeState,
@@ -46,6 +46,7 @@ from tibench.engine.objectives import (
     ready_influence,
     ready_resources,
     select_planets_for_spend,
+    tech_research_payment,
 )
 from tibench.rules.cards import OBJECTIVES, STRATEGY_CARDS
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
@@ -65,6 +66,20 @@ class ClosedOption:
     option_id: str
     label: str
     action: ActionCommand
+
+
+def peace_accords_candidates(state: AuthoritativeState, pid: FactionId) -> list[str]:
+    """Planets Xxcha's Peace Accords may claim (mirrors the engine's deterministic candidate order)."""
+    my_sys = {sid for sid, s in state.systems.items() if any(p.owner == pid for p in s.planets)}
+    adj: set[str] = set(my_sys)
+    for sid in my_sys:
+        adj.update(get_adjacent_systems(state, sid, include_wormholes=True))
+    return [
+        p.planet_id
+        for sid in sorted(adj)
+        for p in state.systems[sid].planets
+        if p.planet_id != "mecatol_rex" and p.owner is None and p.unit_count(UnitType.INFANTRY) == 0
+    ]
 
 
 def _canonical_action_key(action: ActionCommand) -> str:
@@ -832,7 +847,9 @@ def build_closed_options(
         wctx = decision.context.get("window_context", {})
         for opt_name in decision.context.get("options", []):
             if opt_name == "bribery":
-                for amt in sorted({1, min(2, pl.trade_goods), pl.trade_goods}):
+                # Every legal amount 1..TG (engine accepts any); bounded so huge TG piles stay compact
+                amts = set(range(1, min(pl.trade_goods, 10) + 1)) | {pl.trade_goods}
+                for amt in sorted(amts):
                     if amt <= 0:
                         continue
                     b_warn = _scoring_spend_warning(state, pid, tg_cost=amt)
@@ -872,17 +889,24 @@ def build_closed_options(
                     )
                 )
             elif opt_name == "direct_hit":
-                lbl = (
-                    f"Play Direct Hit to destroy {wctx.get('target_faction', '?')}'s sustained "
-                    f"{wctx.get('unit_type', 'ship')} in [{wctx.get('system_id', '?')}]"
-                )
-                opts.append(
-                    ClosedOption(
-                        option_id=f"OPT_{len(opts)}",
-                        label=lbl,
-                        action=PlayReactiveAction(play=True, option_id="direct_hit"),
+                # One option per ship type that sustained damage (engine param `unit_type`).
+                dh_types = sorted(set(wctx.get("unit_types") or [wctx.get("unit_type") or "ship"]))
+                for ut in dh_types:
+                    lbl = (
+                        f"Play Direct Hit to destroy {wctx.get('target_faction', '?')}'s sustained "
+                        f"{ut} in [{wctx.get('system_id', '?')}]"
                     )
-                )
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=lbl,
+                            action=PlayReactiveAction(
+                                play=True,
+                                option_id="direct_hit",
+                                params={"unit_type": ut} if ut != "ship" else {},
+                            ),
+                        )
+                    )
             elif opt_name in ("veto", "quash"):
                 from tibench.rules.cards import AGENDAS
 
@@ -929,7 +953,7 @@ def build_closed_options(
         opts = []
         if card == StrategyCardId.LEADERSHIP:
             max_inf = ready_influence(state, pid) + pl.trade_goods
-            max_tok = min(3, max_inf // 3)
+            max_tok = max_inf // 3  # engine has no cap: offer every affordable token count
             for k in range(1, max_tok + 1):
                 if select_planets_for_spend(state, pid, k * 3, "influence") is not None:
                     warn = _scoring_spend_warning(state, pid, inf_cost=k * 3)
@@ -945,10 +969,14 @@ def build_closed_options(
 
             owned = set(pl.technologies)
             specs = available_tech_specialties(state, pid)
+            sec_cost = 0 if pid == FactionId.JOL_NAR else 4
+            # Only techs the engine can actually pay for: specialty planets exhausted to skip prerequisites
+            # cannot also pay the cost (LRR 90.14), so prereq-eligible != payable.
             elig = [
                 tid
                 for tid in TECHNOLOGIES
                 if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+                and tech_research_payment(state, pid, tid, sec_cost) is not None
             ]
             # Rank ALL eligible techs (no cap: every legal choice must be offered), objective-relevant first.
             unscored_pub = [o for o in state.revealed_public_objectives if o not in pl.scored_objectives]
@@ -1070,6 +1098,27 @@ def build_closed_options(
                                 action=act,
                             )
                         )
+        elif card == StrategyCardId.DIPLOMACY:
+            # Ready the 2 most valuable exhausted planets (engine default is just the first two listed)
+            exh = sorted(
+                (p for p in controlled_planets(state, pid) if p.exhausted),
+                key=lambda p: (-(p.resources + p.influence), p.planet_id),
+            )[:2]
+            ready_ids = [p.planet_id for p in exh]
+            d_warn = _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
+            base_params: dict[str, object] = {"ready_planets": ready_ids} if ready_ids else {}
+            # Xxcha Peace Accords: one option per claimable planet (every legal choice offered).
+            pa_cands = peace_accords_candidates(state, pid) if pid == FactionId.XXCHA else []
+            for pa in pa_cands or [None]:
+                params = dict(base_params) | ({"peace_accords_planet": pa} if pa else {})
+                pa_lbl = f" + Peace Accords claims {pa}" if pa else ""
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Accept diplomacy secondary (1 strat token): ready {ready_ids or 'nothing'}{pa_lbl}{d_warn}",
+                        action=ResolveSecondaryAction(card_id=card, accept=True, params=params),
+                    )
+                )
         else:
             is_free_trade = card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN)
             free_note = " (FREE)" if is_free_trade else " (1 strat token)"
