@@ -1019,3 +1019,50 @@ async def evaluate_deal_reliability(
         cached_cost_usd=cached_cost,
         cached_verdicts=cached_n,
     )
+
+
+def make_ollama_judge(
+    model_id: str | None = None,
+    base_url: str | None = None,
+    *,
+    num_ctx: int = 8192,
+    timeout: float = 90.0,
+) -> LLMDealJudge:
+    """Zero-cost local Ollama LLM-as-a-Judge factory usable via ``--judge tibench.eval.judge:make_ollama_judge``.
+
+    Configured via ``TIBENCH_JUDGE_MODEL`` (default ``qwen3-8b-fast``) and ``OLLAMA_HOST``
+    (default ``http://127.0.0.1:11434``).
+    """
+    import asyncio
+    import os
+    import urllib.request
+
+    model = (model_id or os.environ.get("TIBENCH_JUDGE_MODEL") or "qwen3-8b-fast").strip()
+    raw_url = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
+    if "://" not in raw_url:
+        raw_url = f"http://{raw_url}"
+    endpoint = f"{raw_url}/api/chat"
+
+    def _call_sync(prompt: str) -> tuple[str, float]:
+        content = prompt + ("\n/no_think" if "qwen3" in model.lower() else "")
+        payload = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "options": {"num_ctx": num_ctx, "num_predict": 220, "temperature": 0.0},
+            "messages": [{"role": "user", "content": content}],
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        msg = data.get("message") or {}
+        return str(msg.get("content") or ""), 0.0
+
+    async def _complete(prompt: str) -> tuple[str, float]:
+        return await asyncio.to_thread(_call_sync, prompt)
+
+    return LLMDealJudge(_complete, name=f"ollama_judge:{model}", model_id=model)

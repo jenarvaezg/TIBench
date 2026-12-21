@@ -333,3 +333,11 @@ def test_empty_unit_move_rejected_and_ollama_header_records_think_and_ctx() -> N
     ag = LLMAgent(faction=pid, adapter=ad, initial_state=eng.state, scaffolding="neutral")
     hc = ag.header_config()
     assert hc["ollama"] == {"think": True, "num_ctx": 16384}
+
+
+def test_make_ollama_judge_passes_cli_loader() -> None:
+    from tibench.cli import _load_judge
+
+    j = _load_judge("tibench.eval.judge:make_ollama_judge")
+    assert j is not None
+    assert j.name.startswith("ollama_judge:")
