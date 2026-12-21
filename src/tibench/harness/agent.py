@@ -26,6 +26,29 @@ from tibench.harness.tools import parse_tool_call
 from tibench.rules.types import FactionId
 
 
+def _safe_step(engine: GameEngine, player: FactionId, action: Any) -> StepResult:
+    """engine.step that never raises: an engine exception becomes a retryable validation error.
+
+    The engine mutates state in place, so state and RNG are restored to their pre-step snapshot on failure.
+    """
+    snapshot = engine.state.model_copy(deep=True)
+    rng_state = engine._rng.getstate()
+    try:
+        return engine.step(player, action)
+    except Exception as exc:
+        engine.state = snapshot
+        engine._rng.setstate(rng_state)
+        engine._pending_events.clear()
+        return StepResult(
+            ok=False,
+            error=ValidationErrorDetail(
+                error="ENGINE_EXCEPTION",
+                detail=f"The engine could not apply this action ({type(exc).__name__}: {str(exc)[:160]}).",
+                hint="Choose a different legal action.",
+            ),
+        )
+
+
 class LLMAgent:
     """Autonomous Variant B LLM player with Turn Budget, 3-block Prompt Caching, and telemetry."""
 
@@ -99,14 +122,15 @@ class LLMAgent:
                     attempt=consecutive_errors + 1,
                 )
             except Exception as exc:
+                # Infrastructure failure, not a rule violation: count separately from illegal_attempts and
+                # total_llm_calls, retry (the adapter already applied its own backoff), never show it to the model.
                 consecutive_errors += 1
-                self.metrics.illegal_attempts += 1
+                self.metrics.api_errors += 1
                 self.metrics.error_histogram["API_ERROR"] = self.metrics.error_histogram.get("API_ERROR", 0) + 1
                 api_err = ValidationErrorDetail(
                     error="API_ERROR",
                     detail=f"Adapter error ({type(exc).__name__}): {str(exc)[:180]}",
                 )
-                retry_errors.append(api_err)
                 if logger is not None:
                     logger.write_llm_trace(
                         {
@@ -127,18 +151,21 @@ class LLMAgent:
                             "tool_name": None,
                             "tool_args": {},
                             "validation_error": api_err.model_dump(mode="json"),
+                            "api_error": True,
                             "fallback_used": False,
                         }
                     )
-                break
+                continue
 
             cost_usd = compute_cost_usd(resp.model_id, resp.usage, provider=resp.provider)
+            if cost_usd is None:
+                self.metrics.unpriced_calls += 1
             self.metrics.total_llm_calls += 1
             self.metrics.input_tokens += resp.usage.input_tokens
             self.metrics.cache_read_tokens += resp.usage.cache_read_tokens
             self.metrics.cache_write_tokens += resp.usage.cache_write_tokens
             self.metrics.output_tokens += resp.usage.output_tokens
-            self.metrics.cost_usd += cost_usd
+            self.metrics.cost_usd += cost_usd or 0.0
             self.metrics.total_latency_ms += resp.latency_ms
 
             call_kind, payload, parse_err = parse_tool_call(
@@ -185,7 +212,7 @@ class LLMAgent:
 
             elif parse_err is None and call_kind in ("aux_action", "terminal"):
                 assert payload is not None
-                step_result = engine.step(self.faction, payload)  # type: ignore[arg-type]
+                step_result = _safe_step(engine, self.faction, payload)  # type: ignore[arg-type]
                 if not step_result.ok:
                     err = step_result.error
                 else:
@@ -285,7 +312,7 @@ class LLMAgent:
         decision: PendingDecision,
         blocks: Any,
         resp: Any,
-        cost_usd: float,
+        cost_usd: float | None,
         attempt: int,
         err: ValidationErrorDetail | None,
         fallback_used: bool,
