@@ -265,9 +265,22 @@ def _resolve_refs(node: Any, defs: dict[str, Any]) -> Any:
             return {**resolved, **_resolve_refs(merged, defs)}
         return resolved
 
+    # Collapse Pydantic `anyOf: [<real_schema>, {"type": "null"}]` into `<real_schema>` for cleaner, shorter multi-provider schemas
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        non_null = [x for x in node["anyOf"] if not (isinstance(x, dict) and x.get("type") == "null")]
+        if len(non_null) == 1:
+            merged_any = _resolve_refs(non_null[0], defs)
+            if isinstance(merged_any, dict):
+                extras = {
+                    k: _resolve_refs(v, defs)
+                    for k, v in node.items()
+                    if k not in ("anyOf", "$defs", "title", "additionalProperties", "default")
+                }
+                return {**merged_any, **extras}
+
     out: dict[str, Any] = {}
     for k, v in node.items():
-        if k in ("$defs", "title", "additionalProperties"):
+        if k in ("$defs", "title", "additionalProperties", "default"):
             continue
         out[k] = _resolve_refs(v, defs)
     return out

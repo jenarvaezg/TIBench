@@ -583,16 +583,16 @@ class ThreeBlockPromptBuilder:
             line = _format_public_event_line(ev)
             if line is not None:
                 self._current_round_events.append(line)
-                if len(self._current_round_events) > 60:
-                    # Chunked rolling compaction (every 20 events) keeps busy 4P/6P rounds under ctx budget
+                if len(self._current_round_events) > 36:
+                    # Chunked rolling compaction (every 14 events) guarantees 6P stays far below 8192-ctx cliff
                     if self._current_round_events and self._current_round_events[0].startswith("[... "):
                         real_events = self._current_round_events[1:]
                     else:
                         real_events = self._current_round_events
-                    self._dropped_round_events += max(0, len(real_events) - 40)
+                    self._dropped_round_events += max(0, len(real_events) - 22)
                     self._current_round_events = [
                         f"[... {self._dropped_round_events} earlier R{self._current_round} events compacted ...]"
-                    ] + real_events[-40:]
+                    ] + real_events[-22:]
 
             t = ev.event_type
             p = ev.payload
@@ -697,24 +697,22 @@ class ThreeBlockPromptBuilder:
             pinned_ids = {s["system_id"] for s in pinned_entries}
             other_entries = [s for s in all_act if s["system_id"] not in pinned_ids]
             selected_act = other_entries[: max(0, 16 - len(pinned_entries))] + pinned_entries
-            compact_domain["activatable_systems"] = [
-                {
-                    "id": s["system_id"],
-                    "d_home": s["distance_from_home"],
-                    "d_mec": s["distance_to_mecatol"],
-                    "unowned": s["unowned_planets"],
-                    "enemy_ships": s["enemy_ships"],
-                    **(
-                        {"atk_pwr": s["atk_pwr"], "def_pwr": s["def_pwr"]}
-                        if s.get("enemy_ships", 0) > 0 and "atk_pwr" in s
-                        else {}
-                    ),
-                    **({"needs_flank": True} if s.get("needs_flank") else {}),
-                    "dock": s["has_friendly_dock"],
-                    "can_invade": s["can_carry_infantry"],
-                }
-                for s in selected_act
-            ]
+            compact_act: list[str] = []
+            for s in selected_act:
+                tags = [f"d{s['distance_from_home']}", f"m{s['distance_to_mecatol']}"]
+                if s["unowned_planets"] > 0:
+                    tags.append(f"unown:{s['unowned_planets']}")
+                if s["enemy_ships"] > 0:
+                    pwr = f"(atk{s['atk_pwr']}vdef{s['def_pwr']})" if "atk_pwr" in s else ""
+                    tags.append(f"enemy:{s['enemy_ships']}{pwr}")
+                if s.get("has_friendly_dock"):
+                    tags.append("dock")
+                if s.get("can_carry_infantry"):
+                    tags.append("inv")
+                if s.get("needs_flank"):
+                    tags.append("flank")
+                compact_act.append(f"{s['system_id']}[{','.join(tags)}]")
+            compact_domain["activatable_systems"] = compact_act
         else:
             compact_domain = legal_dom
 
@@ -730,6 +728,13 @@ class ThreeBlockPromptBuilder:
                 for so in compact_you["secret_objectives"]
             ]
 
+        omit_pub_desc = decision.kind in (
+            "move_ships",
+            "commit_ground_forces",
+            "combat_assign_hits",
+            "combat_retreat",
+            "play_reactive",
+        )
         compact_pub_objs: list[dict[str, Any]] = []
         for o in view["public_objectives"]:
             scored_by = o.get("scored_by", [])
@@ -742,7 +747,8 @@ class ThreeBlockPromptBuilder:
             }
             if not you_scored:
                 entry["prog"] = o.get("progress", "")
-                entry["desc"] = o["description"]
+                if not omit_pub_desc:
+                    entry["desc"] = o["description"]
             if scored_by:
                 entry["scored_by"] = scored_by
             compact_pub_objs.append(entry)
