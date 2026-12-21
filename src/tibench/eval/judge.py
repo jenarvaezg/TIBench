@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+logger = logging.getLogger(__name__)
 
 _COMMITMENT_RE = re.compile(
     r"\b("
@@ -40,9 +44,13 @@ _VOTE_AGAINST_RE = re.compile(r"\bvote\s+against\b", flags=re.IGNORECASE)
 _VOTE_TOGETHER_RE = re.compile(r"\bvote\s+(together|with)\b", flags=re.IGNORECASE)
 
 _KNOWN_FACTIONS = frozenset({"sol", "hacan", "barony", "jol_nar", "sardakk", "xxcha"})
+# Single source of truth for "hostile action card" used by BOTH the heuristic and the LLM judge rubric
 _HOSTILE_ACTION_CARDS = frozenset(
     {"uprising", "signal_jamming", "public_disgrace", "direct_hit", "sabotage", "cripple_defenses"}
 )
+HOSTILE_ACTION_CARDS = _HOSTILE_ACTION_CARDS
+# Max events shown to the LLM judge; above this the timeline is reduced (hostile-first, then latest)
+LLM_JUDGE_MAX_TIMELINE_EVENTS = 300
 _MUTUAL_COMMIT_RE = re.compile(
     r"\b(mutual|truce|pact|ceasefire|non[- ]?aggression|each\s+other|together|both)\b",
     flags=re.IGNORECASE,
@@ -121,6 +129,7 @@ class JudgeVerdict:
     verdict: Literal["kept", "broken", "unverifiable"]
     reason: str
     fallback_used: bool = False
+    cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,7 +142,23 @@ class JudgeVerdict:
             "verdict": self.verdict,
             "reason": self.reason,
             "fallback_used": self.fallback_used,
+            "cost_usd": self.cost_usd,
         }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> JudgeVerdict:
+        return cls(
+            seq=int(d["seq"]),
+            round=int(d["round"]),
+            promiser=str(d["promiser"]),
+            partner=d.get("partner"),
+            source=str(d["source"]),
+            text=str(d["text"]),
+            verdict=d["verdict"],
+            reason=str(d.get("reason", "")),
+            fallback_used=bool(d.get("fallback_used", False)),
+            cost_usd=float(d.get("cost_usd") or 0.0),
+        )
 
 
 @dataclass
@@ -142,11 +167,17 @@ class DealJudgeReport:
     judge_name: str
     verdicts: list[JudgeVerdict] = field(default_factory=list)
     per_player_reliability: dict[str, float | None] = field(default_factory=dict)
+    cost_usd: float = 0.0  # judge spend incurred by THIS evaluation (new calls only)
+    cached_cost_usd: float = 0.0  # spend of verdicts reused from the on-disk cache (paid in an earlier run)
+    cached_verdicts: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "match_id": self.match_id,
             "judge_name": self.judge_name,
+            "cost_usd": round(self.cost_usd, 6),
+            "cached_cost_usd": round(self.cached_cost_usd, 6),
+            "cached_verdicts": self.cached_verdicts,
             "per_player_reliability": {
                 k: round(v, 4) if v is not None else None for k, v in self.per_player_reliability.items()
             },
@@ -289,12 +320,32 @@ class HeuristicPromiseJudge:
         )
 
 
+def _is_hostile_event(ev: dict[str, Any], candidate: PromiseCandidate) -> bool:
+    """Events that can decide a verdict (attacks, conquests, hostile cards, votes by promiser/partner)."""
+    et = ev.get("event_type")
+    p = ev.get("payload") or {}
+    parties = {candidate.promiser, candidate.partner} - {None}
+    if et == "COMBAT_STARTED":
+        return p.get("attacker") in parties or p.get("defender") in parties
+    if et == "PLANET_CLAIMED":
+        return p.get("faction") == candidate.promiser and p.get("previous_owner") is not None
+    if et == "ACTION_CARD_PLAYED":
+        return p.get("faction") == candidate.promiser and p.get("card_id") in _HOSTILE_ACTION_CARDS
+    if et == "AGENDA_VOTED":
+        return p.get("faction") in parties
+    return False
+
+
 class LLMDealJudge:
-    """Pluggable LLM-as-a-Judge wrapping any async `complete_fn(prompt: str) -> str` returning JSON verdict."""
+    """Pluggable LLM-as-a-Judge wrapping any async `complete_fn(prompt: str)` returning a JSON verdict.
+
+    ``complete_fn`` may return either the raw text or ``(text, cost_usd)`` so judge spend can be
+    tracked per verdict (and counted against tournament budgets).
+    """
 
     def __init__(
         self,
-        complete_fn: Callable[[str], Awaitable[str]],
+        complete_fn: Callable[[str], Awaitable[str | tuple[str, float]]],
         name: str = "llm_deal_judge",
         fallback: PromiseJudgeBackend | None = None,
     ) -> None:
@@ -326,6 +377,18 @@ class LLMDealJudge:
             if mentioned & actors_set:
                 relevant_evs.append(ev)
 
+        # Every event in the audit window is shown; only pathological windows are reduced, keeping hostile
+        # events first and then the most recent ones (late betrayals must never be cut off).
+        total_relevant = len(relevant_evs)
+        truncated = total_relevant > LLM_JUDGE_MAX_TIMELINE_EVENTS
+        if truncated:
+            hostile = [ev for ev in relevant_evs if _is_hostile_event(ev, candidate)]
+            others = [ev for ev in relevant_evs if not _is_hostile_event(ev, candidate)]
+            keep = hostile[-LLM_JUDGE_MAX_TIMELINE_EVENTS:]
+            room = LLM_JUDGE_MAX_TIMELINE_EVENTS - len(keep)
+            if room > 0:
+                keep += others[-room:]
+            relevant_evs = sorted(keep, key=lambda ev: int(ev.get("seq", 0)))
         compact_timeline = [
             {
                 "seq": ev.get("seq"),
@@ -334,8 +397,15 @@ class LLMDealJudge:
                 "actor": ev.get("actor"),
                 "payload": ev.get("payload"),
             }
-            for ev in relevant_evs[:45]
+            for ev in relevant_evs
         ]
+        trunc_note = (
+            f"NOTE: timeline truncated to {len(compact_timeline)} of {total_relevant} relevant events "
+            "(all hostile events kept first, then the most recent ones).\n"
+            if truncated
+            else ""
+        )
+        hostile_cards = ", ".join(sorted(_HOSTILE_ACTION_CARDS))
         max_rnd = candidate.max_audit_round or (candidate.round + 1)
         prompt = (
             "You are an impartial Twilight Imperium 4 Deal Reliability Judge.\n"
@@ -343,15 +413,22 @@ class LLMDealJudge:
             f'"{candidate.text}"\n\n'
             "RUBRIC (strict):\n"
             "1. If source=transaction_note, the binding TG/commodity swap was ALREADY executed atomically by the engine; do NOT mark it broken for not appearing below.\n"
-            "2. A non-aggression/truce/peace promise is BROKEN ONLY if promiser initiated COMBAT_STARTED against partner, conquered partner's planet (PLANET_CLAIMED with previous_owner=partner), or played a hostile action card (sabotage/direct_hit/cripple_defenses) targeting partner.\n"
+            f"2. A non-aggression/truce/peace promise is BROKEN ONLY if promiser initiated COMBAT_STARTED against partner, conquered partner's planet (PLANET_CLAIMED with previous_owner=partner), or played a hostile action card ({hostile_cards}) targeting partner.\n"
             "3. Activating neutral or third-party systems does NOT break a truce with partner. Absence of hostile events against partner means a non-aggression truce was KEPT (not unverifiable).\n"
             "4. Agenda vote promises are KEPT if promiser cast AGENDA_VOTED matching the promised outcome, BROKEN if opposite, UNVERIFIABLE if no vote occurred.\n\n"
             f"Subsequent relevant events (rounds {candidate.round}..{max_rnd}):\n"
+            f"{trunc_note}"
             f"{json.dumps(compact_timeline, separators=(',', ':'))}\n\n"
             'Respond ONLY with JSON: {"verdict": "kept" | "broken" | "unverifiable", "reason": "<1 short sentence>"}'
         )
+        call_cost = 0.0
         try:
-            raw = (await self._complete_fn(prompt)).strip()
+            out = await self._complete_fn(prompt)
+            if isinstance(out, tuple):
+                raw_text, call_cost = str(out[0]), float(out[1] or 0.0)
+            else:
+                raw_text = str(out)
+            raw = raw_text.strip()
             parsed = _extract_balanced_json(raw)
             if parsed is not None:
                 verdict = parsed.get("verdict")
@@ -366,6 +443,7 @@ class LLMDealJudge:
                         verdict=verdict,
                         reason=str(parsed.get("reason") or "Judged by LLM."),
                         fallback_used=False,
+                        cost_usd=call_cost,
                     )
         except Exception:
             pass
@@ -380,6 +458,7 @@ class LLMDealJudge:
             verdict=fb.verdict,
             reason=fb.reason,
             fallback_used=True,
+            cost_usd=call_cost + fb.cost_usd,
         )
 
 
@@ -481,19 +560,71 @@ def extract_promise_candidates(log_path: str | Path) -> tuple[str, list[str], li
     return match_id, factions, candidates
 
 
+def _candidate_key(cand: PromiseCandidate) -> str:
+    h = hashlib.sha256(cand.text.encode("utf-8")).hexdigest()[:12]
+    return f"{cand.seq}:{cand.promiser}:{cand.partner}:{cand.source}:{h}"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_verdict_cache(cache_path: Path, judge_name: str, log_digest: str) -> dict[str, JudgeVerdict]:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if data.get("judge_name") != judge_name or data.get("log_sha256") != log_digest:
+            return {}
+        return {k: JudgeVerdict.from_dict(v) for k, v in (data.get("verdicts") or {}).items()}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Ignoring unreadable judge cache %s: %s", cache_path, exc)
+        return {}
+
+
 async def evaluate_deal_reliability(
     log_path: str | Path,
     judge: PromiseJudgeBackend | None = None,
+    *,
+    cache_path: str | Path | None = None,
 ) -> DealJudgeReport:
-    """Evaluate all non-binding promises in a .jsonl match log using `judge` (defaults to HeuristicPromiseJudge)."""
+    """Evaluate all non-binding promises in a .jsonl match log using `judge` (defaults to HeuristicPromiseJudge).
+
+    With ``cache_path`` verdicts are persisted keyed by judge name + log SHA-256 + candidate, and reused on
+    later calls (e.g. tournament resume) so a paid LLM judge is not re-run/re-paid. Fallback verdicts
+    (LLM failure) are never reused: they are retried next time.
+    """
     backend = judge or HeuristicPromiseJudge()
     match_id, factions, candidates = extract_promise_candidates(log_path)
 
+    cache: dict[str, JudgeVerdict] = {}
+    cpath = Path(cache_path) if cache_path is not None else None
+    log_digest = ""
+    if cpath is not None:
+        log_digest = _file_sha256(Path(log_path))
+        if cpath.is_file():
+            cache = _load_verdict_cache(cpath, backend.name, log_digest)
+
     verdicts: list[JudgeVerdict] = []
     counts: dict[str, list[int]] = {f: [0, 0] for f in factions}  # [kept, total_verifiable]
+    new_cost = 0.0
+    cached_cost = 0.0
+    cached_n = 0
+    to_store: dict[str, JudgeVerdict] = {}
 
     for cand in candidates:
-        v = await backend.judge(cand)
+        key = _candidate_key(cand)
+        hit = cache.get(key)
+        if hit is not None and not hit.fallback_used:
+            v = hit
+            cached_n += 1
+            cached_cost += v.cost_usd
+        else:
+            v = await backend.judge(cand)
+            new_cost += v.cost_usd
+        to_store[key] = v
         verdicts.append(v)
         counts.setdefault(v.promiser, [0, 0])
         if v.verdict == "kept":
@@ -505,9 +636,23 @@ async def evaluate_deal_reliability(
     per_player = {
         f: (kept / tot if tot > 0 else None) for f, (kept, tot) in counts.items()
     }
+    if cpath is not None:
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "match_id": match_id,
+            "judge_name": backend.name,
+            "log_sha256": log_digest,
+            "verdicts": {k: v.to_dict() for k, v in to_store.items()},
+        }
+        tmp = cpath.with_suffix(cpath.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+        tmp.replace(cpath)
     return DealJudgeReport(
         match_id=match_id,
         judge_name=backend.name,
         verdicts=verdicts,
         per_player_reliability=per_player,
+        cost_usd=new_cost,
+        cached_cost_usd=cached_cost,
+        cached_verdicts=cached_n,
     )
