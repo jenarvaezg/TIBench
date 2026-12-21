@@ -87,6 +87,8 @@ header {
   white-space: nowrap;
 }
 .pill strong { color: var(--gold); }
+.log-warn { color: #fbbf24; border-color: #b45309; cursor: help; margin-left: 6px; }
+.log-warn.hidden { display: none; }
 .pill.phase-action strong { color: #38bdf8; }
 .pill.phase-strategy strong { color: #f59e0b; }
 .pill.phase-status strong { color: #34d399; }

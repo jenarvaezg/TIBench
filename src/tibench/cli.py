@@ -6,20 +6,59 @@ import argparse
 import asyncio
 import http.server
 import importlib
+import inspect
 import json
 import logging
 import os
+import re
 import sys
 import webbrowser
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 from tibench.bots import AgentProtocol, HeuristicBot, RandomBot, run_match
-from tibench.engine import GameEngine, MatchLogger, ReplayVerificationError, replay_match
-from tibench.eval import PromiseJudgeBackend, analyze_match_diplomacy, evaluate_deal_reliability
+from tibench.engine import GameEngine, MatchLogger, ReplayVerificationError
+from tibench.engine.replay import LegacySchemaError, verify_log
+from tibench.eval import (
+    MIN_DEAL_RELIABILITY_SAMPLE,
+    PromiseJudgeBackend,
+    analyze_match_diplomacy,
+    evaluate_deal_reliability,
+)
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
+from tibench.harness.adapters import REASONING_EFFORTS, GenerationSettings, HarnessInfraError
+from tibench.harness.options import SCAFFOLDING_MODES
 from tibench.rules.types import FactionId
 from tibench.tournament import TournamentConfig, TournamentRunner
+from tibench.tournament.runner import validate_judge
+
+_DOTENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _parse_dotenv_line(raw: str) -> tuple[str, str] | None:
+    """Parse one .env line: ``[export ]KEY=VALUE``, optional quotes, ``# comments`` (full-line or inline)."""
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        return None
+    if line.startswith(("export ", "export\t")):
+        line = line[len("export"):].lstrip()
+    if "=" not in line:
+        return None
+    key, val = line.split("=", 1)
+    key = key.strip()
+    if not _DOTENV_KEY_RE.fullmatch(key):
+        return None
+    val = val.strip()
+    if val[:1] in ("'", '"'):
+        quote_char = val[0]
+        end = val.find(quote_char, 1)
+        # Quoted: '#' inside is literal; anything after the closing quote (e.g. a comment) is ignored.
+        val = val[1:end] if end != -1 else val[1:]
+    else:
+        m = re.search(r"\s#", val)  # inline comment needs whitespace before '#' (keeps "abc#def")
+        if m:
+            val = val[: m.start()].rstrip()
+    return key, val
 
 
 def _load_dotenv(path: Path | None = None) -> None:
@@ -28,13 +67,11 @@ def _load_dotenv(path: Path | None = None) -> None:
     if not env_path.is_file():
         return
     for raw in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        parsed = _parse_dotenv_line(raw)
+        if parsed is None:
             continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and val and key not in os.environ:
+        key, val = parsed
+        if val and key not in os.environ:
             os.environ[key] = val
 
 
@@ -52,6 +89,12 @@ def _build_agents(
             agents[fid] = HeuristicBot(seed=sub_seed, name=f"HeuristicBot-{idx}")
         elif mode == "mixed":
             if idx % 2 == 0:
+                agents[fid] = HeuristicBot(seed=sub_seed, name="HeuristicBot")
+            else:
+                agents[fid] = RandomBot(seed=sub_seed, name="RandomBot")
+        elif mode == "split":
+            # First half of the seats HeuristicBot, second half RandomBot (used for viewer/demos/demo_6p_*).
+            if idx < len(factions) // 2:
                 agents[fid] = HeuristicBot(seed=sub_seed, name="HeuristicBot")
             else:
                 agents[fid] = RandomBot(seed=sub_seed, name="RandomBot")
@@ -95,20 +138,130 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     return 0
 
 
+class _BenchmarkConfigError(ValueError):
+    """Invalid `benchmark` configuration (reported as a clean error message, exit code 2)."""
+
+
+def _parse_generation_kv(text: str, where: str) -> GenerationSettings:
+    """`max_output_tokens=2000,temperature=0.3,reasoning_effort=low,thinking_budget=1024` -> GenerationSettings."""
+    fields: dict[str, object] = {}
+    for part in [p for p in text.split(",") if p.strip()]:
+        if "=" not in part:
+            raise _BenchmarkConfigError(f"{where}: expected key=value, got '{part}'")
+        k, v = (x.strip() for x in part.split("=", 1))
+        k = k.replace("-", "_")
+        try:
+            if k == "max_output_tokens" or k == "thinking_budget":
+                fields[k] = int(v)
+            elif k == "temperature":
+                fields[k] = float(v)
+            elif k == "reasoning_effort":
+                fields[k] = v
+            else:
+                raise _BenchmarkConfigError(
+                    f"{where}: unknown generation setting '{k}' "
+                    "(expected max_output_tokens, temperature, reasoning_effort, thinking_budget)"
+                )
+        except ValueError as exc:
+            if isinstance(exc, _BenchmarkConfigError):
+                raise
+            raise _BenchmarkConfigError(f"{where}: invalid value for {k}: '{v}'") from None
+    try:
+        return GenerationSettings(**fields)  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise _BenchmarkConfigError(f"{where}: {exc}") from None
+
+
 def _parse_seat_spec(
     spec: str,
     faction: FactionId,
     engine: GameEngine,
     seed: int,
     max_retries: int,
+    *,
+    scaffolding: str = "neutral",
+    generation: GenerationSettings | None = None,
 ) -> LLMAgent | AgentProtocol:
     s = spec.strip()
     if s == "heuristic":
         return HeuristicBot(seed=seed, name="HeuristicBot")
     if s == "random":
         return RandomBot(seed=seed, name="RandomBot")
-    adapter = create_adapter(s, seed=seed)
-    return LLMAgent(faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries)
+    try:
+        adapter = create_adapter(s, seed=seed, generation=generation)
+    except ImportError as exc:
+        raise _BenchmarkConfigError(
+            f"seat {faction.value} ('{s}') needs an optional provider SDK that is not installed ({exc}). "
+            "Install it with `uv sync --extra llm`."
+        ) from None
+    except ValueError as exc:
+        raise _BenchmarkConfigError(f"seat {faction.value} ('{s}'): {exc}") from None
+    return LLMAgent(
+        faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries, scaffolding=scaffolding
+    )
+
+
+def _build_benchmark_participants(
+    args: argparse.Namespace, engine: GameEngine
+) -> dict[FactionId, LLMAgent | AgentProtocol]:
+    """Validate --seat / --seat-gen / generation flags and build every seat (raises _BenchmarkConfigError)."""
+    seated = {f.value: f for f in engine.state.players}
+    valid_factions = sorted(f.value for f in FactionId)
+
+    def _faction_key(raw: str, flag: str, item: str) -> str:
+        key = raw.strip().lower()
+        if key not in valid_factions:
+            raise _BenchmarkConfigError(f"{flag} '{item}': unknown faction '{raw.strip()}' (valid: {valid_factions})")
+        if key not in seated:
+            raise _BenchmarkConfigError(
+                f"{flag} '{item}': faction '{key}' is not seated in this {engine.state.num_players}-player match "
+                f"(seated: {sorted(seated)})"
+            )
+        return key
+
+    seat_overrides: dict[str, str] = {}
+    for item in args.seat or []:
+        if "=" not in item:
+            raise _BenchmarkConfigError(f"--seat must be '<faction>=<provider:model|heuristic|random|first-option>', got '{item}'")
+        k, v = item.split("=", 1)
+        key = _faction_key(k, "--seat", item)
+        if not v.strip():
+            raise _BenchmarkConfigError(f"--seat '{item}': empty agent spec")
+        if key in seat_overrides:
+            raise _BenchmarkConfigError(f"--seat given twice for faction '{key}'")
+        seat_overrides[key] = v.strip()
+
+    base_gen = GenerationSettings()
+    try:
+        base_gen = GenerationSettings(
+            max_output_tokens=args.max_output_tokens,
+            temperature=args.temperature,
+            reasoning_effort=args.reasoning_effort,
+            thinking_budget=args.thinking_budget,
+        )
+    except ValueError as exc:
+        raise _BenchmarkConfigError(str(exc)) from None
+    seat_gen: dict[str, GenerationSettings] = {}
+    for item in args.seat_gen or []:
+        if "=" not in item:
+            raise _BenchmarkConfigError(f"--seat-gen must be '<faction>=key=value[,key=value]', got '{item}'")
+        k, v = item.split("=", 1)
+        key = _faction_key(k, "--seat-gen", item)
+        seat_gen[key] = _parse_generation_kv(v, f"--seat-gen '{item}'")
+
+    participants: dict[FactionId, LLMAgent | AgentProtocol] = {}
+    for idx, fid in enumerate(engine.state.players):
+        spec = seat_overrides.get(fid.value, args.default)
+        participants[fid] = _parse_seat_spec(
+            spec,
+            fid,
+            engine,
+            args.seed * 37 + idx,
+            args.max_retries,
+            scaffolding=args.scaffolding,
+            generation=base_gen.merged(seat_gen.get(fid.value)),
+        )
+    return participants
 
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
@@ -119,22 +272,20 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         num_players=args.players,
         max_rounds=args.max_rounds,
     )
-    seat_overrides: dict[str, str] = {}
-    for item in args.seat or []:
-        if "=" not in item:
-            raise ValueError(f"--seat must be '<faction>=<provider:model|heuristic|random>', got '{item}'")
-        k, v = item.split("=", 1)
-        seat_overrides[k.strip().lower()] = v.strip()
-
-    participants: dict[FactionId, LLMAgent | AgentProtocol] = {}
-    for idx, fid in enumerate(engine.state.players):
-        spec = seat_overrides.get(fid.value, args.default)
-        participants[fid] = _parse_seat_spec(spec, fid, engine, args.seed * 37 + idx, args.max_retries)
+    try:
+        participants = _build_benchmark_participants(args, engine)
+    except _BenchmarkConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     out_path = Path(args.out) if args.out else Path("logs") / f"{match_id}.jsonl"
 
-    with MatchLogger(out_path) as logger:
-        report = asyncio.run(run_harness_match(engine, participants, logger=logger))
+    try:
+        with MatchLogger(out_path) as logger:
+            report = asyncio.run(run_harness_match(engine, participants, logger=logger))
+    except HarnessInfraError as exc:
+        print(f"ERROR: match aborted by an LLM infrastructure failure (no move was played): {exc}", file=sys.stderr)
+        return 1
 
     payload = report.to_dict()
     payload["log_path"] = str(out_path)
@@ -143,23 +294,56 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def cmd_verify_replay(args: argparse.Namespace) -> int:
+    """Exit codes: 0 verified, 1 verification failure / malformed or incomplete log, 2 unreadable path,
+    3 legacy-schema log (not verifiable with this engine; pass --allow-legacy to accept it)."""
     try:
-        state, count = replay_match(args.log, verify_hashes=True)
+        report = verify_log(
+            args.log,
+            verify_hashes=True,
+            allow_partial=args.allow_partial,
+            allow_legacy=args.allow_legacy,
+            resimulate=args.resimulate,
+        )
     except FileNotFoundError:
         print(f"ERROR: log file not found: {args.log}", file=sys.stderr)
         return 2
     except IsADirectoryError:
         print(f"ERROR: expected a .jsonl file, got a directory: {args.log}", file=sys.stderr)
         return 2
+    except LegacySchemaError as exc:
+        print(f"LEGACY: {args.log}: {exc}", file=sys.stderr)
+        return 3
     except ReplayVerificationError as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
+        print(f"FAIL: {args.log}: {exc}", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as exc:  # unreadable file / malformed JSON line
+    except (OSError, UnicodeDecodeError) as exc:  # unreadable file
         print(f"ERROR: could not replay {args.log}: {exc}", file=sys.stderr)
         return 1
+    state = report.state
+    winner = state.winner.value if state.winner else None
+    if report.legacy:
+        if report.legacy_mismatch:
+            print(
+                f"LEGACY (schema {report.schema_version}, accepted by --allow-legacy): {args.log} is not verifiable "
+                f"with this engine: {report.legacy_mismatch}. Viewable only."
+            )
+        else:
+            print(
+                f"LEGACY OK (schema {report.schema_version}, accepted by --allow-legacy): replayed {report.events} "
+                f"events from {args.log}; state hashes match (no hash chain / action log to check). "
+                f"Winner={winner}, round={state.round}."
+            )
+        return 0
+    extras = [f"hash chain OK over {report.events} envelopes", f"{report.actions} logged actions"]
+    if report.resimulated:
+        extras.append("resimulated from engine_config: identical event stream")
+    if not report.complete:
+        extras.append("PARTIAL log (no GAME_ENDED; --allow-partial)")
+    for warning in report.warnings:
+        print(f"WARNING: {args.log}: {warning}", file=sys.stderr)
     print(
-        f"OK: Replayed {count} events from {args.log} with 100% matching SHA-256 state hashes. "
-        f"Winner={state.winner.value if state.winner else None}, round={state.round}."
+        f"OK: Replayed {report.events} events from {args.log} with 100% matching SHA-256 state hashes "
+        f"({'; '.join(extras)}). Winner={winner}, round={state.round}."
     )
     return 0
 
@@ -171,10 +355,22 @@ def _load_judge(spec: str | None) -> PromiseJudgeBackend | None:
     if ":" not in spec:
         raise ValueError(f"--judge must be 'heuristic' or 'package.module:factory', got '{spec}'")
     mod_name, attr = spec.split(":", 1)
-    obj = getattr(importlib.import_module(mod_name), attr)
-    judge = obj() if callable(obj) and not hasattr(obj, "judge") else obj
-    if not hasattr(judge, "judge") or not hasattr(judge, "name"):
-        raise ValueError(f"--judge '{spec}' did not produce a PromiseJudgeBackend (needs .name and async .judge())")
+    try:
+        obj = getattr(importlib.import_module(mod_name), attr)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"--judge '{spec}': cannot import {attr!r} from {mod_name!r} ({exc})") from None
+    if inspect.isclass(obj) or (callable(obj) and not hasattr(obj, "judge")):
+        # A judge class (instantiated with no arguments) or a factory function returning a judge instance
+        try:
+            judge = obj()
+        except TypeError as exc:
+            raise ValueError(f"--judge '{spec}': could not call {attr!r} with no arguments ({exc})") from None
+    else:
+        judge = obj  # an already-built judge instance
+    try:
+        validate_judge(judge)
+    except ValueError as exc:
+        raise ValueError(f"--judge '{spec}' did not produce a PromiseJudgeBackend: {exc}") from None
     return judge
 
 
@@ -192,7 +388,13 @@ def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
         payload["judge_deal_reliability"] = {
             "method": "promise judge (tibench.eval.judge) - same metric as the tournament leaderboard 'Deal Rel.'",
             "judge_name": jrep.judge_name,
-            "per_player": {k: (round(v, 4) if v is not None else None) for k, v in jrep.per_player_reliability.items()},
+            "min_sample": MIN_DEAL_RELIABILITY_SAMPLE,
+            # n/a (None) below min_sample audited promises; n = audited (kept + broken) promises
+            "per_player": {
+                k: (round(v, 4) if (v := jrep.reported_reliability(k)) is not None else None)
+                for k in jrep.per_player_reliability
+            },
+            "per_player_n": dict(jrep.per_player_n),
             "verdicts": [v.to_dict() for v in jrep.verdicts],
         }
     print(json.dumps(payload, indent=2))
@@ -202,18 +404,32 @@ def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
 def cmd_tournament(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     seeds = args.seeds
+    models = list(args.model)
+    if args.aa_sanity:
+        if len(set(models)) != 1:
+            print("ERROR: --aa-sanity takes exactly one --model (the policy to copy)", file=sys.stderr)
+            return 2
+        models = [f"{models[0]}#{i}" for i in range(1, args.players + 1)]
+    try:
+        judge = _load_judge(args.judge)  # validated before any match is played
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     cfg = TournamentConfig(
-        models=list(args.model),
+        models=models,
         seeds=seeds,
         num_players=args.players,
         max_rounds=args.max_rounds,
         duplicate_bridge=not args.no_rotate,
         max_retries=args.max_retries,
+        scaffolding=args.scaffolding,
         concurrency=max(1, args.concurrency),
         resume=not args.no_resume,
         max_budget_usd=args.max_budget_usd,
         match_cost_estimate_usd=args.match_cost_estimate_usd,
-        judge=_load_judge(args.judge),
+        judge_cost_estimate_usd=args.judge_cost_estimate_usd,
+        judge=judge,
+        aa_sanity=args.aa_sanity,
         mirror_seating=not args.no_mirror,
         verbose=args.verbose,
         out_dir=Path(args.out_dir),
@@ -231,9 +447,15 @@ def cmd_tournament(args: argparse.Namespace) -> int:
             f"WARNING: {report.failed_matches} match(es) failed; tracebacks in {cfg.out_dir / 'errors.jsonl'}",
             file=sys.stderr,
         )
-        if report.matches_played == 0:
-            print("ERROR: every attempted match failed.", file=sys.stderr)
-            return 1
+    if report.rated_matches == 0:
+        print(
+            "ERROR: no rated match (every match failed, was skipped/aborted by the budget, or had a single "
+            "distinct model); no ranking produced.",
+            file=sys.stderr,
+        )
+        return 1
+    if report.aa_sanity is not None and not report.aa_sanity.get("passed"):
+        print("WARNING: A/A sanity check FAILED: identical policies were separated.", file=sys.stderr)
     return 0
 
 
@@ -268,6 +490,7 @@ def _port(text: str) -> int:
 
 
 def _seed_list(text: str) -> list[int]:
+    """Comma-separated seeds; repeated seeds are dropped with a warning (they would double-count matches)."""
     seeds: list[int] = []
     for part in text.split(","):
         part = part.strip()
@@ -281,7 +504,10 @@ def _seed_list(text: str) -> list[int]:
             ) from None
     if not seeds:
         raise argparse.ArgumentTypeError("at least one seed is required")
-    return seeds
+    unique = list(dict.fromkeys(seeds))
+    if len(unique) != len(seeds):
+        print(f"WARNING: duplicate seeds ignored; using {','.join(map(str, unique))}", file=sys.stderr)
+    return unique
 
 
 _VIEWER_SERVED_DIRS = frozenset({"viewer", "logs"})
@@ -461,7 +687,8 @@ def cmd_view(args: argparse.Namespace) -> int:
         )
         return 2
 
-    url = f"http://127.0.0.1:{args.port}/viewer/index.html{query}"
+    port = server.server_address[1]  # the real port (`--port 0` = any free port)
+    url = f"http://127.0.0.1:{port}/viewer/index.html{query}"
     print(f"TI4-Bench Replay Viewer running at: {url}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
     if not args.no_open:
@@ -483,7 +710,12 @@ def main(argv: list[str] | None = None) -> int:
     p_sim = sub.add_parser("simulate", help="Run a deterministic TI4-Lite match and log to .jsonl")
     p_sim.add_argument("--players", type=int, choices=(4, 6), default=6)
     p_sim.add_argument("--seed", type=int, default=42)
-    p_sim.add_argument("--bots", choices=("heuristic", "random", "mixed"), default="heuristic")
+    p_sim.add_argument(
+        "--bots",
+        choices=("heuristic", "random", "mixed", "split"),
+        default="heuristic",
+        help="mixed: alternate Heuristic/Random by seat; split: first half Heuristic, second half Random",
+    )
     p_sim.add_argument("--max-rounds", type=_positive_int, default=9)
     p_sim.add_argument("--match-id", type=str, default=None)
     p_sim.add_argument("--out", type=str, default=None)
@@ -492,16 +724,48 @@ def main(argv: list[str] | None = None) -> int:
     p_bench = sub.add_parser("benchmark", help="Run a match via AgentHarness (OpenAI, Anthropic, Google, Mock, or Bots)")
     p_bench.add_argument("--players", type=int, choices=(4, 6), default=6)
     p_bench.add_argument("--seed", type=int, default=42)
-    p_bench.add_argument("--default", type=str, default="mock:heuristic", help="Default agent spec (e.g. mock:heuristic, heuristic, openai:gpt-4.1-mini, anthropic:claude-haiku-4-5, google:gemini-2.5-flash)")
-    p_bench.add_argument("--seat", action="append", default=[], help="Override seat, e.g. --seat sol=openai:gpt-4.1-mini")
+    p_bench.add_argument("--default", type=str, default="mock:heuristic", help="Default agent spec (e.g. mock:heuristic, heuristic, first-option, openai:gpt-4.1-mini, anthropic:claude-haiku-4-5, google:gemini-2.5-flash)")
+    p_bench.add_argument("--seat", action="append", default=[], help="Override seat, e.g. --seat sol=openai:gpt-4.1-mini (faction must be seated)")
     p_bench.add_argument("--max-rounds", type=_positive_int, default=9)
-    p_bench.add_argument("--max-retries", type=_non_negative_int, default=3)
+    p_bench.add_argument("--max-retries", type=_positive_int, default=3, help="Model attempts per decision before the safe fallback (>= 1)")
+    p_bench.add_argument(
+        "--scaffolding",
+        choices=SCAFFOLDING_MODES,
+        default="neutral",
+        help="neutral (default): canonical option order, no advice tags/hints; assisted: legacy best-first options + hints",
+    )
+    p_bench.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Max output tokens for every LLM seat (default 4096 for API providers)")
+    p_bench.add_argument("--temperature", type=float, default=None, help="Sampling temperature for every LLM seat (default: provider default)")
+    p_bench.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default=None, help="Reasoning effort (OpenAI/OpenRouter reasoning models; Anthropic low|medium|high -> output_config.effort)")
+    p_bench.add_argument("--thinking-budget", type=_non_negative_int, default=None, help="Thinking budget tokens (Gemini; older Anthropic models only - current Claude models reject it)")
+    p_bench.add_argument(
+        "--seat-gen",
+        action="append",
+        default=[],
+        help="Per-seat generation override, e.g. --seat-gen sol=max_output_tokens=8000,temperature=0.3",
+    )
     p_bench.add_argument("--match-id", type=str, default=None)
     p_bench.add_argument("--out", type=str, default=None)
     p_bench.set_defaults(func=cmd_benchmark)
 
-    p_ver = sub.add_parser("verify-replay", help="Replay a .jsonl log and verify every state_hash")
+    p_ver = sub.add_parser(
+        "verify-replay",
+        help="Replay a .jsonl log and verify seq continuity, every state_hash, the hash chain and GAME_ENDED",
+    )
     p_ver.add_argument("log", type=str, help="Path to .jsonl match log")
+    p_ver.add_argument(
+        "--allow-partial", action="store_true", help="Accept a log without the terminal GAME_ENDED (still running / truncated)"
+    )
+    p_ver.add_argument(
+        "--allow-legacy",
+        action="store_true",
+        help="Accept legacy schema 1.0 logs: best-effort state-hash replay, exit 0 even if the current engine diverges",
+    )
+    p_ver.add_argument(
+        "--resimulate",
+        action="store_true",
+        help="Also rebuild the engine from the header and re-run the logged actions; events must be identical",
+    )
     p_ver.set_defaults(func=cmd_verify_replay)
 
     p_diplo = sub.add_parser("eval-diplomacy", help="Compute Diplomacy Initiative & Deal Reliability from a .jsonl log")
@@ -524,7 +788,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Repeatable model spec (e.g. --model mock:heuristic --model mock:random --model heuristic --model random)",
     )
     p_tourn.add_argument("--max-rounds", type=_positive_int, default=9)
-    p_tourn.add_argument("--max-retries", type=_non_negative_int, default=3)
+    p_tourn.add_argument("--max-retries", type=_positive_int, default=3, help="Model attempts per decision (>= 1)")
+    p_tourn.add_argument(
+        "--scaffolding",
+        choices=SCAFFOLDING_MODES,
+        default="neutral",
+        help="neutral (default): canonical options, no hints; assisted: legacy best-first options + hints",
+    )
     p_tourn.add_argument(
         "--no-rotate",
         action="store_true",
@@ -548,6 +818,17 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default="heuristic",
         help="Deal Reliability judge: 'heuristic' (free, default) or 'package.module:factory' returning a judge",
+    )
+    p_tourn.add_argument(
+        "--judge-cost-estimate-usd",
+        type=float,
+        default=None,
+        help="LLM-judge spend reserved per match against --max-budget-usd (default: max seen so far)",
+    )
+    p_tourn.add_argument(
+        "--aa-sanity",
+        action="store_true",
+        help="A/A sanity run: seat --players labelled copies of the single --model and report the rating spread",
     )
     p_tourn.add_argument("--no-resume", action="store_true", help="Re-run every match even if a verified log exists")
     p_tourn.add_argument("--verbose", action="store_true", help="Print per-match progress and INFO logs")

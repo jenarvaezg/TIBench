@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "viewer/**"
+      - "src/tibench/engine/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -26,6 +27,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.15"
+
+      - name: Verify demos and JS state-engine parity before deploying
+        # Never publish a demo that fails verify-replay (legacy 1.0 demos must be labelled legacy) or a viewer
+        # whose JS state engine drifted from the Python engine.
+        run: |
+          uv sync --extra dev
+          uv run python viewer/update_manifest.py --check
+          uv run pytest -q tests/test_viewer_js.py tests/test_third_audit_viewer_cli.py -k "demo or js_state_engine or manifest"
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
