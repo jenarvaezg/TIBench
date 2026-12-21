@@ -497,3 +497,88 @@ def test_openrouter_anthropic_requests_carry_cache_control(monkeypatch: pytest.M
     sys_msg = captured["messages"][0]
     assert sys_msg["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert out.truncated and out.finish_reason == "length" and out.tool_name == "pass_turn"
+
+
+# ---------------------------------------------------------------------------
+# Engine follow-ups (76947ec): payable techs, Peace Accords, Direct Hit unit type, Space Cannon target
+# ---------------------------------------------------------------------------
+
+
+def test_technology_secondary_offers_only_payable_techs() -> None:
+    eng, dec = _action_phase_engine()
+    pid = next(f for f in eng.state.players if f != FactionId.JOL_NAR)
+    pl = eng.state.players[pid]
+    pl.trade_goods = 0
+    for s in eng.state.systems.values():
+        for p in s.planets:
+            if p.owner == pid:
+                p.exhausted = True
+    tech_dec = PendingDecision(decision_id="d_t", player_id=pid, kind="resolve_secondary", context={"card_id": "technology"})
+    opts = build_closed_options(eng.state, tech_dec)
+    assert opts is not None
+    assert not [o for o in opts if isinstance(o.action, ResolveSecondaryAction) and o.action.accept]
+
+
+def test_xxcha_peace_accords_reachable_on_diplomacy_primary_and_secondary() -> None:
+    factions = [FactionId.XXCHA] + [f for f in FactionId if f != FactionId.XXCHA][:3]
+    eng = GameEngine.create("pa", seed=7, num_players=4, factions=factions)
+    from tibench.harness.options import peace_accords_candidates
+
+    cands = peace_accords_candidates(eng.state, FactionId.XXCHA)
+    assert cands and cands == eng._peace_accords_candidates(FactionId.XXCHA)
+
+    sec = PendingDecision(
+        decision_id="d_pa", player_id=FactionId.XXCHA, kind="resolve_secondary", context={"card_id": "diplomacy"}
+    )
+    opts = build_closed_options(eng.state, sec)
+    assert opts is not None
+    offered = [o.action.params.get("peace_accords_planet") for o in opts if o.action.accept]
+    assert offered == cands
+
+    prim = PendingDecision(decision_id="d_pp", player_id=FactionId.XXCHA, kind="action_turn", context={})
+    _give_card(eng, FactionId.XXCHA, StrategyCardId.DIPLOMACY)
+    _, act, err = parse_tool_call(
+        "play_strategy_card", {"card_id": "diplomacy", "extra": cands[-1]}, "action_turn",
+        closed_options=[], state=eng.state, decision=prim,
+    )
+    assert err is None and act.params == {"peace_accords_planet": cands[-1]}
+    _, _, err = parse_tool_call(
+        "play_strategy_card", {"card_id": "diplomacy", "extra": "mecatol_rex"}, "action_turn",
+        closed_options=[], state=eng.state, decision=prim,
+    )
+    assert err is not None and err.error == "INVALID_TOOL_ARGS"
+
+
+def test_direct_hit_offers_each_sustained_unit_type() -> None:
+    eng, dec = _action_phase_engine()
+    dh = PendingDecision(
+        decision_id="d_dh",
+        player_id=dec.player_id,
+        kind="play_reactive",
+        context={
+            "options": ["direct_hit"],
+            "window_context": {
+                "target_faction": "x", "system_id": "27", "unit_type": "war_sun", "unit_types": ["war_sun", "dreadnought"],
+            },
+        },
+    )
+    opts = build_closed_options(eng.state, dh)
+    assert opts is not None
+    types = sorted(o.action.params["unit_type"] for o in opts if isinstance(o.action, PlayReactiveAction) and o.action.play)
+    assert types == ["dreadnought", "war_sun"]
+
+
+def test_space_cannon_hit_prompt_does_not_assume_active_player() -> None:
+    eng, dec = _action_phase_engine()
+    defender = next(f for f in eng.state.players if f != dec.player_id)
+    home = next(sid for sid, s in eng.state.systems.items() if defender in s.space_units)
+    sc = PendingDecision(
+        decision_id="d_sc",
+        player_id=defender,
+        kind="combat_assign_hits",
+        context={"source": "space_cannon", "system_id": home, "hits": 1, "non_fighter_only": False},
+    )
+    opts = build_closed_options(eng.state, sc)
+    assert opts
+    blocks = ThreeBlockPromptBuilder(defender, eng.state).build_blocks(eng.state, sc)
+    assert "Space Cannon" in blocks.dynamic_prompt and "you may not be the active player" in blocks.dynamic_prompt
