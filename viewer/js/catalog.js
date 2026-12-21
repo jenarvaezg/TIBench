@@ -253,7 +253,7 @@ export const AGENDAS = {
   anti_intellectual_revolution: { name: "Anti-Intellectual Revolution", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Al investigar tech agotas 1 planeta. AGAINST: Quien tenga ≥3 techs pierde 1 TG." },
   fleet_regulations: { name: "Fleet Regulations", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Máximo 4 tokens en Fleet Pool. AGAINST: Todos ganan +1 Fleet Token." },
   holy_planet_of_ixth: { name: "Holy Planet of Ixth", kind: "LEY", outcome: "PLANETA", desc: "El controlador del planeta elegido gana +1 PV (lo pierde si cambia de dueño)." },
-  minister_of_commerce: { name: "Minister of Commerce", kind: "LEY", outcome: "JUGADOR", desc: "Cada vez que alguien rellena Commodities, el elegido gana +1 TG." },
+  minister_of_commerce: { name: "Minister of Commerce", kind: "LEY", outcome: "JUGADOR", desc: "Cuando el elegido rellena sus Commodities, gana +1 TG por cada vecino." },
   minister_of_peace: { name: "Minister of Peace", kind: "LEY", outcome: "JUGADOR", desc: "El elegido puede descartar esta ley para cancelar una activación rival en su contra." },
   enforced_travel_ban: { name: "Enforced Travel Ban", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Wormholes α y β quedan desactivados. AGAINST: Naves en wormholes ganan 1 TG." },
   shared_research: { name: "Shared Research", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Las naves pueden cruzar Nebulosas. AGAINST: Speaker coloca ficha en su Home." },

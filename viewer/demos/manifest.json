@@ -2,16 +2,21 @@
   {
     "name": "Demo 6J — Diplomacia completa (Hacan gana)",
     "url": "./demos/demo_6p_v2_diplomacy.jsonl",
-    "size": 947963
+    "size": 1855908,
+    "schema_version": "2.0"
   },
   {
     "name": "LLM 4J — 4× Qwen2.5 7B (10 PV, 30 combates)",
     "url": "./demos/v4_full10vp_diplomacy_4x_qwen7b.jsonl",
-    "size": 1582614
+    "size": 1582614,
+    "schema_version": "1.0",
+    "legacy": true
   },
   {
     "name": "LLM 4J — 4× Qwen3 8B (10 PV, 37 tratos/mensajes)",
     "url": "./demos/v6_full10vp_4x_qwen3_8b.jsonl",
-    "size": 1352261
+    "size": 1352261,
+    "schema_version": "1.0",
+    "legacy": true
   }
 ]

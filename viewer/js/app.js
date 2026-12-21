@@ -21,6 +21,7 @@ import {
   formatEventText,
 } from "./state_engine.js";
 import { esc, upperEsc, safeLogUrl } from "./sanitize.js";
+import { fingerprintOf, isReplacedLog, probeLogSources, sliceCompleteLines } from "./log_text.js";
 import { GalaxyRenderer3D, MiniPreviewRenderer, axialToWorld } from "./renderer3d.js";
 import {
   UNIT_SLOTS,
@@ -1275,22 +1276,49 @@ function goToFrame(idx, triggerVfx = true) {
 // Character offset (into the fetched/loaded text) up to which complete lines were ingested.
 // The log is append-only, so LIVE polls only split & parse the new tail.
 let ingestedChars = 0;
+// Header fingerprint of the loaded log (see log_text.js): a LIVE poll whose text starts differently means
+// the file was replaced by another match (even one that is already longer).
+let headerFingerprint = "";
+// True while the served log ends with a partial (not yet newline-terminated) line that was left for later.
+let pendingTail = false;
 
-// Complete (newline-terminated) lines of text[start:]. A trailing partial line is only included when
-// `includeTail` (whole file loaded from disk); in LIVE mode it is left for the next poll.
-function sliceCompleteLines(text, start, includeTail) {
-  let end = includeTail ? text.length : text.lastIndexOf("\n") + 1;
-  if (end < start) end = start;
-  const lines = text.slice(start, end).split(/\r?\n/).filter(l => l.trim().length > 0);
-  return { lines, end };
+// Corrupt / skipped lines, legacy schema and a pending partial last line are shown in the header
+// (not only on the console).
+function updateLogWarnings() {
+  const el = document.getElementById("log-warnings");
+  if (!el) return;
+  const parts = [];
+  const details = [];
+  if (store.legacy) {
+    parts.push(`Legacy v${store.schemaVersion}`);
+    details.push(
+      `Log de esquema legacy ${store.schemaVersion}: se puede ver, pero no es verificable con el motor actual ` +
+      "(sin cadena de hashes ni acciones registradas)."
+    );
+  }
+  if (store.skippedLines > 0) {
+    parts.push(`⚠ ${store.skippedLines} línea${store.skippedLines === 1 ? "" : "s"} omitida${store.skippedLines === 1 ? "" : "s"}`);
+    for (const sk of store.skipped.slice(0, 12)) details.push(`Línea ${sk.line}: ${sk.reason}`);
+    if (store.skippedLines > 12) details.push(`… y ${store.skippedLines - 12} más (ver consola).`);
+  }
+  if (pendingTail) {
+    parts.push("línea final incompleta");
+    details.push("La última línea del log aún no está completa (partida en curso o archivo truncado).");
+  }
+  el.textContent = parts.join(" · ");
+  el.title = details.join("\n");
+  el.classList.toggle("hidden", parts.length === 0);
 }
 
 function processText(text, resetAll = true, { includeTail = true, quiet = false } = {}) {
   const start = resetAll ? 0 : ingestedChars;
-  const { lines, end } = sliceCompleteLines(text, start, includeTail);
+  const { lines, end, pending } = sliceCompleteLines(text, start, includeTail);
   ingestedChars = end;
+  pendingTail = pending;
+  if (resetAll) headerFingerprint = fingerprintOf(text);
   const wasAtEnd = store.length === 0 || currentIdx >= store.length - 1;
   const added = store.ingestLines(lines, resetAll);
+  updateLogWarnings();
   if (!store.matchHeader || store.length === 0) {
     if (resetAll && !quiet) alert("Archivo .jsonl inválido (no se encontró match_header).");
     return false;
@@ -1329,7 +1357,8 @@ async function loadLogUrl(url) {
   activeLogUrl = safe;
   const sep = safe.includes("?") ? "&" : "?";
   const resp = await fetch(`${safe}${sep}_t=${Date.now()}`, { cache: "no-store" });
-  if (resp.ok) processText(await resp.text(), true);
+  // A served log may still be being written: keep a partial last line pending instead of dropping it.
+  if (resp.ok) processText(await resp.text(), true, { includeTail: "auto" });
 }
 
 // A file picked from disk replaces any served log: LIVE polling must not overwrite it.
@@ -1350,8 +1379,9 @@ async function pollLiveLog() {
     const resp = await fetch(`${activeLogUrl}${sep}_t=${Date.now()}`, { cache: "no-store" });
     if (!resp.ok) return;
     const text = await resp.text();
-    if (store.length === 0 || text.length < ingestedChars) {
-      // First load, or the file was truncated/replaced: rebuild from scratch.
+    const replaced = store.length > 0 && isReplacedLog(text, headerFingerprint);
+    if (store.length === 0 || text.length < ingestedChars || replaced) {
+      // First load, or the file was truncated / replaced by another match: rebuild from scratch.
       processText(text, true, { includeTail: false, quiet: true });
     } else if (text.length > ingestedChars) {
       processText(text, false, { includeTail: false });
@@ -1416,35 +1446,8 @@ function jumpMarker(list, dir = 1) {
 // ---------------------------------------------------------------------------
 
 async function populateLogPicker() {
-  let logs = null;
-  let staticMode = false;
-
-  // 1. Try local `tibench view` server API first
-  try {
-    const resp = await fetch("/api/logs", { cache: "no-store" });
-    if (resp.ok) {
-      const data = await resp.json();
-      if (Array.isArray(data) && data.length > 0) logs = data;
-    }
-  } catch {
-    // Ignore: running on static host (e.g. GitHub Pages) or file://
-  }
-
-  // 2. Fallback to static bundled demo matches (works directly on GitHub Pages!)
-  if (!logs) {
-    try {
-      const resp = await fetch("./demos/manifest.json", { cache: "no-store" });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (Array.isArray(data) && data.length > 0) {
-          logs = data;
-          staticMode = true;
-        }
-      }
-    } catch {
-      // Offline / file:// without fetch
-    }
-  }
+  // staticMode = no `tibench view` API; an empty logs/ on a local server still allows LIVE (log_text.js).
+  const { logs, staticMode } = await probeLogSources((url, opts) => fetch(url, opts));
 
   if (!logs || logs.length === 0) return { staticMode, defaultUrl: null };
 
@@ -1454,7 +1457,7 @@ async function populateLogPicker() {
     const opt = document.createElement("option");
     opt.value = item.url;
     const kb = Math.round((item.size || 0) / 1024);
-    opt.textContent = `${item.name} (${kb} KB)`;
+    opt.textContent = `${item.name}${item.legacy ? ` [legacy v${item.schema_version || "1.0"}, no verificable]` : ""} (${kb} KB)`;
     sel.appendChild(opt);
   }
   sel.onchange = () => {

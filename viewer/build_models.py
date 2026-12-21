@@ -1,7 +1,7 @@
 """Build compact WebGL2-ready binary 3D miniature pack (`viewer/models/ti4_miniatures.bin`).
 
-Downloads authentic Twilight Imperium 4 unit OBJ meshes from TI4-Online/TI4-TTPG
-(or reads cached local `.obj` files), normalizes orientation (+Z forward, +Y up,
+Downloads Twilight Imperium 4 unit OBJ meshes from TI4-Online/TI4-TTPG at a pinned
+commit (`TI4_TTPG_COMMIT`; or reads cached local `.obj` files), normalizes orientation (+Z forward, +Y up,
 base resting at Y=0), preserves hard/smooth sculpted normals, bakes geometric
 crevice ambient occlusion & dry-brush ridge highlights into vertex shade, and
 packs all 12 miniatures into a single fast-loading binary file (~600 KB).
@@ -19,7 +19,14 @@ import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
-BASE_URL = "https://raw.githubusercontent.com/TI4-Online/TI4-TTPG/main/assets/Models"
+# Source pinned to an exact TI4-Online/TI4-TTPG commit (was the moving `main` branch). The committed
+# viewer/models/ti4_miniatures.bin was verified to be byte-identical to a rebuild from this commit (its
+# assets/Models/units/base were last changed upstream in d63698d, 2023-08-24; tokens in 2022).
+# Attribution / licensing: see README ("Modelos 3D"). Upstream's LICENSE (Unlicense) states it applies ONLY to
+# software and tooling, NOT to art assets, so no licence is asserted here for the meshes themselves.
+TI4_TTPG_REPO = "TI4-Online/TI4-TTPG"
+TI4_TTPG_COMMIT = "f5750930f0ed3283e15fc891af206eded2ebe739"
+BASE_URL = f"https://raw.githubusercontent.com/{TI4_TTPG_REPO}/{TI4_TTPG_COMMIT}/assets/Models"
 
 # (output_key, remote_rel_path, rotate_x_to_z, target_max_extent)
 # target_max_extent normalizes each mesh's largest horizontal/vertical dimension
@@ -308,7 +315,7 @@ def main() -> None:
 
     header_obj = {
         "version": 1,
-        "source": "TI4-Online/TI4-TTPG",
+        "source": TI4_TTPG_REPO,
         "shadeMin": 0.35,
         "shadeRange": 1.10,
         "meshes": header_meshes,

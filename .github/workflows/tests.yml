@@ -38,3 +38,9 @@ jobs:
         run: uv run ruff check src tests
       - name: Tests
         run: uv run pytest -k "not soak_1000" -q
+      - name: Viewer demos + JS state-engine parity
+        # Current-schema demos must verify (+ resimulate); legacy (1.0) demos must be detected as legacy;
+        # viewer/js/state_engine.js must match the Python engine after every event.
+        run: |
+          uv run python viewer/update_manifest.py --check
+          uv run pytest -q tests/test_viewer_js.py tests/test_third_audit_viewer_cli.py -k "demo or js_state_engine or manifest"

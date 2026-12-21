@@ -6,6 +6,12 @@ import { UNIT_ABBR, UNIT_INFO } from "./catalog.js";
 import { sanitizeFactionColors } from "./sanitize.js";
 
 const CHECKPOINT_STRIDE = 64;
+const MAX_SKIPPED_DETAILS = 50;
+export const LEGACY_SCHEMA_VERSIONS = ["1.0"];
+
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
 
 function cloneObj(o) {
   return typeof structuredClone === "function"
@@ -302,8 +308,14 @@ export function applyEvent(state, ev) {
         }
       } else {
         const fl = getFleet(sys, p.faction);
+        // Damaged copies destroyed (engine payload `damaged_destroyed`) must leave `damaged` too,
+        // otherwise an undamaged survivor would be drawn as damaged (events.py UNITS_DESTROYED).
+        const dmgRm = p.damaged_destroyed || {};
         for (const [u, cnt] of Object.entries(p.units || {})) {
           fl.units[u] = Math.max(0, (fl.units[u] || 0) - cnt);
+          if (Object.hasOwn(dmgRm, u) && Object.hasOwn(fl.damaged, u)) {
+            fl.damaged[u] = Math.max(0, fl.damaged[u] - Number(dmgRm[u]));
+          }
         }
         cleanFleet(sys, p.faction);
       }
@@ -453,11 +465,21 @@ export function applyEvent(state, ev) {
       if (state.players[p.faction]) state.players[p.faction].secret_objectives.push(p.objective_id);
       break;
 
-    case "OBJECTIVE_REVEALED":
+    case "OBJECTIVE_REVEALED": {
+      const deck = p.stage === "stage_i" ? state.stage_i_deck : p.stage === "stage_ii" ? state.stage_ii_deck : null;
+      if (Array.isArray(deck)) {
+        const idx = deck.indexOf(p.objective_id);
+        if (idx >= 0) deck.splice(idx, 1);
+      }
       if (!state.revealed_public_objectives.includes(p.objective_id)) {
         state.revealed_public_objectives.push(p.objective_id);
       }
+      if (p.bonus) {
+        if (!Array.isArray(state.bonus_public_objectives)) state.bonus_public_objectives = [];
+        if (!state.bonus_public_objectives.includes(p.objective_id)) state.bonus_public_objectives.push(p.objective_id);
+      }
       break;
+    }
 
     case "OBJECTIVE_SCORED": {
       const pl = state.players[p.faction];
@@ -611,6 +633,9 @@ export function applyEvent(state, ev) {
       if (p.faction) {
         state.agenda_riders = state.agenda_riders || {};
         state.agenda_riders[p.faction] = p.outcome;
+        if (p.forfeit_vote && Array.isArray(state.agenda_vote_queue)) {
+          state.agenda_vote_queue = state.agenda_vote_queue.filter(f => f !== p.faction);
+        }
       }
       break;
 
@@ -794,6 +819,9 @@ export class MatchStore {
     this.liveState = null;
     this.lastLoadedLineCount = 0;  // lines consumed so far (incl. skipped corrupt ones)
     this.skippedLines = 0;
+    this.skipped = [];         // first MAX_SKIPPED_DETAILS [{ line, reason }] — surfaced in the UI
+    this.schemaVersion = null; // header schema_version ("1.0" = legacy, not verifiable with the current engine)
+    this.legacy = false;
     this.roundFirstIdx = new Map();
     this.messages = [];
     this.seenMessageSeqs = new Set();
@@ -857,8 +885,15 @@ export class MatchStore {
     this.messages.push(msg);
   }
 
+  _skip(reason) {
+    this.skippedLines += 1;
+    if (this.skipped.length < MAX_SKIPPED_DETAILS) this.skipped.push({ line: this.lastLoadedLineCount, reason });
+    console.warn(`Skipping corrupt .jsonl line #${this.lastLoadedLineCount}: ${reason}`);
+  }
+
   // Ingest NEW complete .jsonl lines (the caller tracks what it has already passed in).
-  // A line that is not valid JSON is skipped with a warning instead of stalling the stream.
+  // Never throws: a line that is not valid JSON, or a malformed/inapplicable record, is skipped and recorded
+  // in `skippedLines` / `skipped` (shown by the UI) instead of stalling the stream.
   ingestLines(lines, resetAll = false) {
     if (resetAll) this.reset();
     let added = false;
@@ -869,15 +904,43 @@ export class MatchStore {
       try {
         rec = JSON.parse(line);
       } catch (err) {
-        this.skippedLines += 1;
-        console.warn(`Skipping corrupt .jsonl line #${this.lastLoadedLineCount}: ${err.message}`);
+        this._skip(`JSON inválido (${err.message})`);
         continue;
       }
-      if (!rec || typeof rec !== "object") continue;
-      added = true;
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+        this._skip("no es un objeto JSON");
+        continue;
+      }
+      try {
+        if (this._ingestRecord(rec)) added = true;
+      } catch (err) {
+        this._skip(`registro ${String(rec.record_type).slice(0, 40)} malformado (${err?.message || err})`);
+      }
+    }
 
+    if (added && this.liveState) {
+      try {
+        this._recordRoundMetrics(this.liveState);
+      } catch (err) {
+        console.warn("Could not compute round metrics:", err);
+      }
+      this.stateCache.clear();
+    }
+    return added;
+  }
+
+  // Returns true when the record changed what the viewer shows. Throws on malformed records (caller skips them).
+  _ingestRecord(rec) {
+    {
       if (rec.record_type === "match_header") {
+        const init = rec.initial_state;
+        if (!isPlainObject(init) || !isPlainObject(init.players) || !isPlainObject(init.systems)) {
+          throw new Error("match_header sin initial_state válido");
+        }
+        if (this.matchHeader) throw new Error("segundo match_header en el mismo log");
         this.matchHeader = rec;
+        this.schemaVersion = typeof rec.schema_version === "string" ? rec.schema_version : "1.0";
+        this.legacy = LEGACY_SCHEMA_VERSIONS.includes(this.schemaVersion);
         this.factionColors = sanitizeFactionColors(rec.faction_colors);
         this.liveState = cloneObj(rec.initial_state);
         const startEv = { seq: 0, round: 1, phase: this.liveState.phase, event_type: "MATCH_START", actor: null, payload: {} };
@@ -885,8 +948,21 @@ export class MatchStore {
         this.checkpoints.set(0, cloneObj(this.liveState));
         this.roundFirstIdx.set(1, 0);
         this._recordRoundMetrics(this.liveState);
-      } else if (rec.record_type === "event" && this.liveState) {
-        applyEvent(this.liveState, rec);
+      } else if (rec.record_type === "event") {
+        if (!this.liveState) throw new Error("evento antes del match_header");
+        if (typeof rec.event_type !== "string" || !Number.isFinite(rec.seq)) {
+          throw new Error("evento sin event_type/seq");
+        }
+        if (rec.payload !== undefined && rec.payload !== null && !isPlainObject(rec.payload)) {
+          throw new Error("payload no es un objeto");
+        }
+        try {
+          applyEvent(this.liveState, rec);
+        } catch (err) {
+          // applyEvent may have half-mutated liveState: rebuild it from the last good frame.
+          this.liveState = cloneObj(this.getStateAt(this.events.length - 1));
+          throw new Error(`${rec.event_type} seq=${rec.seq} no aplicable: ${err?.message || err}`);
+        }
         const idx = this.events.length;
         const cat = this._classify(rec.event_type);
         this.events.push({
@@ -983,6 +1059,10 @@ export class MatchStore {
           });
         }
       } else if (rec.record_type === "round_snapshot" && rec.state) {
+        if (!this.liveState) throw new Error("round_snapshot antes del match_header");
+        if (!isPlainObject(rec.state.players) || !isPlainObject(rec.state.systems)) {
+          throw new Error("round_snapshot sin estado válido");
+        }
         this.liveState = cloneObj(rec.state);
         if (this.events.length > 0) {
           const lastIdx = this.events.length - 1;
@@ -1007,6 +1087,7 @@ export class MatchStore {
           content: rec.content || "",
         }, dedupeSeq);
       } else if (rec.record_type === "llm_trace") {
+        if (typeof rec.player_id !== "string") throw new Error("llm_trace sin player_id");
         const frameIdx = Math.max(0, this.events.length - 1);
         this.llmTraces.push({ ...rec, frameIdx });
         const f = rec.player_id;
@@ -1031,14 +1112,12 @@ export class MatchStore {
           s.cost += rec.cost_usd || 0;
           s.totalLatencyMs += rec.latency_ms || 0;
         }
+      } else {
+        // `action` records (schema 2.0), message records without content, unknown record types: not rendered.
+        return false;
       }
+      return true;
     }
-
-    if (added && this.liveState) {
-      this._recordRoundMetrics(this.liveState);
-      this.stateCache.clear();
-    }
-    return added;
   }
 
   getFrame(idx) {

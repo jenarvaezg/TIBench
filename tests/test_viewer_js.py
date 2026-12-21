@@ -23,43 +23,57 @@ NODE = shutil.which("node")
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="node is required for viewer JS tests")
 
-# Display-relevant state the viewer renders (same subset as the differential audit harness).
-DISPLAY_KEYS = [
-    "phase", "round", "speaker", "players", "systems", "active_laws", "revealed_public_objectives",
-    "winner", "agenda_riders", "agenda_votes", "current_agenda_id", "turn_order", "active_player_idx",
-    "custodians_claimed",
-]
+# AuthoritativeState fields the viewer intentionally does not model (hidden decks, engine-internal queues and
+# per-window bookkeeping that is never rendered). EVERY other field -- including any field the engine adds in
+# the future -- is compared after every single event, so an engine change that is not ported to
+# viewer/js/state_engine.js fails this test.
+VIEWER_UNMODELLED_KEYS = frozenset({
+    "stage_i_deck", "stage_ii_deck", "secret_objective_deck", "action_card_deck", "action_card_discard",
+    "agenda_deck", "strategy_pick_queue", "secondary_queue", "status_score_queue", "status_redistribute_queue",
+    "agenda_remaining_in_phase", "agenda_when_revealed_checked", "agenda_bribery_checked", "agenda_riders_checked",
+    "transactions_this_turn", "negotiation_queue", "negotiation_context", "diplomacy_window_id",
+    "message_counts_window", "proposal_counts_window", "strategy_disgraced_card",
+})
 
-_DIFF_JS = """
+# Streams the JS state after every event (applyEvent only: no round_snapshot resync that could mask drift).
+_EMIT_JS = """
 import fs from "fs";
 const { applyEvent } = await import(process.argv[2]);
-const [,, , logPath, expectedPath] = process.argv;
-const expected = JSON.parse(fs.readFileSync(expectedPath, "utf8"));
-const keys = JSON.parse(process.argv[5]);
-const diffs = [];
-function cmp(a, b, path) {
-  if (diffs.length > 20 || a === b) return;
-  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") {
-    diffs.push({ path, js: JSON.stringify(a)?.slice(0, 80), py: JSON.stringify(b)?.slice(0, 80) });
-    return;
-  }
-  if (Array.isArray(a) !== Array.isArray(b)) { diffs.push({ path, kind: "array-mismatch" }); return; }
-  for (const k of Object.keys(b)) cmp(a[k], b[k], path + "." + k);
-}
-let st = null, n = 0;
-for (const line of fs.readFileSync(logPath, "utf8").split("\\n")) {
+let st = null;
+const out = [];
+for (const line of fs.readFileSync(process.argv[3], "utf8").split("\\n")) {
   if (!line.trim()) continue;
   const r = JSON.parse(line);
   if (r.record_type === "match_header") st = structuredClone(r.initial_state);
-  else if (r.record_type === "event") {
-    applyEvent(st, r);
-    n++;
-    const exp = expected[String(r.seq)];
-    if (exp) for (const k of keys) if (k in exp) cmp(st[k], exp[k], `seq${r.seq}.${k}`);
-  }
+  else if (r.record_type === "event") out.push(JSON.stringify(st ? (applyEvent(st, r), st) : null));
+  // `action`, `message`, `llm_trace`, `round_snapshot`: ignored here
 }
-console.log(JSON.stringify({ events: n, diffs }));
+fs.writeSync(1, out.join("\\n") + "\\n");
 """
+
+_MISSING = object()
+
+
+def _empty(v: object) -> bool:
+    return v is None or v == 0 or v is False or v == [] or v == {}
+
+
+def _diff(js: object, py: object, path: str, out: list[str]) -> None:
+    """Structural diff; a key absent in JS equals an empty/zero/null Python default."""
+    if len(out) >= 10 or js == py:
+        return
+    if js is _MISSING and _empty(py) or py is _MISSING and _empty(js):
+        return
+    if isinstance(js, dict) and isinstance(py, dict):
+        for k in sorted(set(js) | set(py)):
+            _diff(js.get(k, _MISSING), py.get(k, _MISSING), f"{path}.{k}", out)
+        return
+    if isinstance(js, list) and isinstance(py, list) and len(js) == len(py):
+        for i, (a, b) in enumerate(zip(js, py, strict=True)):
+            _diff(a, b, f"{path}[{i}]", out)
+        return
+    show = lambda v: "<missing>" if v is _MISSING else json.dumps(v)[:120]  # noqa: E731
+    out.append(f"{path}: js={show(js)} py={show(py)}")
 
 
 def _node(script: str, *args: str, tmp_path: Path) -> str:
@@ -72,48 +86,56 @@ def _node(script: str, *args: str, tmp_path: Path) -> str:
     return res.stdout
 
 
-def _python_snapshots(log: Path, every: int) -> tuple[dict[str, dict], list[dict]]:
+def _bot_match(tmp_path: Path, players: int, seed: int, bots: str) -> Path:
+    engine = GameEngine.create(match_id=f"jsdiff_{players}p_{seed}", seed=seed, num_players=players)
+    agents = {}
+    for i, fid in enumerate(engine.state.players):
+        heuristic = bots == "heuristic" or (bots == "mixed" and i % 2 == 0)
+        agents[fid] = HeuristicBot(seed=seed + i) if heuristic else RandomBot(seed=seed + i)
+    log = tmp_path / f"m_{players}p_{seed}_{bots}.jsonl"
+    with MatchLogger(log) as logger:
+        run_match(engine, agents, logger=logger)
+    return log
+
+
+def assert_js_matches_python_per_event(log: Path, tmp_path: Path) -> int:
+    """Replay `log` with the Python engine and viewer/js/state_engine.js; compare the full state after EVERY event."""
+    out = _node(_EMIT_JS, (VIEWER_JS / "state_engine.js").as_uri(), str(log), tmp_path=tmp_path)
+    js_states = out.splitlines()
     state: AuthoritativeState | None = None
-    snaps: dict[str, dict] = {}
-    records = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
-    events = [r for r in records if r.get("record_type") == "event"]
-    for i, rec in enumerate(records):
+    n = 0
+    first_by_key: dict[str, str] = {}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        rec = json.loads(line)
         if rec.get("record_type") == "match_header":
             state = AuthoritativeState.model_validate(rec["initial_state"])
         elif rec.get("record_type") == "event":
             assert state is not None
             apply_event(state, EventEnvelope.model_validate(rec))
-            if rec["seq"] % every == 0 or rec is events[-1] or i == len(records) - 1:
-                dump = state.model_dump(mode="json")
-                snaps[str(rec["seq"])] = {k: dump[k] for k in DISPLAY_KEYS if k in dump}
-    return snaps, records
+            js = json.loads(js_states[n])
+            n += 1
+            py = state.model_dump(mode="json")
+            diffs: list[str] = []
+            for key, val in py.items():
+                if key not in VIEWER_UNMODELLED_KEYS:
+                    _diff(js.get(key, _MISSING), val, key, diffs)
+            for d in diffs:
+                first_by_key.setdefault(d.split(":")[0], f"seq={rec['seq']} {rec['event_type']}: {d}")
+    assert n == len(js_states)
+    assert not first_by_key, "JS state engine drifted from Python:\n" + "\n".join(list(first_by_key.values())[:25])
+    return n
 
 
-@pytest.mark.parametrize(("players", "seed", "bots"), [(4, 3, "heuristic"), (6, 5, "random")])
-def test_js_replay_matches_python_engine(tmp_path: Path, players: int, seed: int, bots: str) -> None:
-    engine = GameEngine.create(match_id="jsdiff", seed=seed, num_players=players, max_rounds=4)
-    agents = {
-        fid: (HeuristicBot(seed=seed + i) if bots == "heuristic" else RandomBot(seed=seed + i))
-        for i, fid in enumerate(engine.state.players)
-    }
-    log = tmp_path / "m.jsonl"
-    with MatchLogger(log) as logger:
-        run_match(engine, agents, logger=logger)
-
-    snaps, _ = _python_snapshots(log, every=37)
-    expected = tmp_path / "expected.json"
-    expected.write_text(json.dumps(snaps))
-    out = _node(
-        _DIFF_JS,
-        (VIEWER_JS / "state_engine.js").as_uri(),
-        str(log),
-        str(expected),
-        json.dumps(DISPLAY_KEYS),
-        tmp_path=tmp_path,
-    )
-    result = json.loads(out)
-    assert result["events"] > 100
-    assert result["diffs"] == []
+# Full-length bot games (no max_rounds cut), 4p and 6p, several seeds. Seed 14 (4p heuristic) destroys a damaged
+# dreadnought while an undamaged one survives (UNITS_DESTROYED.damaged_destroyed) with the engine as of this test.
+@pytest.mark.parametrize(
+    ("players", "seed", "bots"),
+    [(4, 3, "heuristic"), (6, 5, "random"), (6, 2, "mixed"), (4, 14, "heuristic"), (6, 13, "heuristic")],
+)
+def test_js_state_engine_matches_python_after_every_event(tmp_path: Path, players: int, seed: int, bots: str) -> None:
+    log = _bot_match(tmp_path, players, seed, bots)
+    events = assert_js_matches_python_per_event(log, tmp_path)
+    assert events > 500
 
 
 _STORE_JS = """

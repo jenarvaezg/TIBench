@@ -402,9 +402,34 @@ export class GalaxyRenderer3D {
     this._running = false;
     this._animStart = 0;
 
+    this._contextLost = false;
     this._initGL();
     this._initStars();
     this._bindControls();
+    this._bindContextLoss();
+  }
+
+  // WebGL context loss (GPU reset, driver update, too many contexts, tab backgrounded on mobile...):
+  // every GL object dies. preventDefault() lets the browser restore the context; on restore all programs,
+  // buffers and meshes are rebuilt from the CPU-side mesh data and the current scene is re-instanced.
+  _bindContextLoss() {
+    this.canvas.addEventListener("webglcontextlost", e => {
+      e.preventDefault();
+      this._contextLost = true;
+      console.warn("WebGL context lost; waiting for the browser to restore it.");
+    }, false);
+    this.canvas.addEventListener("webglcontextrestored", () => {
+      try {
+        this._contextLost = false;
+        this.meshes = {};
+        this._initGL();
+        this._initStars();
+        this.applyActiveMeshSet();
+        console.info("WebGL context restored.");
+      } catch (err) {
+        console.error("Could not rebuild the 3D scene after WebGL context restore:", err);
+      }
+    }, false);
   }
 
   async init() {
@@ -429,6 +454,7 @@ export class GalaxyRenderer3D {
 
   _uploadMesh(key, data) {
     const gl = this.gl;
+    if (this._contextLost || gl.isContextLost()) return;
     const prev = this.meshes[key];
     if (prev) {
       gl.deleteVertexArray(prev.vao);
@@ -1328,6 +1354,10 @@ export class GalaxyRenderer3D {
   _loop(now) {
     if (!this._running) return;
     requestAnimationFrame(this._loop.bind(this));
+    if (this._contextLost || this.gl.isContextLost()) {
+      this._lastTime = now;
+      return;
+    }
 
     const dt = Math.min(0.05, (now - this._lastTime) / 1000);
     this._lastTime = now;
@@ -1521,16 +1551,29 @@ export class MiniPreviewRenderer {
     this.canvas = canvas;
     this.gl = canvas.getContext("webgl2", { antialias: true, alpha: true });
     if (!this.gl) return;
-    const gl = this.gl;
-    this.prog = linkProgram(gl, PREVIEW_VS, INSTANCED_FS);
+    this._contextLost = false;
+    this._meshData = null;
+    this._initGLObjects();
+    canvas.addEventListener("webglcontextlost", e => {
+      e.preventDefault();
+      this._contextLost = true;
+    }, false);
+    canvas.addEventListener("webglcontextrestored", () => {
+      try {
+        this._contextLost = false;
+        this.mesh = null;
+        this._initGLObjects();
+        if (this._meshData) this.mesh = this._upload(this._meshData);
+      } catch (err) {
+        console.error("Hangar preview: could not rebuild after WebGL context restore:", err);
+      }
+    }, false);
     this.yaw = 0.65;
     this.pitch = 0.38;
     this.dist = 2.55;
     this.autoSpin = true;
     this.color = [0.23, 0.51, 0.96, 1.0];
     this.mesh = null;
-    this.pedestal = this._upload(createRingMesh(0.74, 0.028, 36, 10));
-    this.pedestalDisk = this._upload(createHexTileMesh(0.72, 0.05));
     this.projMat = new Float32Array(16);
     this.viewMat = new Float32Array(16);
     this.vpMat = new Float32Array(16);
@@ -1538,6 +1581,13 @@ export class MiniPreviewRenderer {
     this._running = false;
     this._lastT = performance.now();
     this._bindDrag();
+  }
+
+  _initGLObjects() {
+    const gl = this.gl;
+    this.prog = linkProgram(gl, PREVIEW_VS, INSTANCED_FS);
+    this.pedestal = this._upload(createRingMesh(0.74, 0.028, 36, 10));
+    this.pedestalDisk = this._upload(createHexTileMesh(0.72, 0.05));
   }
 
   _upload(data) {
@@ -1572,6 +1622,8 @@ export class MiniPreviewRenderer {
 
   setMesh(data, hexColor = "#3b82f6") {
     if (!this.gl || !data) return;
+    this._meshData = data;
+    if (this._contextLost || this.gl.isContextLost()) { this.setColor(hexColor); return; }
     if (this.mesh) {
       this.gl.deleteVertexArray(this.mesh.vao);
       for (const b of this.mesh.bufs) this.gl.deleteBuffer(b);
@@ -1624,6 +1676,7 @@ export class MiniPreviewRenderer {
 
   _draw(tSec) {
     const gl = this.gl;
+    if (this._contextLost || gl.isContextLost()) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.floor(this.canvas.clientWidth * dpr);
     const h = Math.floor(this.canvas.clientHeight * dpr);
