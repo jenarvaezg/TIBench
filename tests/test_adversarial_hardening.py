@@ -508,6 +508,19 @@ def test_engine_rejects_empty_zero_for_zero_transactions_and_counter_offers() ->
     )
     assert not r_bad_co.ok and r_bad_co.error is not None and r_bad_co.error.error == "EMPTY_TRANSACTION"
 
+    # 3. Identical no-op counter-offer (same swap reversed) must be rejected with IDENTICAL_COUNTER_OFFER!
+    r_dup_co = eng.step(
+        FactionId.HACAN,
+        RespondTransactionAction(
+            transaction_id=tx_id,
+            accept=False,
+            counter_offer=True,
+            offer=TradeBundle(trade_goods=1),
+            request=TradeBundle(trade_goods=1),
+        ),
+    )
+    assert not r_dup_co.ok and r_dup_co.error is not None and r_dup_co.error.error == "IDENTICAL_COUNTER_OFFER"
+
 
 def test_home_dock_skip_move_first_duplicate_chat_blocked_and_no_stale_opt_hints() -> None:
     from tibench.engine import MoveShipsAction, SendMessageAction

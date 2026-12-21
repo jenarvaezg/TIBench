@@ -1004,7 +1004,7 @@ class OllamaAdapter:
         base_url: str | None = None,
         temperature: float = 0.2,
         max_tokens: int = 350,
-        num_ctx: int = 8192,
+        num_ctx: int = 16384,
         timeout: float = 180.0,
         think: bool | None = None,
         num_gpu: int | None = None,
@@ -1055,7 +1055,16 @@ class OllamaAdapter:
                 if resp.status >= 400:
                     raise RuntimeError(f"Ollama HTTP {resp.status}: {raw[:300]}")
                 return json.loads(raw)
-            except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+            except TimeoutError as exc:
+                # Never multiply 4x adapter timeout retries on top of agent max_infra_retries (4 * 3 * 180s = 36 min!).
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                self._conn = None
+                raise RuntimeError(f"Ollama /api/chat timed out after {self.timeout:.0f}s: {exc!r}") from exc
+            except (http.client.HTTPException, ConnectionError, OSError) as exc:
                 last_exc = exc
                 if self._conn is not None:
                     try:
@@ -1589,10 +1598,10 @@ def create_adapter(spec: str, seed: int = 0, generation: GenerationSettings | No
         num_gpu = int(env_num_gpu) if env_num_gpu is not None and env_num_gpu.strip() != "" else None
         num_thread = int(env_num_thread) if env_num_thread is not None and env_num_thread.strip() != "" else None
 
-        # 8192 ctx fits 100% on 8GB VRAM for all GQA 3B-8B Q4_K_M models and prevents 6144 context-shift cliffs
-        default_ctx = "8192"
+        # 16384 ctx covers full 6P late-game prompts (~9.4k BPE tok) with headroom; fits 100% on 8GB VRAM with Flash Attn + q8_0 KV cache
+        default_ctx = "16384"
         if think_mode is True:
-            max_toks = 1600
+            max_toks = 1024
         elif "qwen3" in clean_model.lower():
             # Prevent HF Qwen3-4B forced-<think> template from truncating before </think><tool_call>
             max_toks = 700

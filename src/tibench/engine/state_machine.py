@@ -1138,16 +1138,30 @@ class GameEngine:
                     "Counter-offer must exchange at least 1 item (trade goods, commodities, promissory note, or action card).",
                     hint="Specify non-empty offer/request, or respond with decision='accept' or 'decline'.",
                 )
+            if action.non_binding_note is not None:
+                note, origin = action.non_binding_note, action.note_origin
+            else:
+                note, origin = tx.non_binding_note, tx.note_origin
+
+            def _canon_bundle(b: TradeBundle) -> tuple[int, int, tuple[str, ...], tuple[str, ...]]:
+                return (b.trade_goods, b.commodities, tuple(sorted(b.promissory_notes)), tuple(sorted(b.action_cards)))
+
+            if (
+                _canon_bundle(offer_b) == _canon_bundle(tx.request)
+                and _canon_bundle(req_b) == _canon_bundle(tx.offer)
+                and (note or None) == (tx.non_binding_note or None)
+            ):
+                return self._fail(
+                    "IDENTICAL_COUNTER_OFFER",
+                    "Counter-offer proposes the exact same exchange as the pending proposal.",
+                    hint="Accept the proposal instead (decision='accept'), or change the offer/request terms.",
+                )
             ok_o, code_o, msg_o = self._validate_bundle(player_id, tx.proposer, offer_b, allow_ac, is_offer=True)
             if not ok_o:
                 return self._fail(code_o, msg_o)
             ok_r, code_r, msg_r = self._validate_bundle_public(tx.proposer, req_b, allow_ac)
             if not ok_r:
                 return self._fail(code_r, msg_r)
-            if action.non_binding_note is not None:
-                note, origin = action.non_binding_note, action.note_origin
-            else:
-                note, origin = tx.non_binding_note, tx.note_origin
             counter_tx = PendingTransaction(
                 transaction_id=f"tx_{self.state.event_seq + 1}_{player_id.value}_{tx.proposer.value}",
                 proposer=player_id,

@@ -34,7 +34,8 @@ def build_manifest(entries: list[dict]) -> list[dict]:
     for entry in entries:
         path = DEMOS / Path(entry["url"]).name
         schema = header_schema(path)
-        item = {"name": entry["name"], "url": entry["url"], "size": path.stat().st_size, "schema_version": schema}
+        lf_size = len(path.read_bytes().replace(b"\r\n", b"\n"))
+        item = {"name": entry["name"], "url": entry["url"], "size": lf_size, "schema_version": schema}
         if schema in LEGACY_SCHEMA_VERSIONS:
             item["legacy"] = True
         out.append(item)

@@ -24,11 +24,15 @@ def server(tmp_path: Path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("[core]")
     (tmp_path / "pyproject.toml").write_text("[project]")
-    (tmp_path / "logs" / "escape").symlink_to(tmp_path / ".env")
+    has_symlinks = True
+    try:
+        (tmp_path / "logs" / "escape").symlink_to(tmp_path / ".env")
+    except OSError:
+        has_symlinks = False
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_viewer_handler(tmp_path))
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    yield f"http://127.0.0.1:{srv.server_address[1]}", has_symlinks
     srv.shutdown()
     srv.server_close()
 
@@ -45,20 +49,25 @@ def _status(url: str) -> int:
     "path",
     ["/.env", "/.git/config", "/pyproject.toml", "/logs/escape", "/viewer/../.env", "/%2e%2e/.env", "/logs/.hidden"],
 )
-def test_viewer_server_blocks_non_viewer_paths(server: str, path: str) -> None:
-    assert _status(server + path) == 404
+def test_viewer_server_blocks_non_viewer_paths(server: tuple[str, bool], path: str) -> None:
+    base_url, has_symlinks = server
+    if path == "/logs/escape" and not has_symlinks:
+        pytest.skip("OS does not permit unprivileged symlinks")
+    assert _status(base_url + path) == 404
 
 
 @pytest.mark.parametrize("path", ["/viewer/index.html", "/logs/m.jsonl", "/api/logs"])
-def test_viewer_server_serves_viewer_and_logs(server: str, path: str) -> None:
-    assert _status(server + path) == 200
+def test_viewer_server_serves_viewer_and_logs(server: tuple[str, bool], path: str) -> None:
+    base_url, _ = server
+    assert _status(base_url + path) == 200
 
 
 # --- robustness: malformed paths, broken files, non-match logs ---------------------------------
 
 @pytest.mark.parametrize("path", ["/viewer/%00", "/logs/%00.jsonl", "/viewer/a%00b/index.html", "/viewer/..%5c..%5c.env"])
-def test_viewer_server_malformed_paths_return_404(server: str, path: str) -> None:
-    assert _status(server + path) == 404
+def test_viewer_server_malformed_paths_return_404(server: tuple[str, bool], path: str) -> None:
+    base_url, _ = server
+    assert _status(base_url + path) == 404
 
 
 def _api_logs(server: str) -> list[dict]:
@@ -75,8 +84,11 @@ def test_api_logs_only_lists_match_logs_and_skips_broken_files(tmp_path: Path) -
     (logs / "errors.jsonl").write_text('{"error":"boom"}\n')
     (logs / "tournament" / "errors.jsonl").write_text('{"record_type":"error"}\n')
     (logs / "empty.jsonl").write_text("")
-    (logs / "dangling.jsonl").symlink_to(tmp_path / "does_not_exist.jsonl")
-    (logs / "outside.jsonl").symlink_to(tmp_path / "secret.jsonl")
+    try:
+        (logs / "dangling.jsonl").symlink_to(tmp_path / "does_not_exist.jsonl")
+        (logs / "outside.jsonl").symlink_to(tmp_path / "secret.jsonl")
+    except OSError:
+        pass
     (tmp_path / "secret.jsonl").write_text(header + "\n")
 
     items = _list_match_logs(tmp_path)
