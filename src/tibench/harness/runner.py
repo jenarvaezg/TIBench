@@ -11,6 +11,21 @@ from tibench.harness.metrics import HarnessMatchReport, PlayerHarnessMetrics
 from tibench.rules.types import FactionId, Phase
 
 
+def harness_header_config(participants: dict[FactionId, LLMAgent | AgentProtocol]) -> dict[str, object]:
+    """Match-header metadata: scaffolding mode(s) and per-seat harness/generation settings."""
+    seats: dict[str, object] = {}
+    for fid, p in participants.items():
+        if isinstance(p, LLMAgent):
+            seats[fid.value] = p.header_config()
+        else:
+            seats[fid.value] = {"agent": p.name, "provider": "local_bot", "scaffolding": None, "generation": None}
+    modes = sorted({p.scaffolding for p in participants.values() if isinstance(p, LLMAgent)})
+    return {
+        "scaffolding": modes[0] if len(modes) == 1 else ("mixed" if modes else None),
+        "seats": seats,
+    }
+
+
 async def run_harness_match(
     engine: GameEngine,
     participants: dict[FactionId, LLMAgent | AgentProtocol],
@@ -27,6 +42,7 @@ async def run_harness_match(
         logger.write_header(
             engine.state,
             agent_labels={f.value: p.name for f, p in participants.items()},
+            harness_config=harness_header_config(participants),
         )
 
     bot_metrics: dict[FactionId, PlayerHarnessMetrics] = {}
@@ -68,8 +84,7 @@ async def run_harness_match(
                 for agent in llm_agents:
                     agent.observe_events(exc.events, engine.state)
                 if logger is not None:
-                    for ev in exc.events:
-                        logger.write_event(ev)
+                    logger.write_step(engine, exc.events, mirror_messages=True)
                 raise
             turn_budget_state[bkey] = new_b
         else:
@@ -95,20 +110,9 @@ async def run_harness_match(
             agent.observe_events(result.events, engine.state)
 
         if logger is not None:
-            for ev in result.events:
-                logger.write_event(ev)
-                # Mirror DIPLOMACY_MESSAGE_SENT as a top-level `message` record for viewer & auditing
-                if ev.event_type == "DIPLOMACY_MESSAGE_SENT":
-                    m = ev.payload["message"]
-                    logger.write_message(
-                        seq=ev.seq,
-                        round_num=ev.round,
-                        channel=m["channel"],
-                        sender=m["sender"],
-                        recipients=m["recipients"],
-                        content=m["content"],
-                        window_id=m["window_id"],
-                    )
+            # Accepted actions (`action` records) + events; DIPLOMACY_MESSAGE_SENT is mirrored as a top-level
+            # `message` record for viewer & auditing.
+            logger.write_step(engine, result.events, mirror_messages=True)
             if engine.state.round != last_logged_round or engine.state.phase == Phase.GAME_OVER:
                 logger.write_round_snapshot(engine.state)
                 last_logged_round = engine.state.round

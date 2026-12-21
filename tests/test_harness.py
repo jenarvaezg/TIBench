@@ -339,10 +339,14 @@ def test_prompt_richness_empire_summary_agendas_and_partner_balances() -> None:
     blocks_act = builder.build_blocks(st, d_act)
     assert '"empire_summary":' in blocks_act.dynamic_prompt
     assert '"desc":' in blocks_act.dynamic_prompt
-    # Hacan's own adjacent slice ('36', '37') must appear before 'home_hacan'
-    idx_36 = blocks_act.dynamic_prompt.find("'36'")
+    # Hacan's own adjacent slice must appear before 'home_hacan' (neighbours read from the generated map,
+    # which changed when the 4p map started guaranteeing both wormhole types)
+    from tibench.engine.state_machine import get_adjacent_systems
+
+    nbrs = [s for s in get_adjacent_systems(st, "home_hacan", include_wormholes=True) if s != "18_mecatol"]
+    idx_nbr = min((i for i in (blocks_act.dynamic_prompt.find(f"'{s}'") for s in nbrs) if i != -1), default=-1)
     idx_home = blocks_act.dynamic_prompt.find("'home_hacan'")
-    assert idx_36 != -1 and idx_home != -1 and idx_36 < idx_home
+    assert idx_nbr != -1 and idx_home != -1 and idx_nbr < idx_home
 
     # 2. respond_transaction Block 3: exact partner TG/commodities & Arbiters flag
     st.players[FactionId.HACAN].trade_goods = 3
@@ -369,6 +373,11 @@ def test_prompt_richness_empire_summary_agendas_and_partner_balances() -> None:
     st.agenda_remaining_in_phase = 1
     st.agenda_deck = ["mutiny"]
     eng._reveal_next_agenda()
+    # Decline any reactive window opened on reveal (e.g. Quash, Imperial Rider) before the debate
+    from tibench.engine.models import PlayReactiveAction
+
+    while (d_r := eng.get_pending_decision()) is not None and d_r.kind == "play_reactive":
+        assert eng.step(d_r.player_id, PlayReactiveAction(play=False)).ok
     d_deb = eng.get_pending_decision()
     assert d_deb is not None and d_deb.kind == "negotiation_window"
     deb_builder = ThreeBlockPromptBuilder(d_deb.player_id, st)

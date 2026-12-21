@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, wait_exponential
 
 from tibench.bots.base import AgentProtocol
 from tibench.engine.models import AuthoritativeState, PendingDecision
@@ -24,6 +24,56 @@ _log = logging.getLogger(__name__)
 # reasoning models before they ever emit the tool call (classified as `truncation`, not a model error).
 REASONING_MIN_OUTPUT_TOKENS = 4096
 GEMINI_THINKING_MIN_OUTPUT_TOKENS = 2048
+# One explicit default for every API provider (OpenAI, OpenRouter, Anthropic, Google/Vertex) so seats are
+# compared under equal generation settings; temperature / reasoning effort / thinking budget default to None
+# (= the provider's own default) and are only sent when set explicitly.
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+REASONING_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high")
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationSettings:
+    """Per-seat generation settings (recorded in the match header). None = provider default / not sent."""
+
+    max_output_tokens: int | None = None
+    temperature: float | None = None
+    reasoning_effort: str | None = None
+    thinking_budget: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_output_tokens is not None and self.max_output_tokens < 1:
+            raise ValueError(f"max_output_tokens must be >= 1, got {self.max_output_tokens}")
+        if self.temperature is not None and not 0.0 <= self.temperature <= 2.0:
+            raise ValueError(f"temperature must be in [0, 2], got {self.temperature}")
+        if self.reasoning_effort is not None and self.reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"reasoning_effort must be one of {list(REASONING_EFFORTS)}, got {self.reasoning_effort!r}")
+        if self.thinking_budget is not None and self.thinking_budget < 0:
+            raise ValueError(f"thinking_budget must be >= 0, got {self.thinking_budget}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_output_tokens": self.max_output_tokens,
+            "temperature": self.temperature,
+            "reasoning_effort": self.reasoning_effort,
+            "thinking_budget": self.thinking_budget,
+        }
+
+    def merged(self, override: GenerationSettings | None) -> GenerationSettings:
+        """Fields set in `override` win over this one."""
+        if override is None:
+            return self
+        return GenerationSettings(
+            max_output_tokens=override.max_output_tokens if override.max_output_tokens is not None else self.max_output_tokens,
+            temperature=override.temperature if override.temperature is not None else self.temperature,
+            reasoning_effort=override.reasoning_effort if override.reasoning_effort is not None else self.reasoning_effort,
+            thinking_budget=override.thinking_budget if override.thinking_budget is not None else self.thinking_budget,
+        )
+
+
+def _warn_unsupported(provider: str, model_id: str, **fields: Any) -> None:
+    for name, val in fields.items():
+        if val is not None:
+            _log.warning("%s:%s ignores generation setting %s=%r (not supported by this adapter)", provider, model_id, name, val)
 
 @dataclass(frozen=True, slots=True)
 class LLMResponse:
@@ -36,6 +86,7 @@ class LLMResponse:
     provider: str
     finish_reason: str | None = None  # Provider stop/finish reason, normalised to str
     truncated: bool = False  # True when generation hit the output-token limit (length/max_tokens/MAX_TOKENS)
+    refusal: bool = False  # True when the provider reports a safety refusal / content filter (not illegal, not infra)
 
 
 class HarnessInfraError(RuntimeError):
@@ -71,8 +122,17 @@ class HarnessInfraError(RuntimeError):
 _MODEL_FAULT_MARKERS: tuple[str, ...] = ("error parsing tool call", "failed to parse tool call", "invalid tool call")
 
 
+class ModelOutputError(RuntimeError):
+    """The provider rejected the MODEL's output (e.g. Ollama HTTP 500 "error parsing tool call").
+
+    It is a model fault (counted as an illegal attempt and shown to the model), never retried as transport.
+    """
+
+
 def classify_adapter_exception(exc: BaseException) -> str:
     """Return `"model_error"` for exceptions caused by malformed model output, else `"infra"`."""
+    if isinstance(exc, ModelOutputError):
+        return "model_error"
     text = f"{type(exc).__name__}: {exc}".lower()
     if any(m in text for m in _MODEL_FAULT_MARKERS):
         return "model_error"
@@ -89,6 +149,22 @@ def is_truncation_reason(reason: Any) -> bool:
     r = str(getattr(reason, "name", None) or getattr(reason, "value", None) or reason).lower()
     r = r.rsplit(".", 1)[-1]
     return r in _TRUNCATION_REASONS
+
+
+# Provider stop reasons meaning "the model/provider refused" (Anthropic `refusal`, OpenAI `content_filter`,
+# Gemini safety blocks). Classified as `refusal`: neither a rule violation nor an infrastructure failure.
+_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {"refusal", "content_filter", "safety", "prohibited_content", "blocklist", "spii", "image_safety"}
+)
+
+
+def is_refusal_reason(reason: Any) -> bool:
+    """Detect provider-reported refusals across providers (normalised like `is_truncation_reason`)."""
+    if reason is None:
+        return False
+    r = str(getattr(reason, "name", None) or getattr(reason, "value", None) or reason).lower()
+    r = r.rsplit(".", 1)[-1]
+    return r in _REFUSAL_REASONS
 
 
 class LLMAdapter(Protocol):
@@ -157,11 +233,70 @@ def _is_retryable_sdk_error(exc: BaseException) -> bool:
     return False
 
 
-def _sdk_retry() -> Any:
+# Rate limits (HTTP 429) get a longer, still bounded, schedule: more attempts and a longer backoff, and the
+# server's `retry-after` / `retry-after-ms` header is honoured when the SDK exception exposes the response.
+RATE_LIMIT_RETRY_ATTEMPTS = 6
+RATE_LIMIT_MIN_WAIT_S = 5.0
+RATE_LIMIT_MAX_WAIT_S = 90.0
+MAX_RETRY_AFTER_S = 120.0
+_base_wait = wait_exponential(multiplier=1, min=1, max=20)
+_rate_limit_wait = wait_exponential(multiplier=RATE_LIMIT_MIN_WAIT_S, min=RATE_LIMIT_MIN_WAIT_S, max=RATE_LIMIT_MAX_WAIT_S)
+
+
+def _exc_status(exc: BaseException | None) -> int | None:
+    for attr in ("status_code", "code", "status"):
+        val = getattr(exc, attr, None)
+        try:
+            if val is not None:
+                return int(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def retry_after_seconds(exc: BaseException | None) -> float | None:
+    """`retry-after` (seconds) / `retry-after-ms` from an SDK exception's HTTP response, capped; else None."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    try:
+        ms = headers.get("retry-after-ms")
+        if ms is not None:
+            return min(MAX_RETRY_AFTER_S, max(0.0, float(ms) / 1000.0))
+        sec = headers.get("retry-after")
+        if sec is not None:
+            return min(MAX_RETRY_AFTER_S, max(0.0, float(sec)))
+    except (TypeError, ValueError, AttributeError):  # HTTP-date form or odd header objects: use backoff
+        return None
+    return None
+
+
+def _is_rate_limit(exc: BaseException | None) -> bool:
+    return _exc_status(exc) == 429 or type(exc).__name__ == "RateLimitError"
+
+
+def _retry_wait(retry_state: Any) -> float:
+    exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
+    ra = retry_after_seconds(exc)
+    if ra is not None:
+        return ra
+    if _is_rate_limit(exc):
+        return float(_rate_limit_wait(retry_state))
+    return float(_base_wait(retry_state))
+
+
+def _retry_stop(retry_state: Any) -> bool:
+    exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
+    limit = RATE_LIMIT_RETRY_ATTEMPTS if _is_rate_limit(exc) else RETRY_ATTEMPTS
+    return retry_state.attempt_number >= limit
+
+
+def _sdk_retry(predicate: Any = None) -> Any:
     return retry(
-        retry=retry_if_exception(_is_retryable_sdk_error),
-        wait=wait_exponential(multiplier=1, min=1, max=20),
-        stop=stop_after_attempt(RETRY_ATTEMPTS),
+        retry=retry_if_exception(predicate or _is_retryable_sdk_error),
+        wait=_retry_wait,
+        stop=_retry_stop,
         reraise=True,
     )
 
@@ -226,13 +361,14 @@ def _extract_balanced_json_object(text: str, start_idx: int) -> str | None:
 
 
 def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, Any]]:
-    """Fallback parser if a local model emits JSON, `tool_name({...})`, or kwargs inside text content.
+    """STRICT text fallback for local models WITHOUT native tool calling (Ollama / OpenAI-compatible servers).
 
-    Safety rules (a mention is not a call):
-    * If the reply has fenced code blocks, only calls inside the LAST code block that contains a call count.
-    * If the considered region contains several DISTINCT calls (e.g. `choose_option({...}) ... I did not call
-      pass_turn()`), the reply is ambiguous and `("__AMBIGUOUS__", {"tools": [...]})` is returned so the harness
-      rejects it with a clear error instead of guessing.
+    A mention is not a call: the reply (after dropping a leading ``<think>...</think>`` reasoning block and one
+    surrounding code fence) must consist of EXACTLY one call and nothing else, in one of these forms:
+    ``tool_name({...json...})``, ``tool_name(k="v", ...)``, ``tool_name()`` or a JSON object
+    ``{"name": "...", "arguments": {...}}`` (optionally wrapped as ``{"function": {...}}``).
+    Any surrounding prose ("I should not pass_turn() yet") returns ``(None, {})`` -> NO_TOOL_CALL.
+    Callers must never use this for providers with native tool calling, nor on truncated replies.
     """
     import ast
     import re
@@ -240,96 +376,62 @@ def _extract_fallback_tool_call(raw_text: str) -> tuple[str | None, dict[str, An
     from tibench.harness.tools import TOOL_MODEL_REGISTRY
 
     valid_tools = set(TOOL_MODEL_REGISTRY.keys())
-    text = raw_text.strip()
-    if not text:
+    text = (raw_text or "").strip()
+    # Drop a leading reasoning block (qwen3-style); the remainder must still be exactly one call.
+    text = re.sub(r"^<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    fence = re.fullmatch(r"```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?\s*```", text, flags=re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    if not text or "```" in text:
         return None, {}
 
-    # (start, end, name, args) — args None marks a malformed JSON arguments string
-    cands: list[tuple[int, int, str, dict[str, Any] | None]] = []
-
-    # Pattern 1: `tool_name({...})`
-    for fn_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(\s*\{", text):
-        cand_name = fn_match.group(1)
-        if cand_name not in valid_tools:
-            continue
-        brace_pos = text.find("{", fn_match.start())
-        cand_json = _extract_balanced_json_object(text, brace_pos)
-        if cand_json:
-            try:
-                args_obj = json.loads(cand_json)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(args_obj, dict):
-                cands.append((fn_match.start(), brace_pos + len(cand_json), cand_name, args_obj))
-
-    # Pattern 1b: Python kwargs `tool_name(k="v")` or empty `tool_name()`
-    for kw_match in re.finditer(r"\b([a-z][a-z0-9_]+)\s*\(([^()\n]{0,260})\)", text):
-        cand_name = kw_match.group(1)
-        if cand_name not in valid_tools:
-            continue
-        inner = kw_match.group(2).strip()
+    # Form 1: tool_name({...}) / tool_name(k=v) / tool_name()
+    m = re.fullmatch(r"([a-z][a-z0-9_]*)\s*\((.*)\)\s*;?", text, flags=re.DOTALL)
+    if m and m.group(1) in valid_tools:
+        name, inner = m.group(1), m.group(2).strip()
         if not inner:
-            cands.append((kw_match.start(), kw_match.end(), cand_name, {}))
-            continue
-        if "=" in inner and not inner.startswith("{"):
+            return name, {}
+        if inner.startswith("{"):
+            if _extract_balanced_json_object(inner, 0) != inner:
+                return "__MALFORMED_JSON__", {"raw_tool": name, "error": "Malformed JSON arguments"}
             try:
-                node = ast.parse(f"f({inner})", mode="eval").body
-                if isinstance(node, ast.Call):
-                    parsed_kw = {kw.arg: ast.literal_eval(kw.value) for kw in node.keywords if kw.arg is not None}
-                    cands.append((kw_match.start(), kw_match.end(), cand_name, parsed_kw))
-            except Exception:
-                pass
-
-    # Pattern 2: JSON object `{"name": "...", "arguments": {...}}` or nested `{"function": {...}}`
-    idx = text.find("{")
-    while idx != -1:
-        balanced = _extract_balanced_json_object(text, idx)
-        if not balanced:
-            break
-        nxt = idx + len(balanced)
+                obj = json.loads(inner)
+            except json.JSONDecodeError as exc:
+                return "__MALFORMED_JSON__", {"raw_tool": name, "error": str(exc)}
+            return (name, obj) if isinstance(obj, dict) else ("__MALFORMED_JSON__", {"raw_tool": name, "error": "Arguments must be a JSON object"})
         try:
-            obj = json.loads(balanced)
+            node = ast.parse(f"f({inner})", mode="eval").body
+            if isinstance(node, ast.Call) and not node.args and all(kw.arg is not None for kw in node.keywords):
+                return name, {kw.arg: ast.literal_eval(kw.value) for kw in node.keywords}  # type: ignore[misc]
+        except (SyntaxError, ValueError):
+            pass
+        return "__MALFORMED_JSON__", {"raw_tool": name, "error": "Unparsable call arguments"}
+
+    # Form 2: a single JSON object {"name": ..., "arguments": {...}} spanning the whole reply
+    if text.startswith("{") and _extract_balanced_json_object(text, 0) == text:
+        try:
+            obj = json.loads(text)
         except json.JSONDecodeError:
-            obj = None
-        if isinstance(obj, dict):
-            if isinstance(obj.get("function"), dict):
-                obj = obj["function"]
-            name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
-            if name and str(name) in valid_tools:
-                args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError:
-                        args = None
-                cands.append((idx, nxt, str(name), args if (args is None or isinstance(args, dict)) else {}))
-                idx = text.find("{", nxt)
-                continue
-        idx = text.find("{", idx + 1)
-
-    if not cands:
-        return None, {}
-
-    # Restrict to the last fenced code block that contains a call (prose mentions outside are ignored)
-    if "```" in text:
-        fences = [m.start() for m in re.finditer(r"```", text)]
-        blocks = [(fences[i], fences[i + 1]) for i in range(0, len(fences) - 1, 2)]
-        in_blocks = [b for b in blocks if any(b[0] <= c[0] and c[1] <= b[1] for c in cands)]
-        if in_blocks:
-            lo, hi = in_blocks[-1]
-            cands = [c for c in cands if lo <= c[0] and c[1] <= hi]
-
-    # Drop candidates nested inside another candidate (e.g. inner JSON of a `name({...})` call)
-    outer = [c for c in cands if not any(o is not c and o[0] <= c[0] and c[1] <= o[1] and (o[0], o[1]) != (c[0], c[1]) for o in cands)]
-    distinct: dict[str, tuple[str, dict[str, Any] | None]] = {}
-    for _, _, name, args in sorted(outer, key=lambda c: c[0]):
-        distinct.setdefault(json.dumps([name, args], sort_keys=True, default=str), (name, args))
-    if len(distinct) > 1:
-        return "__AMBIGUOUS__", {"tools": [n for n, _ in distinct.values()]}
-    name, args = next(iter(distinct.values()))
-    if args is None:
-        return "__MALFORMED_JSON__", {"raw_tool": name, "error": "Malformed JSON arguments string"}
-    return name, args
+            return None, {}
+        if isinstance(obj, dict) and isinstance(obj.get("function"), dict):
+            obj = obj["function"]
+        if not isinstance(obj, dict):
+            return None, {}
+        name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+        if not name or str(name) not in valid_tools:
+            return None, {}
+        args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
+        if args is None:
+            args = {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except json.JSONDecodeError as exc:
+                return "__MALFORMED_JSON__", {"raw_tool": str(name), "error": str(exc)}
+        if not isinstance(args, dict):
+            return "__MALFORMED_JSON__", {"raw_tool": str(name), "error": "Arguments must be a JSON object"}
+        return str(name), args
+    return None, {}
 
 
 class OpenAIAdapter:
@@ -340,20 +442,34 @@ class OpenAIAdapter:
         model_id: str = "gpt-4.1-mini",
         api_key: str | None = None,
         base_url: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 800,
+        temperature: float | None = None,
+        max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         provider_name: str = "openai",
         num_ctx: int | None = None,
         strict_tool_choice: bool = True,
+        reasoning_effort: str | None = None,
+        thinking_budget: int | None = None,
     ) -> None:
         from openai import AsyncOpenAI
 
         self.provider = provider_name
         self.model_id = model_id
+        low_model = model_id.lower().split("/")[-1]
+        self._is_reasoning_model = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
+        if self._is_reasoning_model and temperature is not None:
+            _warn_unsupported(provider_name, model_id, temperature=temperature)  # reasoning models reject it
+            temperature = None
+        _warn_unsupported(provider_name, model_id, thinking_budget=thinking_budget)
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
+        self.generation_settings = GenerationSettings(
+            max_output_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort
+        )
         self._num_ctx = num_ctx
         self._strict_tool_choice = strict_tool_choice
+        # Strict text fallback only for OpenAI-compatible local servers (not OpenAI/OpenRouter native tools)
+        self._text_fallback = provider_name not in ("openai", "openrouter")
         resolved_key = api_key
         if resolved_key is None:
             if provider_name == "openai":
@@ -388,8 +504,7 @@ class OpenAIAdapter:
     ) -> LLMResponse:
         @_sdk_retry()
         async def _call() -> Any:
-            low_model = self.model_id.lower().split("/")[-1]
-            is_reasoning_model = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
+            is_reasoning_model = self._is_reasoning_model
             msgs: list[dict[str, Any]]
             if self._openrouter_anthropic:
                 # OpenRouter forwards Anthropic `cache_control` breakpoints only when given as content parts
@@ -421,16 +536,25 @@ class OpenAIAdapter:
                 "tools": _to_openai_tools(blocks.tools),
                 "tool_choice": "required" if self._strict_tool_choice else "auto",
             }
+            extra_body: dict[str, Any] = {}
             if is_reasoning_model:
-                # Hidden reasoning tokens count against this limit; too low a cap truncates before the tool call
-                kwargs["max_completion_tokens"] = max(self.max_tokens, REASONING_MIN_OUTPUT_TOKENS)
+                # Hidden reasoning tokens count against this limit (explicit, equal default for every provider)
+                kwargs["max_completion_tokens"] = self.max_tokens
             else:
-                kwargs["temperature"] = self.temperature
                 kwargs["max_tokens"] = self.max_tokens
+            if self.temperature is not None:
+                kwargs["temperature"] = self.temperature
+            if self.reasoning_effort is not None:
+                if self.provider == "openrouter":
+                    extra_body["reasoning"] = {"effort": self.reasoning_effort}
+                else:
+                    kwargs["reasoning_effort"] = self.reasoning_effort
             if self._strict_tool_choice:
                 kwargs["parallel_tool_calls"] = False
             if self._num_ctx is not None:
-                kwargs["extra_body"] = {"options": {"num_ctx": self._num_ctx}}
+                extra_body["options"] = {"num_ctx": self._num_ctx}
+            if extra_body:
+                kwargs["extra_body"] = extra_body
             return await self._client.chat.completions.create(**kwargs)
 
         t0 = time.perf_counter()
@@ -456,7 +580,9 @@ class OpenAIAdapter:
             except json.JSONDecodeError as exc:
                 tool_name = "__MALFORMED_JSON__"
                 tool_args = {"raw_tool": orig_name, "error": str(exc)}
-        elif msg.content:
+        elif msg.content and self._text_fallback and not is_truncation_reason(finish_reason):
+            # Only OpenAI-compatible local servers (Ollama/vLLM models without tool support) get the strict
+            # whole-reply text fallback; OpenAI/OpenRouter have native tool calling, so prose is never executed.
             tool_name, tool_args = _extract_fallback_tool_call(msg.content)
 
         u = resp.usage
@@ -483,6 +609,7 @@ class OpenAIAdapter:
             provider=self.provider,
             finish_reason=str(finish_reason) if finish_reason is not None else None,
             truncated=is_truncation_reason(finish_reason),
+            refusal=is_refusal_reason(finish_reason) or bool(getattr(msg, "refusal", None)),
         )
 
 
@@ -506,6 +633,31 @@ def _to_anthropic_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     return converted
 
 
+# Claude models that reject `thinking={"type": "enabled", "budget_tokens": N}` with a 400 (adaptive thinking only).
+_ANTHROPIC_NO_BUDGET_PREFIXES = (
+    "claude-fable", "claude-mythos", "claude-opus-5", "claude-opus-4-7", "claude-opus-4-8",
+    "claude-sonnet-5", "claude-haiku-5",
+)
+_ANTHROPIC_EFFORTS = ("low", "medium", "high")  # subset of REASONING_EFFORTS the Messages API accepts
+
+
+def anthropic_effort(model_id: str, *, reasoning_effort: str | None, thinking_budget: int | None) -> str | None:
+    """Validate Anthropic generation settings; return the `output_config.effort` value to send (or None).
+
+    Raises ValueError for a thinking budget on a model that only supports adaptive thinking.
+    """
+    if thinking_budget is not None and model_id.lower().startswith(_ANTHROPIC_NO_BUDGET_PREFIXES):
+        raise ValueError(
+            f"anthropic:{model_id} rejects thinking budgets (budget_tokens); use --reasoning-effort low|medium|high"
+        )
+    if reasoning_effort is None:
+        return None
+    if reasoning_effort not in _ANTHROPIC_EFFORTS:
+        _warn_unsupported("anthropic", model_id, reasoning_effort=reasoning_effort)
+        return None
+    return reasoning_effort
+
+
 class AnthropicAdapter:
     """Claude via the Messages API.
 
@@ -513,10 +665,17 @@ class AnthropicAdapter:
     - No sampling params: the 2.x SDK's `messages.create` has no `temperature`/`top_p`/`top_k`, and the
       current API version rejects them on every model.
     - `tool_choice={"type": "auto", "disable_parallel_tool_use": True}`: forced `any`/`tool` returns 400 on
-      the newest models (e.g. Opus 5.5 / Sonnet 5.5 / Fable 5.1+). The prompt requires exactly one tool call
-      and a text reply is still parsed with the same fallback extractor used for other providers.
-    - `max_tokens` defaults to 4096 because thinking is always on for some current models and counts
-      against `max_tokens`; only generated tokens are billed.
+      the newest models (e.g. Opus 5.5 / Sonnet 5.5 / Fable 5.1+). The prompt requires exactly one tool call;
+      a text-only reply is NOT converted into a call (native tool calling: prose is never executed).
+    - `stop_reason == "refusal"` is reported as `LLMResponse.refusal` (classified separately, not illegal).
+    - `max_tokens` defaults to DEFAULT_MAX_OUTPUT_TOKENS (4096, same as every API provider) because thinking
+      is always on for some current models and counts against `max_tokens`; only generated tokens are billed.
+    - `reasoning_effort` low/medium/high is sent as `output_config={"effort": ...}` (set it explicitly when
+      comparing models: defaults differ, e.g. Opus 5.5 / Haiku 5.5 default to medium, others to high);
+      "minimal" has no Anthropic equivalent and is ignored with a warning.
+    - `thinking_budget` (explicit only) is sent as `thinking={"type": "enabled", "budget_tokens": N}` and is
+      ONLY valid on older models: current ones (Fable/Mythos, Opus 4.7+/5.x, Sonnet 5.x, Haiku 5.x) reject
+      `budget_tokens` with a 400, so the constructor raises ValueError instead of failing every call.
     """
 
     provider = "anthropic"
@@ -525,12 +684,22 @@ class AnthropicAdapter:
         self,
         model_id: str = "claude-haiku-4-5",
         api_key: str | None = None,
-        max_tokens: int = 4096,
+        max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        thinking_budget: int | None = None,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
+        effort = anthropic_effort(model_id, reasoning_effort=reasoning_effort, thinking_budget=thinking_budget)
         from anthropic import AsyncAnthropic
 
+        _warn_unsupported("anthropic", model_id, temperature=temperature)
         self.model_id = model_id
         self.max_tokens = max_tokens
+        self.thinking_budget = thinking_budget
+        self.effort = effort
+        self.generation_settings = GenerationSettings(
+            max_output_tokens=max_tokens, reasoning_effort=effort, thinking_budget=thinking_budget
+        )
         # api_key=None lets the SDK resolve ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / `ant auth login` profile.
         self._cache_warned = False
         self._client = AsyncAnthropic(api_key=api_key, max_retries=0)  # tenacity owns retries
@@ -558,7 +727,13 @@ class AnthropicAdapter:
                 }
             )
         user_blocks.append({"type": "text", "text": blocks.dynamic_prompt})
+        extra: dict[str, Any] = {}
+        if self.thinking_budget is not None:
+            extra["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
+        if self.effort is not None:
+            extra["output_config"] = {"effort": self.effort}
         return {
+            **extra,
             "model": self.model_id,
             "max_tokens": self.max_tokens,
             "system": [
@@ -600,8 +775,7 @@ class AnthropicAdapter:
                 tool_args = blk.input if isinstance(blk.input, dict) else {}
             elif getattr(blk, "type", None) == "text":
                 text_parts.append(blk.text)
-        if tool_name is None and text_parts:
-            tool_name, tool_args = _extract_fallback_tool_call("\n".join(text_parts))
+        # Native tool calling: a text-only reply is NOT turned into a call (prose mentions are not calls).
 
         u = resp.usage
         stop_reason = getattr(resp, "stop_reason", None)
@@ -632,6 +806,7 @@ class AnthropicAdapter:
             provider=self.provider,
             finish_reason=str(stop_reason) if stop_reason is not None else None,
             truncated=is_truncation_reason(stop_reason),
+            refusal=is_refusal_reason(stop_reason),
         )
 
 
@@ -663,18 +838,13 @@ def _sanitize_gemini_schema(node: Any) -> Any:
 
 
 def _default_gemini_thinking_budget(model_id: str) -> int | None:
-    """Per-model thinking budget that is valid for the model's allowed range.
+    """Default thinking budget: None (the model's own default), like every other provider.
 
-    Gemini 2.5 ranges: Pro 128-32768 (cannot disable), Flash 0-24576 (0 disables),
-    Flash-Lite 512-24576 or 0 (off by default). 256 keeps the historical cap for Pro/Flash; Flash-Lite
-    would reject 256, so it is disabled (0) - its own default. Other models: leave the provider default.
-    Override with GeminiAdapter(thinking_budget=...) or GEMINI_THINKING_BUDGET.
+    The historical 256-token cap on Gemini 2.5 Pro/Flash crippled their reasoning relative to other seats, so
+    it was removed. Set one explicitly with GeminiAdapter(thinking_budget=...), `--thinking-budget` or
+    GEMINI_THINKING_BUDGET (Gemini 2.5 ranges: Pro 128-32768, Flash 0-24576, Flash-Lite 0 or 512-24576).
     """
-    low = model_id.lower()
-    if "gemini-2.5-flash-lite" in low:
-        return 0
-    if "gemini-2.5-flash" in low or "gemini-2.5-pro" in low:
-        return 256
+    del model_id
     return None
 
 
@@ -703,12 +873,14 @@ class GeminiAdapter:
         vertexai: bool = False,
         project: str | None = None,
         location: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 800,
+        temperature: float | None = None,
+        max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         thinking_budget: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         from google import genai
 
+        _warn_unsupported("google", model_id, reasoning_effort=reasoning_effort)
         self.model_id = model_id
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -720,6 +892,9 @@ class GeminiAdapter:
             self.thinking_budget = int(env_budget)
         else:
             self.thinking_budget = _default_gemini_thinking_budget(model_id)
+        self.generation_settings = GenerationSettings(
+            max_output_tokens=max_tokens, temperature=temperature, thinking_budget=self.thinking_budget
+        )
         if vertexai:
             self.provider = "vertex"
             resolved_project = project or os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("GCLOUD_PROJECT")
@@ -754,28 +929,20 @@ class GeminiAdapter:
         ]
         config_kwargs: dict[str, Any] = {
             "system_instruction": blocks.static_system,
-            "temperature": self.temperature,
-            "max_output_tokens": (
-                self.max_tokens
-                if any(v in self.model_id for v in ("1.5", "2.0"))
-                else max(self.max_tokens, GEMINI_THINKING_MIN_OUTPUT_TOKENS)  # 2.5+/3.x think by default
-            ),
+            "max_output_tokens": self.max_tokens,
             "tools": [types.Tool(function_declarations=decls)],
             "tool_config": types.ToolConfig(
                 function_calling_config=types.FunctionCallingConfig(mode="ANY")
             ),
         }
-        # Cap the thinking budget so thoughts never starve function_call output (None = model default)
+        if self.temperature is not None:
+            config_kwargs["temperature"] = self.temperature
+        # Explicit thinking budget only (None = model default)
         if self.thinking_budget is not None and hasattr(types, "ThinkingConfig"):
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=self.thinking_budget)
         config = types.GenerateContentConfig(**config_kwargs)
 
-        @retry(
-            retry=retry_if_exception(_is_retryable_gemini_err),
-            wait=wait_exponential(multiplier=1, min=1, max=20),
-            stop=stop_after_attempt(RETRY_ATTEMPTS),
-            reraise=True,
-        )
+        @_sdk_retry(_is_retryable_gemini_err)
         async def _call() -> Any:
             return await self._client.aio.models.generate_content(
                 model=self.model_id,
@@ -797,9 +964,8 @@ class GeminiAdapter:
             tool_name = fc.name
             tool_args = dict(fc.args) if fc.args else {}
         else:
+            # Native function calling: prose is never synthesised into a call.
             raw_text = str(getattr(resp, "text", "") or "")
-            if raw_text:
-                tool_name, tool_args = _extract_fallback_tool_call(raw_text)
 
         um = getattr(resp, "usage_metadata", None)
         prompt_toks = getattr(um, "prompt_token_count", 0) or 0
@@ -823,6 +989,7 @@ class GeminiAdapter:
             provider=self.provider,
             finish_reason=str(getattr(finish_reason, "name", finish_reason)) if finish_reason is not None else None,
             truncated=is_truncation_reason(finish_reason),
+            refusal=is_refusal_reason(finish_reason),
         )
 
 
@@ -843,6 +1010,7 @@ class OllamaAdapter:
         num_gpu: int | None = None,
         num_thread: int | None = None,
     ) -> None:
+        """Local models keep small, speed-tuned defaults (set by create_adapter); all are recorded in the header."""
         from urllib.parse import urlparse
 
         self.model_id = model_id
@@ -858,6 +1026,7 @@ class OllamaAdapter:
         self.think = think
         self.num_gpu = num_gpu
         self.num_thread = num_thread
+        self.generation_settings = GenerationSettings(max_output_tokens=max_tokens, temperature=temperature)
         self._conn: Any = None
         self._last_prompt_tokens: int = 0
 
@@ -878,6 +1047,9 @@ class OllamaAdapter:
                 )
                 resp = self._conn.getresponse()
                 raw = resp.read().decode("utf-8")
+                if resp.status >= 400 and any(mk in raw.lower() for mk in _MODEL_FAULT_MARKERS):
+                    # The model emitted an unparsable tool call: a model fault, not transport. Never retried here.
+                    raise ModelOutputError(f"Ollama HTTP {resp.status}: {raw[:300]}")
                 if resp.status >= 500:
                     raise ConnectionError(f"Ollama transient HTTP {resp.status}: {raw[:200]}")
                 if resp.status >= 400:
@@ -966,7 +1138,8 @@ class OllamaAdapter:
             else:
                 tool_name = orig_name
                 tool_args = {}
-        elif msg.get("content"):
+        elif msg.get("content") and not is_truncation_reason(data.get("done_reason")):
+            # Models without tool support: strict whole-reply fallback; never on a truncated reply.
             tool_name, tool_args = _extract_fallback_tool_call(str(msg["content"]))
 
         # Ollama reports prompt_eval_count (tokens actually evaluated) but NOT how many were reused from the KV
@@ -1014,6 +1187,7 @@ class MockLLMAdapter:
         self.fault_rate = fault_rate
         self._rng = random.Random(seed)
         self._last_prefix: str = ""
+        self.generation_settings = GenerationSettings()
 
     async def complete(
         self,
@@ -1059,7 +1233,10 @@ class MockLLMAdapter:
             )
 
         action = self._policy.choose_action(state, decision)
-        tool_name, tool_args = _action_to_variant_b_tool(state, decision, action)
+        # Map onto EXACTLY the options shown to the model (their ids depend on the scaffolding mode)
+        tool_name, tool_args = _action_to_variant_b_tool(
+            state, decision, action, closed=list(blocks.closed_options) if blocks.closed_options is not None else None
+        )
         out_tokens = _estimate_tokens(json.dumps(tool_args)) + 12
 
         return LLMResponse(
@@ -1082,8 +1259,13 @@ def _action_to_variant_b_tool(
     state: AuthoritativeState,
     decision: PendingDecision,
     action: Any,
+    closed: list[Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Map an internal ActionCommand from a bot policy to a Variant B static tool call."""
+    """Map an internal ActionCommand from a bot policy to a Variant B static tool call.
+
+    `closed` = the closed options shown in the prompt (PromptBlocks.closed_options); built in "assisted" mode
+    when not given (legacy callers).
+    """
     from tibench.engine.models import (
         ActivateSystemAction,
         CombatDecisionAction,
@@ -1115,7 +1297,8 @@ def _action_to_variant_b_tool(
         "respond_transaction",
         "negotiation_window",
     }
-    closed = build_closed_options(state, decision)
+    if closed is None:
+        closed = build_closed_options(state, decision)
     if closed:
         target_dump = action.model_dump(mode="json")
         for opt in closed:
@@ -1236,15 +1419,14 @@ def _action_to_variant_b_tool(
                 for pl_obj in s.planets:
                     if pl_obj.planet_id in action.exhausted_planets:
                         votes += pl_obj.influence
-        # Outcome without votes is rejected by the harness: map a 0-vote intent to an explicit abstain
+        # Outcome without votes is rejected by the harness: map a 0-vote intent to an abstain (outcome omitted)
         v_args: dict[str, Any] = (
-            {"outcome": action.outcome, "votes": votes} if (action.outcome is not None and votes) else {"outcome": None}
+            {"outcome": action.outcome, "votes": votes} if (action.outcome is not None and votes) else {}
         )
-        if action.play_imperial_rider:
-            v_args["play_imperial_rider"] = action.play_imperial_rider
         return "vote_agenda", v_args
     if isinstance(action, EndNegotiationAction):
-        return "choose_option", {"option_id": closed[-1].option_id if closed else "OPT_0"}
+        end_id = next((o.option_id for o in (closed or []) if isinstance(o.action, EndNegotiationAction)), None)
+        return "choose_option", {"option_id": end_id or (closed[-1].option_id if closed else "OPT_0")}
     if isinstance(action, PassTurnAction):
         return "pass_turn", {}
     if isinstance(action, SendMessageAction):
@@ -1263,20 +1445,130 @@ def _action_to_variant_b_tool(
     return "pass_turn", {}
 
 
-def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
-    """Create an LLMAdapter from a `<provider>:<model>` spec string."""
-    if ":" not in spec:
-        raise ValueError(f"Adapter spec must be '<provider>:<model>', got '{spec}'.")
-    provider, model_id = spec.split(":", 1)
+# ---------------------------------------------------------------------------
+# Zero-reasoning floor baseline: always the first listed option / first legal target
+# ---------------------------------------------------------------------------
+
+FIRST_OPTION_SPEC = "first-option"
+
+
+class FirstOptionAdapter:
+    """Built-in leaderboard floor (`first-option`): goes through the full LLM harness but never reasons.
+
+    Closed decisions: `choose_option(OPT_0)` of exactly the options shown in the prompt. Open decisions:
+    action_turn -> first unexhausted strategy card (technology: first eligible tech id), else the first
+    activatable system (id order), else pass_turn; vote_agenda -> abstain; redistribute_tokens -> a fixed
+    split. Under "assisted" scaffolding OPT_0 is the harness's best-first pick, so the gap between this floor
+    and a model measures what the model adds beyond the scaffolding.
+    """
+
+    provider = "baseline"
+
+    def __init__(self, model_id: str = FIRST_OPTION_SPEC) -> None:
+        self.model_id = model_id
+        self.generation_settings = GenerationSettings()
+
+    async def complete(
+        self,
+        blocks: PromptBlocks,
+        *,
+        state: AuthoritativeState | None = None,
+        decision: PendingDecision | None = None,
+        attempt: int = 1,
+    ) -> LLMResponse:
+        assert state is not None and decision is not None
+        name, args = self._choose(blocks, state, decision)
+        return LLMResponse(
+            tool_name=name,
+            tool_args=args,
+            raw_text="",
+            usage=TokenUsage(input_tokens=0, output_tokens=0),
+            latency_ms=0.0,
+            model_id=self.model_id,
+            provider=self.provider,
+            finish_reason="stop",
+        )
+
+    @staticmethod
+    def _choose(blocks: PromptBlocks, state: AuthoritativeState, decision: PendingDecision) -> tuple[str, dict[str, Any]]:
+        from tibench.engine.legal_domain import compute_legal_domain
+
+        closed = blocks.closed_options
+        if closed:
+            return "choose_option", {"option_id": closed[0].option_id}
+        dom = compute_legal_domain(state, decision)
+        k = decision.kind
+        if k == "action_turn":
+            unex = sorted(dom.get("unexhausted_strategy_cards") or [])
+            if unex:
+                args: dict[str, Any] = {"card_id": unex[0]}
+                if unex[0] == "technology":
+                    techs = sorted(t if isinstance(t, str) else t.get("id", "") for t in dom.get("eligible_techs") or [])
+                    if techs:
+                        args["target"] = techs[0]
+                return "play_strategy_card", args
+            act = sorted(s_["system_id"] for s_ in dom.get("activatable_systems") or [])
+            if act and state.players[decision.player_id].tactic_tokens > 0:
+                return "activate_system", {"system_id": act[0]}
+            return "pass_turn", {}
+        if k == "vote_agenda":
+            return "vote_agenda", {}
+        if k == "redistribute_tokens":
+            tot = int(dom.get("total_tokens", 8))
+            mf = int(dom.get("max_fleet", 16))
+            fleet = min(3, mf, tot)
+            strat = min(2, max(0, tot - fleet))
+            return "redistribute_tokens", {"tactic": max(0, tot - fleet - strat), "fleet": fleet, "strategy": strat}
+        if k == "move_ships":
+            return "move_ships", {"moves": []}
+        if k == "produce_units":
+            return "produce_units", {"builds": []}
+        if k == "commit_ground_forces":
+            return "commit_ground_forces", {"landings": []}
+        return "pass_turn", {}
+
+
+def _gen_kwargs(gen: GenerationSettings, *, default_max: int | None = DEFAULT_MAX_OUTPUT_TOKENS) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    mx = gen.max_output_tokens if gen.max_output_tokens is not None else default_max
+    if mx is not None:
+        out["max_tokens"] = mx
+    if gen.temperature is not None:
+        out["temperature"] = gen.temperature
+    if gen.reasoning_effort is not None:
+        out["reasoning_effort"] = gen.reasoning_effort
+    if gen.thinking_budget is not None:
+        out["thinking_budget"] = gen.thinking_budget
+    return out
+
+
+def create_adapter(spec: str, seed: int = 0, generation: GenerationSettings | None = None) -> LLMAdapter:
+    """Create an LLMAdapter from a `<provider>:<model>` spec string (or the bare `first-option` baseline).
+
+    `generation` sets max output tokens / temperature / reasoning effort / thinking budget explicitly for this
+    seat; unset fields use the equal defaults (DEFAULT_MAX_OUTPUT_TOKENS for API providers, provider defaults
+    otherwise). The effective settings are exposed as `adapter.generation_settings` (match header).
+    """
+    gen = generation or GenerationSettings()
+    s_spec = spec.strip()
+    if s_spec.lower() in (FIRST_OPTION_SPEC, f"baseline:{FIRST_OPTION_SPEC}", f"mock:{FIRST_OPTION_SPEC}"):
+        return FirstOptionAdapter()
+    if ":" not in s_spec:
+        raise ValueError(f"Adapter spec must be '<provider>:<model>' (or '{FIRST_OPTION_SPEC}'), got '{spec}'.")
+    provider, model_id = s_spec.split(":", 1)
     provider = provider.lower().strip()
+    model_id = model_id.strip()
+    if not model_id:
+        raise ValueError(f"Adapter spec '{spec}' has an empty model id.")
 
     if provider == "openai":
-        return OpenAIAdapter(model_id=model_id)
+        return OpenAIAdapter(model_id=model_id, **_gen_kwargs(gen))
     if provider == "openrouter":
         return OpenAIAdapter(
             model_id=model_id,
             base_url="https://openrouter.ai/api/v1",
             provider_name="openrouter",
+            **_gen_kwargs(gen),
         )
     if provider == "ollama":
         # Support optional `/think` or `/nothink` suffix for reasoning models like qwen3:8b
@@ -1306,20 +1598,22 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
             max_toks = 700
         else:
             max_toks = 400
+        _warn_unsupported("ollama", clean_model, reasoning_effort=gen.reasoning_effort, thinking_budget=gen.thinking_budget)
         return OllamaAdapter(
             model_id=clean_model,
             num_ctx=int(os.environ.get("OLLAMA_NUM_CTX", default_ctx)),
-            max_tokens=max_toks,
+            max_tokens=gen.max_output_tokens if gen.max_output_tokens is not None else max_toks,
+            temperature=gen.temperature if gen.temperature is not None else 0.2,
             think=think_mode,
             num_gpu=num_gpu,
             num_thread=num_thread,
         )
     if provider == "anthropic":
-        return AnthropicAdapter(model_id=model_id)
+        return AnthropicAdapter(model_id=model_id, **_gen_kwargs(gen))
     if provider in ("google", "gemini"):
-        return GeminiAdapter(model_id=model_id)
+        return GeminiAdapter(model_id=model_id, **_gen_kwargs(gen))
     if provider == "vertex":
-        return GeminiAdapter(model_id=model_id, vertexai=True)
+        return GeminiAdapter(model_id=model_id, vertexai=True, **_gen_kwargs(gen))
     if provider == "mock":
         from tibench.bots import HeuristicBot, RandomBot
 
@@ -1327,8 +1621,13 @@ def create_adapter(spec: str, seed: int = 0) -> LLMAdapter:
             return MockLLMAdapter(RandomBot(seed=seed), model_id="mock-random", seed=seed)
         if model_id == "faulty":
             return MockLLMAdapter(HeuristicBot(seed=seed), model_id="mock-faulty", fault_rate=0.25, seed=seed)
-        return MockLLMAdapter(HeuristicBot(seed=seed), model_id="mock-heuristic", seed=seed)
+        if model_id == "heuristic":
+            return MockLLMAdapter(HeuristicBot(seed=seed), model_id="mock-heuristic", seed=seed)
+        raise ValueError(
+            f"Unknown mock model '{model_id}'. Expected mock:heuristic, mock:random, mock:faulty or {FIRST_OPTION_SPEC}."
+        )
 
     raise ValueError(
-        f"Unsupported provider '{provider}'. Expected openai, openrouter, ollama, anthropic, google, vertex, or mock."
+        f"Unsupported provider '{provider}'. Expected openai, openrouter, ollama, anthropic, google, vertex, mock, "
+        f"or the '{FIRST_OPTION_SPEC}' baseline."
     )

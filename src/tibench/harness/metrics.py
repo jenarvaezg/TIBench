@@ -12,6 +12,51 @@ from tibench.rules.types import FactionId
 FALLBACK_RATE_WARN_THRESHOLD = 0.20
 
 
+READ_ONLY_AUX_TOOLS: frozenset[str] = frozenset({"inspect_system", "lookup_rule"})
+
+
+def compliance_from_counts(legal_actions: int, illegal_attempts: int) -> float | None:
+    """THE rule_compliance definition (docs/SPEC.md §2, invariante 2), shared by harness and eval.
+
+    rule_compliance = legal / (legal + illegal), where
+    * legal   = model responses whose game action (terminal tool or state-changing aux tool `send_message` /
+      `propose_transaction`, incl. `choose_option`) was accepted by the engine;
+    * illegal = model responses rejected by validation: engine ValidationError, or the harness pre-validation
+      that mirrors it (no tool call, unknown/wrong tool, malformed JSON/schema, invalid option id, exhausted
+      budget, invalid target), incl. adapter-reported unparsable tool calls (`model_error`).
+    NOT samples: successful read-only queries (`inspect_system`, `lookup_rule`), truncated outputs, refusals,
+    infrastructure errors and safe-fallback moves. None when there is no sample.
+    """
+    total = legal_actions + illegal_attempts
+    if total <= 0:
+        return None
+    return legal_actions / total
+
+
+def trace_compliance(rec: dict[str, Any]) -> str | None:
+    """Classify one `llm_trace` record as "legal" / "illegal" / None (not a rule_compliance sample).
+
+    Uses the explicit `compliance` field written by the harness; older logs without it are classified with the
+    same definition from `fallback_used` / `api_error` / `error_class` / `validation_error` / `tool_name`.
+    """
+    if "compliance" in rec:
+        val = rec.get("compliance")
+        return val if val in ("legal", "illegal") else None
+    if rec.get("fallback_used") or rec.get("api_error"):
+        return None
+    verr = rec.get("validation_error")
+    code = verr.get("error") if isinstance(verr, dict) else None
+    if code == "API_ERROR" or rec.get("error_class") in ("infra", "truncation", "refusal"):
+        return None
+    if code in ("OUTPUT_TRUNCATED", "MODEL_REFUSAL"):
+        return None
+    if verr:
+        return "illegal"
+    if rec.get("tool_name") in READ_ONLY_AUX_TOOLS:
+        return None
+    return "legal"
+
+
 def _round_or_none(x: float | None, nd: int) -> float | None:
     return round(x, nd) if x is not None else None
 
@@ -25,7 +70,9 @@ class PlayerHarnessMetrics:
     rank: int = 0
     won: bool = False
     total_decisions: int = 0
-    total_llm_calls: int = 0  # Successful model responses (API errors are NOT counted here)
+    total_llm_calls: int = 0  # Model responses (API errors are NOT counted here); telemetry, not compliance
+    legal_actions: int = 0  # Model game actions accepted by the engine (rule_compliance numerator)
+    refusals: int = 0  # Provider-reported refusals (not illegal, not infra)
     api_errors: int = 0  # Adapter/API exceptions (network, 4xx/5xx, SDK errors); not a rule violation
     aux_calls_used: int = 0
     inspect_calls: int = 0
@@ -33,7 +80,7 @@ class PlayerHarnessMetrics:
     transactions_proposed: int = 0
     transactions_accepted: int = 0
     counter_offers_made: int = 0
-    illegal_attempts: int = 0  # Model responses that failed parsing/validation (model_error class only)
+    illegal_attempts: int = 0  # Model responses rejected by (engine or harness pre-)validation (model_error)
     fallbacks_used: int = 0
     truncated_outputs: int = 0  # truncation class: output hit max tokens (not counted as illegal)
     error_histogram: dict[str, int] = field(default_factory=dict)
@@ -44,6 +91,7 @@ class PlayerHarnessMetrics:
     cost_usd: float = 0.0  # Sum over calls with KNOWN pricing only (see unpriced_calls)
     unpriced_calls: int = 0  # Calls whose model has no known price -> total cost is unknown
     total_latency_ms: float = 0.0
+    scaffolding: str | None = None  # "neutral" | "assisted" for LLM seats, None for local bots
 
     @property
     def total_input_tokens(self) -> int:
@@ -51,10 +99,10 @@ class PlayerHarnessMetrics:
 
     @property
     def rule_compliance(self) -> float | None:
-        """Share of actual model responses that were legal; None when the model never responded."""
-        if self.total_llm_calls == 0:
+        """legal / (legal + illegal) game-action attempts; see `compliance_from_counts`. None for local bots."""
+        if self.provider == "local_bot":
             return None
-        return max(0.0, 1.0 - (self.illegal_attempts / self.total_llm_calls))
+        return compliance_from_counts(self.legal_actions, self.illegal_attempts)
 
     @property
     def api_error_rate(self) -> float | None:
@@ -120,6 +168,7 @@ class PlayerHarnessMetrics:
             "faction": self.faction.value,
             "provider": self.provider,
             "model_id": self.model_id,
+            "scaffolding": self.scaffolding,
             "vp": self.vp,
             "rank": self.rank,
             "won": self.won,
@@ -133,9 +182,11 @@ class PlayerHarnessMetrics:
             "transactions_proposed": self.transactions_proposed,
             "transactions_accepted": self.transactions_accepted,
             "counter_offers_made": self.counter_offers_made,
+            "legal_actions": self.legal_actions,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
             "truncated_outputs": self.truncated_outputs,
+            "refusals": self.refusals,
             "rule_compliance": _round_or_none(self.rule_compliance, 4),
             "fallback_rate": round(self.fallback_rate, 4),
             "valid": self.valid,
@@ -163,6 +214,11 @@ class HarnessMatchReport:
     winner: FactionId
     final_rankings: list[FactionId]
     per_player: dict[FactionId, PlayerHarnessMetrics]
+
+    @property
+    def scaffolding(self) -> str | None:
+        modes = sorted({m.scaffolding for m in self.per_player.values() if m.scaffolding})
+        return modes[0] if len(modes) == 1 else ("mixed" if modes else None)
 
     @property
     def total_llm_calls(self) -> int:
@@ -208,6 +264,7 @@ class HarnessMatchReport:
             "match_id": self.match_id,
             "seed": self.seed,
             "num_players": self.num_players,
+            "scaffolding": self.scaffolding,
             "rounds_played": self.rounds_played,
             "total_decisions": self.total_decisions,
             "total_events": self.total_events,

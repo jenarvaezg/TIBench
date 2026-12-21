@@ -71,6 +71,9 @@ MODEL_PRICING: dict[str, ModelPricing] = {
     "claude-sonnet-4-6": _anthropic(3.00, 15.00),
     "claude-sonnet-4-5": _anthropic(3.00, 15.00),
     "claude-sonnet-4": _anthropic(3.00, 15.00),
+    # Haiku 5.5 has two rate cards: $0.10/$0.50 for prompts <=100K tokens, $0.50/$2.50 above. TI4-Bench prompts
+    # stay well under 100K, so the short-prompt card is used (cache read 0.1x, 5-minute write 1.25x).
+    "claude-haiku-5-5": _anthropic(0.10, 0.50),
     "claude-haiku-4-5": _anthropic(1.00, 5.00),
     # Google Gemini (<=200k-token prompts)
     "gemini-2.0-flash": ModelPricing(0.10, 0.025, 0.10, 0.40),
@@ -84,9 +87,10 @@ MODEL_PRICING: dict[str, ModelPricing] = {
     "mock-heuristic": _ZERO,
     "mock-random": _ZERO,
     "mock-faulty": _ZERO,
+    "first-option": _ZERO,  # built-in zero-reasoning baseline (tibench.harness.adapters.FirstOptionAdapter)
 }
 
-FREE_PROVIDERS = frozenset({"ollama", "local_bot", "mock"})
+FREE_PROVIDERS = frozenset({"ollama", "local_bot", "mock", "baseline"})
 
 # Snapshot suffixes accepted after an exact key: "-20251001" (Anthropic), "@20251001" (Vertex),
 # "-2025-04-14" (OpenAI).

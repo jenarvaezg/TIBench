@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from tibench.engine.combat import (
@@ -15,6 +16,7 @@ from tibench.engine.legal_domain import (
     compute_legal_domain,
     compute_production_domain,
     compute_reachable_sources,
+    landable_planet_ids,
     space_capacity_overflow,
 )
 from tibench.engine.map_gen import count_player_plastic, get_adjacent_systems
@@ -23,6 +25,7 @@ from tibench.engine.models import (
     AuthoritativeState,
     CombatDecisionAction,
     CommitGroundForcesAction,
+    DiscardActionCardsAction,
     EndNegotiationAction,
     HitAssignment,
     Landing,
@@ -481,7 +484,6 @@ def _build_commit_ground_forces_options(
     state: AuthoritativeState, decision: PendingDecision
 ) -> list[ClosedOption]:
     pid = decision.player_id
-    pl = state.players[pid]
     sid = decision.context["system_id"]
     sys = state.systems[sid]
     fl = sys.space_units.get(pid)
@@ -497,12 +499,8 @@ def _build_commit_ground_forces_options(
             )
         ]
 
-    can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
-    landable = [
-        p
-        for p in sys.planets
-        if not (p.planet_id == "mecatol_rex" and not state.custodians_claimed and not can_pay_cust)
-    ]
+    landable_ids = set(landable_planet_ids(state, pid, sid))
+    landable = [p for p in sys.planets if p.planet_id in landable_ids]
     if not landable:
         return [
             ClosedOption(
@@ -815,11 +813,68 @@ def _build_produce_units_options(
 # ---------------------------------------------------------------------------
 
 
+SCAFFOLDING_MODES: tuple[str, ...] = ("neutral", "assisted")
+
+
+def validate_scaffolding(mode: str) -> str:
+    """Normalise/validate a harness scaffolding mode ("neutral" | "assisted")."""
+    m = str(mode).strip().lower()
+    if m not in SCAFFOLDING_MODES:
+        raise ValueError(f"scaffolding must be one of {list(SCAFFOLDING_MODES)}, got {mode!r}")
+    return m
+
+
+# Strategy-flavoured template names / advice tags that only exist in "assisted" labels.
+_TEMPLATE_PREFIX_RE = re.compile(
+    r"^(?:Balanced Fleet|Expansion Wave|Capital Ship|Fast Skirmishers|Ground & Fighter Screen|"
+    r"Garrison Infantry \(Blockaded\)|Light Infantry \(Blockaded\)) on "
+)
+_WARFARE_TEMPLATE_RE = re.compile(
+    r": (?:Expansion Carrier \+ Inf|Dreadnought / Cruiser|Fast Skirmishers|Ground & Fighter Screen|Home Infantry) on "
+)
+_ADVICE_TAG_RE = re.compile(r" \[(?:WARN: [^\]]*|\+color_obj|\+upgrade_obj)\]")
+
+
+def _neutral_label(label: str) -> str:
+    """Strip advice tags / strategy-flavoured template names, keeping every factual detail (ids, costs, units)."""
+    out = _ADVICE_TAG_RE.sub("", label)
+    out = _TEMPLATE_PREFIX_RE.sub("Build on ", out)
+    out = _WARFARE_TEMPLATE_RE.sub(": build on ", out)
+    if out.startswith("Skip movement"):
+        out = "Skip movement (move 0 ships into the active system)"
+    return out
+
+
+def neutralize_options(opts: list[ClosedOption]) -> list[ClosedOption]:
+    """Canonical, non-strategic presentation: the SAME legal option set, sorted by the canonical JSON of each
+    action (stable id order, independent of how good the option is), renumbered, without advice tags."""
+    ordered = sorted(opts, key=lambda o: _canonical_action_key(o.action))
+    return [
+        ClosedOption(option_id=f"OPT_{i}", label=_neutral_label(o.label), action=o.action)
+        for i, o in enumerate(ordered)
+    ]
+
+
 def build_closed_options(
     state: AuthoritativeState,
     decision: PendingDecision,
+    scaffolding: str = "assisted",
 ) -> list[ClosedOption] | None:
-    """Return a guaranteed-legal list of ClosedOptions for closed/hybrid decisions, else None."""
+    """Return a guaranteed-legal list of ClosedOptions for closed/hybrid decisions, else None.
+
+    `scaffolding="assisted"` (library default, legacy): curated best-first order with advice tags.
+    `scaffolding="neutral"` (benchmark default): the same options in canonical order without advice tags.
+    """
+    opts = _build_closed_options_assisted(state, decision)
+    if opts is None or validate_scaffolding(scaffolding) == "assisted":
+        return opts
+    return neutralize_options(opts)
+
+
+def _build_closed_options_assisted(
+    state: AuthoritativeState,
+    decision: PendingDecision,
+) -> list[ClosedOption] | None:
     pid = decision.player_id
     pl = state.players[pid]
     kind = decision.kind
@@ -905,6 +960,16 @@ def build_closed_options(
                                 option_id="direct_hit",
                                 params={"unit_type": ut} if ut != "ship" else {},
                             ),
+                        )
+                    )
+            elif opt_name == "imperial_rider":
+                # LRR 8.22: played after the agenda is revealed; one option per predicted outcome
+                for outc in wctx.get("valid_outcomes") or []:
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Imperial Rider predicting '{outc}' (+1 VP if it wins)",
+                            action=PlayReactiveAction(play=True, option_id="imperial_rider", params={"outcome": outc}),
                         )
                     )
             elif opt_name in ("veto", "quash"):
@@ -1206,6 +1271,17 @@ def build_closed_options(
             )
         return opts
 
+    if kind == "discard_action_cards":
+        # Hand limit: discard one card per decision (repeated while above 7); canonical sorted order.
+        return [
+            ClosedOption(
+                option_id=f"OPT_{i}",
+                label=f"Discard action card '{cid}'",
+                action=DiscardActionCardsAction(card_ids=[cid]),
+            )
+            for i, cid in enumerate(sorted(set(decision.context.get("hand", []))))
+        ]
+
     if kind == "respond_transaction":
         tx = decision.context["transaction"]
         tx_id = tx["transaction_id"]
@@ -1224,18 +1300,24 @@ def build_closed_options(
 
         give_str = _fmt_bundle(tx.get("request") or {})
         get_str = _fmt_bundle(tx.get("offer") or {})
-        return [
+        resp_opts: list[ClosedOption] = []
+        # Never offer an accept the player cannot fulfil (engine computes this privately for the target)
+        if decision.context.get("can_accept", True):
+            resp_opts.append(
+                ClosedOption(
+                    option_id="OPT_0",
+                    label=f"Accept deal from {tx['proposer']} (YOU give {give_str}, YOU receive {get_str})",
+                    action=RespondTransactionAction(transaction_id=tx_id, accept=True),
+                )
+            )
+        resp_opts.append(
             ClosedOption(
-                option_id="OPT_0",
-                label=f"Accept deal from {tx['proposer']} (YOU give {give_str}, YOU receive {get_str})",
-                action=RespondTransactionAction(transaction_id=tx_id, accept=True),
-            ),
-            ClosedOption(
-                option_id="OPT_1",
+                option_id=f"OPT_{len(resp_opts)}",
                 label=f"Decline deal from {tx['proposer']} (keep your {give_str})",
                 action=RespondTransactionAction(transaction_id=tx_id, accept=False),
-            ),
-        ]
+            )
+        )
+        return resp_opts
 
     if kind == "combat_assign_hits":
         return _build_combat_assign_hits_options(state, decision)
@@ -1268,7 +1350,9 @@ def _build_negotiation_window_options(
     opts: list[ClosedOption] = []
     seen: set[str] = set()
 
-    def add_deal(target_str: str, offer: TradeBundle, request: TradeBundle, note: str, label: str) -> None:
+    def add_deal(target_str: str, offer: TradeBundle, request: TradeBundle, note: str | None, label: str) -> None:
+        # Harness-template deals: the note (if any) is shown VERBATIM in the label, so the model never sends a
+        # promise it did not see; note_origin marks it so Deal Reliability does not audit it as the model's own.
         if len(opts) >= 5:
             return
         act = ProposeTransactionAction(
@@ -1276,7 +1360,10 @@ def _build_negotiation_window_options(
             offer=offer,
             request=request,
             non_binding_note=note,
+            note_origin="harness_template",
         )
+        if note:
+            label = f'{label} + non-binding note: "{note}"'
         key = _canonical_action_key(act)
         if key not in seen:
             seen.add(key)
@@ -1292,8 +1379,8 @@ def _build_negotiation_window_options(
                 t_str,
                 TradeBundle(commodities=k),
                 TradeBundle(commodities=k),
-                "Mutual commodity wash and non-aggression truce this round",
-                f"Propose {k}-for-{k} commodity wash with {t_str} (both gain +{k} TG + truce)",
+                None,
+                f"Propose {k}-for-{k} commodity wash with {t_str} (both gain +{k} TG)",
             )
 
     # 2. Sell commodities for TG (or buy commodities with TG)
@@ -1308,7 +1395,7 @@ def _build_negotiation_window_options(
                 t_str,
                 TradeBundle(commodities=k),
                 TradeBundle(trade_goods=ask_tg),
-                "Trade commodities for TG and peace this round",
+                None,
                 f"Propose selling {k} commodities to {t_str} for {ask_tg} TG",
             )
         elif pl.trade_goods >= 1 and t_comm >= 2:
@@ -1318,7 +1405,7 @@ def _build_negotiation_window_options(
                 t_str,
                 TradeBundle(trade_goods=give_tg),
                 TradeBundle(commodities=take_c),
-                "Wash your commodities for TG and truce this round",
+                None,
                 f"Propose giving {give_tg} TG to {t_str} for {take_c} commodities",
             )
 
@@ -1330,7 +1417,7 @@ def _build_negotiation_window_options(
                 note = (
                     f"Vote together on agenda {dom.get('agenda_id')}"
                     if reason == "agenda_debate"
-                    else "Non-aggression truce: will not attack each other this round"
+                    else "Non-aggression truce this round"
                 )
                 lbl = (
                     f"Propose 1-for-1 TG agenda vote pact with {t_str}"

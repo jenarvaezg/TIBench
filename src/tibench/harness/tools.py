@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tibench.engine.models import (
+    MAX_NOTE_CHARS,
     ActionCommand,
     ActivateSystemAction,
     AuthoritativeState,
@@ -77,7 +78,9 @@ class ProposeTransactionArgs(BaseModel):
         default_factory=TradeBundle,
         description="THEY give you (counts >= 0).",
     )
-    non_binding_note: str | None = Field(None, description="Non-binding promise.")
+    non_binding_note: str | None = Field(
+        None, max_length=MAX_NOTE_CHARS, description=f"Non-binding promise (<={MAX_NOTE_CHARS} chars)."
+    )
 
 
 class ChooseOptionArgs(BaseModel):
@@ -96,7 +99,9 @@ class RespondTransactionArgs(BaseModel):
         default=None,
         description="Counter: THEY give (counts >= 0).",
     )
-    non_binding_note: str | None = Field(None, description="Non-binding promise.")
+    non_binding_note: str | None = Field(
+        None, max_length=MAX_NOTE_CHARS, description=f"Non-binding promise (<={MAX_NOTE_CHARS} chars)."
+    )
 
 
 class ActivateSystemArgs(BaseModel):
@@ -188,11 +193,10 @@ class RedistributeTokensArgs(BaseModel):
 
 class VoteAgendaArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    outcome: str | None = Field(None, description="Outcome to vote for; null = abstain.")
+    outcome: str | None = Field(None, description="Outcome to vote for; omit to abstain.")
     votes: int | None = Field(
         None, ge=0, description="REQUIRED (>=1) with an outcome: influence to spend (planets auto-exhausted)."
     )
-    play_imperial_rider: str | None = Field(None, description="Predicted outcome for Imperial Rider (instead of voting).")
 
 
 class PassTurnArgs(BaseModel):
@@ -225,13 +229,14 @@ TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
     "play_component": (PlayComponentArgs, "TERM: Play Sol orbital_drop or a COMPONENT Action Card."),
     "assign_combat_hits": (AssignCombatHitsArgs, "TERM: Assign combat hits via sustain/destroy."),
     "redistribute_tokens": (RedistributeTokensArgs, "TERM: Allocate tactic, fleet (<=max_fleet), strategy tokens."),
-    "vote_agenda": (VoteAgendaArgs, "TERM: Cast votes on active agenda, abstain, or Imperial Rider."),
+    "vote_agenda": (VoteAgendaArgs, "TERM: Cast votes on the active agenda, or abstain (omit outcome)."),
     "pass_turn": (PassTurnArgs, "TERM: Pass Action Phase once all Strategy Cards exhausted."),
 }
 
 ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
     "select_strategy_card": ("choose_option", "inspect_system", "lookup_rule", "send_message"),
     "play_reactive": ("choose_option",),
+    "discard_action_cards": ("choose_option",),
     "resolve_secondary": ("choose_option", "produce_units"),
     "score_objective": ("choose_option",),
     "combat_retreat": ("choose_option",),
@@ -271,7 +276,8 @@ def _resolve_refs(node: Any, defs: dict[str, Any]) -> Any:
             return {**resolved, **_resolve_refs(merged, defs)}
         return resolved
 
-    # Collapse Pydantic `anyOf: [<real_schema>, {"type": "null"}]` into `<real_schema>` for cleaner, shorter multi-provider schemas
+    # Collapse Pydantic `anyOf: [<real_schema>, {"type": "null"}]` into `<real_schema>` for cleaner, shorter
+    # multi-provider schemas (optional fields are simply omitted; prompts never ask for an explicit null).
     if "anyOf" in node and isinstance(node["anyOf"], list):
         non_null = [x for x in node["anyOf"] if not (isinstance(x, dict) and x.get("type") == "null")]
         if len(non_null) == 1:
@@ -286,7 +292,11 @@ def _resolve_refs(node: Any, defs: dict[str, Any]) -> Any:
 
     out: dict[str, Any] = {}
     for k, v in node.items():
-        if k in ("$defs", "title", "additionalProperties", "default", "minimum", "maximum", "minLength", "maxLength"):
+        if k in ("$defs", "title", "default", "minimum", "maximum"):
+            continue
+        # Keep map value schemas (`units: {type: object, additionalProperties: {type: integer}}`); drop the
+        # boolean `additionalProperties: false` of closed models (extra keys are rejected by Pydantic anyway).
+        if k == "additionalProperties" and not isinstance(v, dict):
             continue
         out[k] = _resolve_refs(v, defs)
     return out
@@ -633,6 +643,7 @@ def parse_tool_call(
                 offer=parsed.offer,
                 request=parsed.request,
                 non_binding_note=parsed.non_binding_note,
+                note_origin="model",  # parsed from the model's own tool call (never a harness template)
             ),
             None,
         )
@@ -674,6 +685,7 @@ def parse_tool_call(
                     offer=parsed.offer or TradeBundle(),
                     request=parsed.request or TradeBundle(),
                     non_binding_note=parsed.non_binding_note,
+                    note_origin="model",
                 ),
                 None,
             )
@@ -741,25 +753,24 @@ def parse_tool_call(
             None,
         )
     if isinstance(parsed, VoteAgendaArgs):
-        if parsed.play_imperial_rider is None:
-            if parsed.outcome is not None and not parsed.votes:
-                return None, None, ValidationErrorDetail(
-                    error="INVALID_TOOL_ARGS",
-                    detail=f"Voting for '{parsed.outcome}' requires `votes` >= 1 (influence to spend).",
-                    hint='To abstain call vote_agenda({"outcome": null}).',
-                )
-            if parsed.outcome is None and parsed.votes:
-                return None, None, ValidationErrorDetail(
-                    error="INVALID_TOOL_ARGS",
-                    detail=f"You set votes={parsed.votes} but no `outcome`.",
-                    hint='Set "outcome" to a valid outcome, or abstain with {"outcome": null}.',
-                )
+        # Imperial Rider is no longer played on the vote turn (LRR 8.22): it has its own reactive window.
+        if parsed.outcome is not None and not parsed.votes:
+            return None, None, ValidationErrorDetail(
+                error="INVALID_TOOL_ARGS",
+                detail=f"Voting for '{parsed.outcome}' requires `votes` >= 1 (influence to spend).",
+                hint="To abstain call vote_agenda({}) (omit outcome).",
+            )
+        if parsed.outcome is None and parsed.votes:
+            return None, None, ValidationErrorDetail(
+                error="INVALID_TOOL_ARGS",
+                detail=f"You set votes={parsed.votes} but no `outcome`.",
+                hint='Set "outcome" to a valid outcome, or abstain with vote_agenda({}).',
+            )
         return (
             "terminal",
             VoteAgendaAction(
                 outcome=parsed.outcome,
                 votes=parsed.votes if parsed.outcome is not None else None,
-                play_imperial_rider=parsed.play_imperial_rider,
             ),
             None,
         )
