@@ -62,6 +62,7 @@ class TournamentConfig:
     max_budget_usd: float | None = None
     judge: PromiseJudgeBackend | None = None
     out_dir: Path = field(default_factory=lambda: Path("logs") / "tournament")
+    verbose: bool = False
 
 
 @dataclass
@@ -93,6 +94,7 @@ class ModelTournamentSummary:
     promises_audited: int = 0
     promises_kept: int = 0
     initiative_sum: float = 0.0
+    vp_sources: dict[str, int] = field(default_factory=dict)
     pl_mu: float = 25.0
     pl_sigma: float = 25.0 / 3.0
     pl_ordinal: float = 0.0
@@ -194,6 +196,7 @@ class ModelTournamentSummary:
             "transactions_accepted": self.transactions_accepted,
             "deal_reliability": round(self.deal_reliability, 4) if self.deal_reliability is not None else None,
             "diplomacy_initiative": round(self.avg_diplomacy_initiative, 4),
+            "vp_sources": dict(self.vp_sources),
         }
 
 
@@ -210,6 +213,7 @@ class TournamentReport:
     match_logs: list[str]
     failed_matches: int = 0
     faction_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
+    head_to_head: dict[str, dict[str, dict[str, float | int]]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -223,6 +227,7 @@ class TournamentReport:
             "total_cost_usd": round(self.total_cost_usd, 6),
             "leaderboard": [m.to_dict() for m in self.leaderboard],
             "faction_stats": self.faction_stats,
+            "head_to_head": self.head_to_head,
             "match_logs": self.match_logs,
         }
 
@@ -250,6 +255,25 @@ class TournamentReport:
                 f"| {m.avg_techs_researched:.1f} | {teff} | {m.rule_compliance * 100:.1f}% "
                 f"| {m.cache_hit_rate * 100:.1f}% | ${m.total_cost_usd:.4f} | {rel} |"
             )
+        if self.head_to_head:
+            lines.extend(["", "## Pairwise Head-to-Head (Row beats Column)", ""])
+            model_keys = [m.model_spec for m in self.leaderboard if m.model_spec in self.head_to_head]
+            if model_keys:
+                short = {k: k.split(":")[-1].split("/")[-1][:18] for k in model_keys}
+                lines.append("| Model | " + " | ".join(f"`{short[k]}`" for k in model_keys) + " |")
+                lines.append("|---|" + "|".join("---:" for _ in model_keys) + "|")
+                for a in model_keys:
+                    cells = []
+                    for b in model_keys:
+                        if a == b:
+                            cells.append("—")
+                        else:
+                            rec = self.head_to_head.get(a, {}).get(b)
+                            if rec and rec.get("games", 0) > 0:
+                                cells.append(f"{rec['wins']:.1f}/{rec['games']} ({rec['win_rate'] * 100:.0f}%)")
+                            else:
+                                cells.append("—")
+                    lines.append(f"| `{short[a]}` | " + " | ".join(cells) + " |")
         if self.faction_stats:
             lines.extend(["", "## Per-Faction Balance", "", "| Faction | Games | Wins | Win% | Avg VP |", "|---|---:|---:|---:|---:|"])
             for fid, fs in sorted(self.faction_stats.items()):
@@ -520,6 +544,12 @@ class TournamentRunner:
                 analytics = await asyncio.to_thread(analyze_match, log_path)
                 diplomacy = await asyncio.to_thread(analyze_match_diplomacy, log_path)
                 judge_report = await evaluate_deal_reliability(log_path, cfg.judge)
+                if cfg.verbose:
+                    print(
+                        f"  [MATCH {idx + 1}/{len(schedule)}] {entry.match_id} | winner={analytics.winner} "
+                        f"| R{analytics.rounds_played} | ev={analytics.total_events}",
+                        flush=True,
+                    )
                 return _CompletedMatchRecord(
                     schedule_idx=idx,
                     entry=entry,
@@ -622,6 +652,8 @@ class TournamentRunner:
                     ms.mecatol_rounds_sum += prof.mecatol_control_rounds
                     ms.techs_researched_sum += prof.techs_researched
                     ms.action_cards_played_sum += prof.action_cards_played
+                    for src_k, src_v in prof.vp_sources.items():
+                        ms.vp_sources[src_k] = ms.vp_sources.get(src_k, 0) + src_v
 
                 dm = rec.diplomacy.per_player.get(fid_str)
                 if dm is not None:
@@ -659,6 +691,36 @@ class TournamentRunner:
             }
             for fid, (g, w, v) in sorted(faction_accum.items())
         }
+        # Compute pairwise head-to-head dominance matrix across all shared matches (strictly lower rank = 1, tie = 0.5)
+        h2h_raw: dict[str, dict[str, list[float]]] = {}  # a -> b -> [wins, games]
+        for pl_match in all_pl_matches:
+            n_entries = len(pl_match)
+            for i in range(n_entries):
+                ma, ra = pl_match[i]
+                for j in range(n_entries):
+                    if i == j:
+                        continue
+                    mb, rb = pl_match[j]
+                    if ma == mb:
+                        continue
+                    cell = h2h_raw.setdefault(ma, {}).setdefault(mb, [0.0, 0.0])
+                    cell[1] += 1.0
+                    if ra < rb:
+                        cell[0] += 1.0
+                    elif ra == rb:
+                        cell[0] += 0.5
+        head_to_head: dict[str, dict[str, dict[str, float | int]]] = {
+            ma: {
+                mb: {
+                    "wins": round(w, 2),
+                    "games": int(g),
+                    "win_rate": round(w / g, 4) if g > 0 else 0.0,
+                }
+                for mb, (w, g) in sorted(opp.items())
+            }
+            for ma, opp in sorted(h2h_raw.items())
+        }
+
         t_report = TournamentReport(
             num_players=cfg.num_players,
             seeds=list(cfg.seeds),
@@ -671,6 +733,7 @@ class TournamentRunner:
             leaderboard=ordered,
             match_logs=match_logs,
             faction_stats=faction_stats,
+            head_to_head=head_to_head,
         )
 
         (cfg.out_dir / "leaderboard.json").write_text(
