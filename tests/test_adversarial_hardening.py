@@ -375,7 +375,12 @@ async def test_judge_negation_elect_player_bilateral_and_planet_theft(tmp_path: 
         raise RuntimeError("simulated outage")
 
     llm_rep = await evaluate_deal_reliability(log_path, LLMDealJudge(broken_llm))
-    assert all(v.fallback_used for v in llm_rep.verdicts)
+    assert [v.verdict for v in llm_rep.verdicts] == [v.verdict for v in rep.verdicts]
+    # Second audit: hard evidence (observed betrayal / vote) is final and never sent to the LLM, so only
+    # the remaining verdicts go through the (failing) LLM and fall back.
+    flags = {(v.seq, v.promiser): v.fallback_used for v in llm_rep.verdicts}
+    assert flags[(4, "xxcha")] is False
+    assert flags[(4, "barony")] is True
 
     # Mecatol control counted ONCE per round (not 2x!)
     analytics = analyze_match(log_path)

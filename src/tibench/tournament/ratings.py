@@ -1,4 +1,4 @@
-"""Zero-dependency Plackett-Luce (Weng-Lin / OpenSkill) multiplayer rating model for 4-6 player TI4-Bench."""
+"""Zero-dependency Plackett-Luce ratings: Weng-Lin online updater + exact-MAP batch fit for TI4-Bench."""
 
 from __future__ import annotations
 
@@ -148,18 +148,30 @@ class PlackettLuceModel:
         cls,
         matches: list[list[tuple[str, int]]],
         *,
-        max_iter: int = 80,
-        tol: float = 1e-6,
+        max_iter: int = 100,
+        tol: float = 1e-10,
         prior_strength: float = 0.05,
         mu_center: float = 25.0,
         scale: float = 4.0,
     ) -> dict[str, PlayerRating]:
-        """Order-invariant Batch Plackett-Luce MLE via Hunter (2004) MM algorithm with weak prior regularization.
+        """Order-invariant batch Plackett-Luce fit: exact MAP + constrained Laplace uncertainty.
 
-        Unlike sequential online updates, `fit_batch` yields 100% identical ratings regardless of match
-        ordering and computes Fisher-information standard errors (`sigma`) for every model.
+        Model: log-strengths ``theta_m`` with stage-wise Plackett-Luce likelihood (tied finishers share a
+        stage, each credited ``1/|tie|``) and an independent Gaussian prior ``theta_m ~ N(0, 1/prior_strength)``.
+        The log-posterior is strictly concave, so damped Newton converges to the unique MAP. Because the
+        likelihood is shift-invariant, the MAP is automatically mean-zero (sum of the prior gradient must
+        cancel the likelihood gradient, whose components sum to 0).
+
+        ``sigma`` is the Laplace standard error of the *centered* strength ``theta_m - mean(theta)``:
+        ``sqrt([C H^-1 C]_mm)`` with ``H`` the full negative Hessian (likelihood Fisher information with all
+        off-diagonal covariance terms + prior precision) and ``C = I - 11^T/k`` the sum-to-zero projector.
+        It is *not* capped; with little data it reverts towards the prior SD ``scale / sqrt(prior_strength)``.
+
+        Reported scale: ``mu = mu_center + scale * theta`` and ``sigma = scale * se``. This is a log-strength
+        scale chosen to look familiar; it is NOT the OpenSkill/TrueSkill (mu=25, sigma=25/3) scale and the
+        numbers are not comparable with OpenSkill ratings. Models that only appear in self-play matches carry
+        no signal and get the unrated default ``(mu_center, 25/3)``.
         """
-        # Collect unique models and filter out pure self-play mirror matches
         filtered: list[list[tuple[str, int]]] = []
         match_counts: dict[str, int] = {}
         all_models: set[str] = set()
@@ -169,82 +181,120 @@ class PlackettLuceModel:
             for mid, _ in m:
                 match_counts[mid] = match_counts.get(mid, 0) + 1
             if len(uniq) >= 2:
-                filtered.append(sorted(m, key=lambda x: x[1]))
+                filtered.append(sorted(m, key=lambda x: (x[1], x[0])))
 
         if not all_models:
             return {}
 
         active_models = sorted({mid for m in filtered for mid, _ in m})
-        inactive_models = sorted(all_models - set(active_models))
         out: dict[str, PlayerRating] = {}
-        for m in inactive_models:
-            out[m] = PlayerRating(
-                model_id=m,
-                mu=mu_center,
-                sigma=25.0 / 3.0,
-                matches=match_counts.get(m, 0),
-            )
+        for m in sorted(all_models - set(active_models)):
+            out[m] = PlayerRating(model_id=m, mu=mu_center, sigma=25.0 / 3.0, matches=match_counts.get(m, 0))
         if not active_models:
             return out
 
-        # Positive strength parameters gamma_i (centered around 1.0) ONLY over active models
-        gamma: dict[str, float] = {m: 1.0 for m in active_models}
-
-        for _ in range(max_iter):
-            wins_num: dict[str, float] = {m: prior_strength for m in active_models}
-            denom_acc: dict[str, float] = {m: prior_strength for m in active_models}
-
-            for m in filtered:
-                ranks_ordered = sorted({r for _, r in m})
-                for rk in ranks_ordered[:-1]:
-                    at_rk = [mid for mid, r in m if r == rk]
-                    remaining = [mid for mid, r in m if r >= rk]
-                    rem_sum = sum(gamma[x] for x in remaining)
-                    if rem_sum <= 1e-12:
-                        continue
-                    for w in at_rk:
-                        wins_num[w] += 1.0 / len(at_rk)
-                    for p in remaining:
-                        denom_acc[p] += 1.0 / rem_sum
-
-            max_diff = 0.0
-            new_gamma: dict[str, float] = {}
-            for m in active_models:
-                new_gamma[m] = wins_num[m] / max(denom_acc[m], 1e-12)
-            mean_log = sum(math.log(max(g, 1e-12)) for g in new_gamma.values()) / len(active_models)
-            norm = math.exp(mean_log)
-            for m in active_models:
-                val = new_gamma[m] / norm
-                max_diff = max(max_diff, abs(val - gamma[m]))
-                gamma[m] = val
-            if max_diff < tol:
-                break
-
-        # Compute diagonal Fisher information on log-strengths theta_m = log(gamma_m),
-        # aggregating total weight per UNIQUE model so duplicate seats cannot inflate Fisher info!
-        fisher: dict[str, float] = {m: prior_strength for m in active_models}
+        k = len(active_models)
+        idx = {m: i for i, m in enumerate(active_models)}
+        lam = max(float(prior_strength), 1e-9)
+        # Pre-compile stages: (winner credits per model index, multiplicity of each model in the risk set)
+        stages: list[tuple[dict[int, float], dict[int, int]]] = []
         for m in filtered:
             ranks_ordered = sorted({r for _, r in m})
             for rk in ranks_ordered[:-1]:
-                remaining = [mid for mid, r in m if r >= rk]
-                rem_sum = sum(gamma[x] for x in remaining)
-                if rem_sum <= 1e-12:
-                    continue
-                weight_by_model: dict[str, float] = {}
-                for p in remaining:
-                    weight_by_model[p] = weight_by_model.get(p, 0.0) + gamma[p]
-                # If only 1 unique model remains, Fisher info is strictly 0 (prob_m = 1 -> 1*(1-1)=0)
-                for mid, w_m in weight_by_model.items():
-                    prob_m = w_m / rem_sum
-                    fisher[mid] += prob_m * (1.0 - prob_m)
+                at_rk = [mid for mid, r in m if r == rk]
+                credit: dict[int, float] = {}
+                for w in at_rk:
+                    credit[idx[w]] = credit.get(idx[w], 0.0) + 1.0 / len(at_rk)
+                mult: dict[int, int] = {}
+                for mid, r in m:
+                    if r >= rk:
+                        mult[idx[mid]] = mult.get(idx[mid], 0) + 1
+                stages.append((credit, mult))
 
+        def _logpost_grad_hess(theta: list[float]) -> tuple[float, list[float], list[list[float]]]:
+            lp = -0.5 * lam * sum(t * t for t in theta)
+            g = [-lam * t for t in theta]
+            h = [[0.0] * k for _ in range(k)]  # negative Hessian
+            for i in range(k):
+                h[i][i] = lam
+            for credit, mult in stages:
+                mx = max(theta[j] for j in mult)
+                w = {j: c * math.exp(theta[j] - mx) for j, c in mult.items()}
+                s = sum(w.values())
+                lp += sum(c * theta[j] for j, c in credit.items()) - (mx + math.log(s))
+                p = {j: wj / s for j, wj in w.items()}
+                for j, c in credit.items():
+                    g[j] += c
+                for j, pj in p.items():
+                    g[j] -= pj
+                    h[j][j] += pj
+                    for jj, pjj in p.items():
+                        h[j][jj] -= pj * pjj
+            return lp, g, h
+
+        theta = [0.0] * k
+        lp, g, h = _logpost_grad_hess(theta)
+        for _ in range(max_iter):
+            step = _solve_spd(h, g)
+            t = 1.0
+            while True:
+                cand = [theta[i] + t * step[i] for i in range(k)]
+                lp_c, g_c, h_c = _logpost_grad_hess(cand)
+                if lp_c >= lp - 1e-12 or t < 1e-8:
+                    break
+                t *= 0.5
+            moved = max(abs(cand[i] - theta[i]) for i in range(k))
+            theta, lp, g, h = cand, lp_c, g_c, h_c
+            if moved < tol:
+                break
+
+        cov = _inverse_spd(h)
+        # Covariance of centered contrasts: C cov C with C = I - 11^T/k
+        row_mean = [sum(cov[i]) / k for i in range(k)]
+        tot_mean = sum(row_mean) / k
+        mean_theta = sum(theta) / k  # ~0 at the exact MAP; removed explicitly for numerical hygiene
         for m in active_models:
-            theta = math.log(max(gamma[m], 1e-12))
-            se_theta = 1.0 / math.sqrt(max(fisher[m], 1e-6))
+            i = idx[m]
+            var_c = cov[i][i] - 2.0 * row_mean[i] + tot_mean
             out[m] = PlayerRating(
                 model_id=m,
-                mu=mu_center + scale * theta,
-                sigma=min(25.0 / 3.0, scale * se_theta),
+                mu=mu_center + scale * (theta[i] - mean_theta),
+                sigma=scale * math.sqrt(max(var_c, 0.0)),
                 matches=match_counts.get(m, 0),
             )
         return out
+
+
+def _cholesky(a: list[list[float]]) -> list[list[float]]:
+    n = len(a)
+    low = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            s = a[i][j] - sum(low[i][t] * low[j][t] for t in range(j))
+            if i == j:
+                low[i][j] = math.sqrt(max(s, 1e-300))
+            else:
+                low[i][j] = s / low[j][j]
+    return low
+
+
+def _chol_solve(low: list[list[float]], b: list[float]) -> list[float]:
+    n = len(low)
+    y = [0.0] * n
+    for i in range(n):
+        y[i] = (b[i] - sum(low[i][t] * y[t] for t in range(i))) / low[i][i]
+    x = [0.0] * n
+    for i in reversed(range(n)):
+        x[i] = (y[i] - sum(low[t][i] * x[t] for t in range(i + 1, n))) / low[i][i]
+    return x
+
+
+def _solve_spd(a: list[list[float]], b: list[float]) -> list[float]:
+    return _chol_solve(_cholesky(a), b)
+
+
+def _inverse_spd(a: list[list[float]]) -> list[list[float]]:
+    low = _cholesky(a)
+    n = len(a)
+    cols = [_chol_solve(low, [1.0 if r == c else 0.0 for r in range(n)]) for c in range(n)]
+    return [[cols[c][r] for c in range(n)] for r in range(n)]

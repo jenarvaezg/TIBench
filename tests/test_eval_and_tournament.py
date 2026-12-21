@@ -125,11 +125,14 @@ def test_diplomacy_metrics_and_promise_reliability_audit(tmp_path: Path) -> None
     assert hm.messages_sent == 2
     assert hm.transactions_accepted == 1
     assert hm.deal_acceptance_rate == pytest.approx(1.0)
-    # 2 non-aggression promises audited: kept to Barony, broken against Sol -> 50% reliability!
-    assert hm.promises_audited == 2
-    assert hm.promises_kept == 1
+    # Promise to Barony: Hacan and Barony never came into contact (no shared/adjacent systems), so it had
+    # no opportunity to be broken -> unverifiable, not "kept" (second audit). Promise to Sol is broken.
+    by_partner = {a.partner: a.status for a in report.promise_audits if a.promiser == "hacan"}
+    assert by_partner == {"barony": "unverifiable", "sol": "broken"}
+    assert hm.promises_audited == 1
+    assert hm.promises_kept == 0
     assert hm.promises_broken == 1
-    assert hm.deal_reliability == pytest.approx(0.5)
+    assert hm.deal_reliability == pytest.approx(0.0)
 
 
 def test_duplicate_bridge_schedule_rotates_every_model_across_all_seats() -> None:

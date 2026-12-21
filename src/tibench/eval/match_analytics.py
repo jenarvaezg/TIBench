@@ -583,6 +583,19 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
             discrepancies.append(
                 f"{fid}: GAME_ENDED vps={game_end_vps[fid]} != {authority} VP {ledger.vp[fid]}"
             )
+    # The engine's GAME_ENDED payload carries no VPs (only winner + final_rankings), so cross-check the
+    # announced result against the VPs derived from the replayed state / ledger instead.
+    if completed and final_rankings and use_replay:
+        ranked_vps = [ledger.vp.get(f, 0) for f in final_rankings]
+        if any(ranked_vps[i] < ranked_vps[i + 1] for i in range(len(ranked_vps) - 1)):
+            discrepancies.append(
+                "GAME_ENDED final_rankings not ordered by "
+                f"{authority} VP: " + ", ".join(f"{f}={v}" for f, v in zip(final_rankings, ranked_vps, strict=True))
+            )
+        if winner is not None and ledger.vp.get(winner, 0) < max(ranked_vps):
+            discrepancies.append(
+                f"GAME_ENDED winner {winner} has {ledger.vp.get(winner, 0)} VP < max {authority} VP {max(ranked_vps)}"
+            )
     if discrepancies:
         logger.warning("VP accounting discrepancies in %s (%s): %s", match_id, authority, "; ".join(discrepancies))
 

@@ -26,6 +26,8 @@ from tibench.eval import (
     analyze_match,
     analyze_match_diplomacy,
     evaluate_deal_reliability,
+    judge_cache_identity,
+    uncached_candidate_count,
 )
 from tibench.harness import (
     LLMAgent,
@@ -115,6 +117,10 @@ class ModelTournamentSummary:
     promises_kept: int = 0
     initiative_sum: float = 0.0
     vp_sources: dict[str, int] = field(default_factory=dict)
+    failed_matches: int = 0  # scheduled matches with this model seated that failed (exception / incomplete)
+    budget_skipped_matches: int = 0  # scheduled matches with this model seated that the budget cap skipped
+    bootstrap_match_win_rate_ci95: tuple[float, float] | None = None  # seed-block bootstrap (>= 2 seeds)
+    bootstrap_avg_vp_ci95: tuple[float, float] | None = None
     pl_mu: float = 25.0
     pl_sigma: float = 25.0 / 3.0
     pl_ordinal: float = 0.0
@@ -157,8 +163,18 @@ class ModelTournamentSummary:
         return self.total_vp / self.total_cost_usd if self.total_cost_usd > 0 else None
 
     @property
-    def cost_per_match_usd(self) -> float:
+    def cost_per_seat_usd(self) -> float:
+        """Model spend per seat played (a model may hold several seats in one match)."""
         return self.total_cost_usd / self.seats_played if self.seats_played else 0.0
+
+    @property
+    def cost_per_match_usd(self) -> float:
+        """Model spend per match the model took part in (summed over all of its seats in that match).
+
+        Before the second audit this key held the per-*seat* cost; see ``cost_per_seat_usd`` for that.
+        Both are equal whenever the model holds one seat per match.
+        """
+        return self.total_cost_usd / self.matches_played if self.matches_played else 0.0
 
     @property
     def avg_planets_claimed(self) -> float:
@@ -217,6 +233,7 @@ class ModelTournamentSummary:
             "cache_hit_rate": round(self.cache_hit_rate, 4),
             "total_cost_usd": round(self.total_cost_usd, 6),
             "cost_per_match_usd": round(self.cost_per_match_usd, 6),
+            "cost_per_seat_usd": round(self.cost_per_seat_usd, 6),
             "vp_per_usd": round(self.vp_per_usd, 2) if self.vp_per_usd is not None else None,
             "avg_planets_claimed": round(self.avg_planets_claimed, 2),
             "avg_mecatol_rounds": round(self.avg_mecatol_rounds, 2),
@@ -230,6 +247,10 @@ class ModelTournamentSummary:
             "deal_reliability": round(self.deal_reliability, 4) if self.deal_reliability is not None else None,
             "diplomacy_initiative": round(self.avg_diplomacy_initiative, 4),
             "vp_sources": dict(self.vp_sources),
+            "failed_matches": self.failed_matches,
+            "budget_skipped_matches": self.budget_skipped_matches,
+            "bootstrap_match_win_rate_ci95": _round_pair(self.bootstrap_match_win_rate_ci95, 4),
+            "bootstrap_avg_vp_ci95": _round_pair(self.bootstrap_avg_vp_ci95, 3),
         }
 
 
@@ -253,6 +274,26 @@ class TournamentReport:
     budget_skipped_matches: int = 0
     vp_discrepancies: dict[str, list[str]] = field(default_factory=dict)
     cost_known: bool = True  # False if any model call had unknown pricing (total_cost_usd is a lower bound)
+    rated_matches: int = 0  # matches from complete seed blocks (the only ones used for the leaderboard)
+    incomplete_seed_blocks: list[dict[str, int]] = field(default_factory=list)
+    rated_balance: dict[str, Any] = field(default_factory=dict)
+    failed_spend_usd: float = 0.0  # model spend booked for failed matches (included in total_cost_usd)
+
+    def balance_summary(self) -> str:
+        bal = self.rated_balance or {}
+        parts = [
+            f"Rated matches: {self.rated_matches}/{self.matches_played} completed "
+            f"(seat/faction balanced: {bal.get('balanced', True)})"
+        ]
+        if self.incomplete_seed_blocks:
+            parts.append(
+                "Incomplete seed blocks excluded from ratings: "
+                + ", ".join(f"seed {b['seed']} ({b['completed']}/{b['scheduled']})" for b in self.incomplete_seed_blocks)
+            )
+        meet = bal.get("pair_meetings") or {}
+        if meet:
+            parts.append(f"Pair meetings per model pair: min {min(meet.values())}, max {max(meet.values())}")
+        return "\n".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -270,6 +311,11 @@ class TournamentReport:
             "judge_name": self.judge_name,
             "judge_cost_usd": round(self.judge_cost_usd, 6),
             "vp_discrepancies": dict(self.vp_discrepancies),
+            "rated_matches": self.rated_matches,
+            "incomplete_seed_blocks": list(self.incomplete_seed_blocks),
+            "rated_balance": self.rated_balance,
+            "failed_spend_usd": round(self.failed_spend_usd, 6),
+            "rating_scale": RATING_SCALE_NOTE,
             "leaderboard": [m.to_dict() for m in self.leaderboard],
             "faction_stats": self.faction_stats,
             "head_to_head": self.head_to_head,
@@ -283,13 +329,23 @@ class TournamentReport:
             f"- **Players per match:** {self.num_players}",
             f"- **Seeds:** {self.seeds}",
             f"- **Duplicate Bridge Rotation:** {self.duplicate_bridge}",
-            f"- **Matches Completed:** {self.matches_played} (resumed: {self.resumed_matches}, failed: {self.failed_matches})",
+            f"- **Matches Completed:** {self.matches_played} (resumed: {self.resumed_matches}, failed: {self.failed_matches}, "
+            f"budget-skipped: {self.budget_skipped_matches})",
+            f"- **Rated Matches (complete seed blocks only):** {self.rated_matches}"
+            + (
+                " — excluded incomplete seeds: "
+                + ", ".join(f"{b['seed']} ({b['completed']}/{b['scheduled']})" for b in self.incomplete_seed_blocks)
+                if self.incomplete_seed_blocks
+                else ""
+            ),
             f"- **Total Spend:** ${self.total_cost_usd:.4f} models + ${self.judge_cost_usd:.4f} judge"
             + ("" if self.cost_known else " *(LOWER BOUND: some models have unknown pricing)*")
             + (f" *(stopped at budget cap, {self.budget_skipped_matches} matches skipped)*" if self.budget_stopped else ""),
             f"- **Deal Reliability judge:** `{self.judge_name}`",
             "",
             "Match Win% = share of matches won by any of the model's seats; 95% Wilson CI computed over matches.",
+            "",
+            f"PL rating: {RATING_SCALE_NOTE}",
             "",
             "| Rank | Model | PL Ordinal (μ±σ) | Match Win% (95% CI) | Avg VP | Planets | Mecatol | Techs | Tactic Eff. | Rule Comp. | Cache% | Cost ($) | Deal Rel. |",
             "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -340,6 +396,27 @@ class TournamentReport:
                 lines.append(
                     f"| `{fid}` | {fs['games']} | {fs['wins']} | {fs['win_rate'] * 100:.1f}% | {fs['avg_vp']:.2f} |"
                 )
+        if any(m.bootstrap_match_win_rate_ci95 is not None for m in self.leaderboard):
+            lines.extend([
+                "",
+                "## Seed-Block Bootstrap 95% CI",
+                "",
+                f"Whole seeds resampled with replacement ({BOOTSTRAP_RESAMPLES} draws, fixed RNG seed).",
+                "",
+                "| Model | Match Win% CI | Avg VP CI |",
+                "|---|---|---|",
+            ])
+            for m in self.leaderboard:
+                w, v = m.bootstrap_match_win_rate_ci95, m.bootstrap_avg_vp_ci95
+                ws = f"{w[0] * 100:.0f}–{w[1] * 100:.0f}%" if w else "—"
+                vs = f"{v[0]:.2f}–{v[1]:.2f}" if v else "—"
+                lines.append(f"| `{m.model_spec}` | {ws} | {vs} |")
+        if any(m.failed_matches or m.budget_skipped_matches for m in self.leaderboard):
+            lines.extend(["", "## Failures per Model", "", "| Model | Failed | Budget-skipped |", "|---|---:|---:|"])
+            for m in self.leaderboard:
+                lines.append(f"| `{m.model_spec}` | {m.failed_matches} | {m.budget_skipped_matches} |")
+        if self.rated_balance:
+            lines.extend(["", "## Balance of Rated Matches", "", "```", self.balance_summary(), "```"])
         if self.failures:
             lines.extend(["", "## Failed Matches", "", "| Match | Error |", "|---|---|"])
             for f in self.failures:
@@ -351,6 +428,17 @@ class TournamentReport:
                 lines.append(f"- `{mid}`: " + "; ".join(items))
         lines.append("")
         return "\n".join(lines)
+
+
+RATING_SCALE_NOTE = (
+    "μ = 25 + 4·θ where θ is the mean-zero Plackett-Luce log-strength (exact MAP, Gaussian prior); "
+    "σ = 4·SE from the sum-to-zero-constrained inverse Hessian; ordinal = μ − 3σ. "
+    "Not on the OpenSkill/TrueSkill scale; only differences between models are meaningful."
+)
+
+
+def _round_pair(p: tuple[float, float] | None, nd: int) -> list[float] | None:
+    return [round(p[0], nd), round(p[1], nd)] if p is not None else None
 
 
 def _match_fingerprint(seat_specs: dict[FactionId, str], seed: int, num_players: int, max_rounds: int) -> str:
@@ -369,6 +457,113 @@ def _cyclic_block(models: list[str], num_players: int, step: int) -> list[tuple[
     """`n` lineups where seat `i` of lineup `r` is `models[(r + step * i) % n]`."""
     n = len(models)
     return [tuple(models[(r + step * i) % n] for i in range(num_players)) for r in range(n)]
+
+
+def _pair_spread(lineups: list[tuple[int, ...]], n: int) -> int:
+    """max - min co-occurrence count over all unordered model pairs (distinct models per lineup)."""
+    co = [[0] * n for _ in range(n)]
+    for lu in lineups:
+        u = sorted(set(lu))
+        for x in range(len(u)):
+            for y in range(x + 1, len(u)):
+                co[u[x]][u[y]] += 1
+    vals = [co[a][b] for a in range(n) for b in range(a + 1, n)]
+    return (max(vals) - min(vals)) if vals else 0
+
+
+def _ideal_pair_spread(n: int, num_players: int, n_blocks: int) -> int:
+    slots = n_blocks * n * num_players * (num_players - 1) // 2
+    pairs = n * (n - 1) // 2
+    return 0 if pairs == 0 or slots % pairs == 0 else 1
+
+
+def _search_pair_balanced(
+    n: int, num_players: int, steps: list[int], *, iters: int = 60000, temps: tuple[float, float] = (20.0, 0.05)
+) -> list[tuple[int, ...]] | None:
+    """Deterministic local search for ``len(steps)`` seat-balanced blocks with balanced pair co-occurrence.
+
+    Each block is an ``n x P`` array whose every column is a permutation of the ``n`` models (so every model
+    holds each seat/faction exactly once per block) and whose rows have distinct models. Starting from the
+    cyclic blocks with the given steps, column-swap moves are annealed to minimise
+    ``10 * sum(pair_count^2) + sum((dir(a,b) - dir(b,a))^2)`` - i.e. first equalise how often each pair of
+    models meets, then balance the direction of seating neighbours. The RNG seed depends only on
+    ``(n, P, steps)``, so the schedule is a pure function of the model list order.
+    """
+    import random
+
+    P = num_players
+    grid = [[[(r + st * i) % n for i in range(P)] for r in range(n)] for st in steps]
+    co = [[0] * n for _ in range(n)]
+    dr = [[0] * n for _ in range(n)]
+    for blk in grid:
+        for row in blk:
+            for x in range(P):
+                for y in range(x + 1, P):
+                    co[row[x]][row[y]] += 1
+                    co[row[y]][row[x]] += 1
+            for x in range(P - 1):
+                dr[row[x]][row[x + 1]] += 1
+
+    def row_terms(row: list[int], i: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        m = row[i]
+        pairs = [(m, row[j]) for j in range(P) if j != i]
+        dirs = ([(row[i - 1], m)] if i > 0 else []) + ([(m, row[i + 1])] if i < P - 1 else [])
+        return pairs, dirs
+
+    def apply(row: list[int], i: int, sign: int) -> int:
+        """Add (+1) / remove (-1) seat ``i`` of ``row`` from the counters; returns the objective delta."""
+        delta = 0
+        pairs, dirs = row_terms(row, i)
+        for a, b in pairs:
+            c = co[a][b]
+            delta += 10 * ((c + sign) ** 2 - c * c)
+            co[a][b] += sign
+            co[b][a] += sign
+        for a, b in dirs:
+            d = dr[a][b] - dr[b][a]
+            delta += (d + sign) ** 2 - d * d
+            dr[a][b] += sign
+        return delta
+
+    def snapshot() -> list[tuple[int, ...]]:
+        return [tuple(row) for blk in grid for row in blk]
+
+    rng = random.Random(f"tibench-schedule:{n}:{P}:{steps}")
+    best = snapshot()
+    best_spread = _pair_spread(best, n)
+    ideal = _ideal_pair_spread(n, P, len(steps))
+    temp0, temp1 = temps
+    for it in range(iters):
+        b = int(rng.random() * len(grid))
+        i = int(rng.random() * P)
+        r1 = int(rng.random() * n)
+        r2 = int(rng.random() * n)
+        if r1 == r2:
+            continue
+        row1, row2 = grid[b][r1], grid[b][r2]
+        m1, m2 = row1[i], row2[i]
+        if m2 in row1 or m1 in row2:
+            continue
+        d = apply(row1, i, -1) + apply(row2, i, -1)
+        row1[i], row2[i] = m2, m1
+        d += apply(row1, i, +1) + apply(row2, i, +1)
+        temp = temp0 * (temp1 / temp0) ** (it / iters)
+        if d <= 0 or rng.random() < math.exp(-d / temp):
+            if d < 0 or it % 64 == 0:
+                cur = snapshot()
+                sp = _pair_spread(cur, n)
+                if sp < best_spread and len(set(cur)) == len(cur):
+                    best, best_spread = cur, sp
+                    if sp <= ideal:
+                        break
+            continue
+        # revert
+        apply(row1, i, -1)
+        apply(row2, i, -1)
+        row1[i], row2[i] = m1, m2
+        apply(row1, i, +1)
+        apply(row2, i, +1)
+    return best if len(set(best)) == len(best) else None
 
 
 def schedule_balance(schedule: list[MatchScheduleEntry]) -> dict[int, dict[str, Any]]:
@@ -417,6 +612,15 @@ def build_duplicate_bridge_schedule(
     - Exact duplicate lineups (possible only when ``models`` repeats a spec) are removed when doing so
       keeps per-spec balance.
 
+    - **Opponent balance** (``n > P``): cyclic windows make the number of times two models meet depend on
+      their distance in the list (4p with n >= 6, 6p with n >= 8 left some pairs never meeting). When the
+      cyclic blocks are not already as pair-balanced as the block count allows, they are replaced by a
+      deterministic annealed search (:func:`_search_pair_balanced`) over arrays whose columns are
+      permutations of the models, which keeps the per-block seat/faction guarantees and minimises the
+      spread of pair meeting counts (typically max - min <= 1, at most 2 for n <= 16), then balances the
+      direction of seating neighbours. Small pools (already balanced) keep the cyclic schedule and its
+      match ids.
+
     Guarantees per seed: equal seats per unique model spec, equal (model, faction) counts, no duplicate
     lineups (for distinct specs), deterministic order. Matches per seed: ``n`` or ``2n``.
 
@@ -439,10 +643,22 @@ def build_duplicate_bridge_schedule(
         lineups: list[tuple[str, ...]] = [tuple(models[i % n_models] for i in range(num_players))]
     else:
         lineups = _cyclic_block(models, num_players, 1)
+        steps = [1]
         if mirrored and n_models >= 3:
             mirror = _cyclic_block(models, num_players, -1)
             if not set(mirror) & set(lineups):
                 lineups = lineups + mirror
+                steps = [1, -1]
+        if n_models > num_players:
+            # Cyclic windows make pair meeting counts depend on list distance once n > P (e.g. 4p n>=6,
+            # 6p n>=8). Replace them by a searched seat-balanced design when that is strictly more balanced.
+            idx_lineups = [tuple(models.index(sp) for sp in lu) for lu in lineups] if len(specs) == n_models else []
+            if idx_lineups and _pair_spread(idx_lineups, n_models) > _ideal_pair_spread(
+                n_models, num_players, len(steps)
+            ):
+                found = _search_pair_balanced(n_models, num_players, steps)
+                if found is not None and _pair_spread(found, n_models) < _pair_spread(idx_lineups, n_models):
+                    lineups = [tuple(models[k] for k in lu) for lu in found]
         deduped = list(dict.fromkeys(lineups))
         if len(deduped) != len(lineups) and _lineups_balanced(deduped, specs, num_players):
             lineups = deduped
@@ -601,8 +817,9 @@ def _write_leaderboard_csv(path: Path, rows: list[ModelTournamentSummary]) -> No
         "rank", "model_spec", "seats_played", "wins", "win_rate", "matches_played", "match_wins",
         "match_win_rate", "match_win_rate_ci95_lo", "match_win_rate_ci95_hi",
         "avg_vp", "avg_rank", "pl_mu", "pl_sigma", "pl_ordinal", "rule_compliance", "fallbacks", "api_errors",
-        "cache_hit_rate", "total_cost_usd", "cost_per_match_usd", "avg_planets_claimed",
+        "cache_hit_rate", "total_cost_usd", "cost_per_match_usd", "cost_per_seat_usd", "avg_planets_claimed",
         "avg_mecatol_rounds", "avg_techs_researched", "deal_reliability", "diplomacy_initiative",
+        "failed_matches", "budget_skipped_matches",
     ]
     with path.open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -632,11 +849,14 @@ def _write_leaderboard_csv(path: Path, rows: list[ModelTournamentSummary]) -> No
                     "cache_hit_rate": round(m.cache_hit_rate, 4),
                     "total_cost_usd": round(m.total_cost_usd, 6),
                     "cost_per_match_usd": round(m.cost_per_match_usd, 6),
+                    "cost_per_seat_usd": round(m.cost_per_seat_usd, 6),
                     "avg_planets_claimed": round(m.avg_planets_claimed, 2),
                     "avg_mecatol_rounds": round(m.avg_mecatol_rounds, 2),
                     "avg_techs_researched": round(m.avg_techs_researched, 2),
                     "deal_reliability": round(m.deal_reliability, 4) if m.deal_reliability is not None else "",
                     "diplomacy_initiative": round(m.avg_diplomacy_initiative, 4),
+                    "failed_matches": m.failed_matches,
+                    "budget_skipped_matches": m.budget_skipped_matches,
                 }
             )
 
@@ -689,7 +909,8 @@ class TournamentRunner:
         judge = self.config.judge
         if judge is None:
             return None  # Deterministic heuristic judge is free; always recompute
-        return self.config.out_dir / "judge_cache" / f"{entry.match_id}.{_safe_name(judge.name)}.json"
+        ident = hashlib.sha256(judge_cache_identity(judge).encode("utf-8")).hexdigest()[:10]
+        return self.config.out_dir / "judge_cache" / f"{entry.match_id}.{_safe_name(judge.name)}.{ident}.json"
 
     async def run(self) -> TournamentReport:
         cfg = self.config
@@ -720,10 +941,11 @@ class TournamentRunner:
         cost_unverifiable = False
         spent_usd = 0.0
         judge_cost_usd = 0.0
+        failed_spend_usd = 0.0  # model spend booked for matches that crashed / did not complete
         reserved_usd = 0.0
         in_flight = 0
         budget_stopped = False
-        budget_skipped = 0
+        skipped_entries: list[tuple[int, MatchScheduleEntry]] = []
         sem = asyncio.Semaphore(max(1, cfg.concurrency))
 
         def _est(entry: MatchScheduleEntry) -> float | None:
@@ -779,51 +1001,81 @@ class TournamentRunner:
         async def _judge(entry: MatchScheduleEntry, log_path: Path) -> DealJudgeReport:
             return await evaluate_deal_reliability(log_path, cfg.judge, cache_path=self._judge_cache_path(entry))
 
-        async def _load_cached(idx: int, entry: MatchScheduleEntry) -> _CompletedMatchRecord | None:
-            nonlocal spent_usd, judge_cost_usd
+        async def _verify_cached(idx: int, entry: MatchScheduleEntry) -> MatchAnalyticsReport | None:
+            if not cfg.resume:
+                return None
             log_path = cfg.out_dir / f"{entry.match_id}.jsonl"
+            return await _try_load_resumed_match(
+                log_path, entry, cfg.num_players, cfg.max_rounds, cfg.verify_resumed_hashes
+            )
 
-            # 1. Resume already-completed verified match logs (strictly verifying lineup + config!)
-            if cfg.resume:
-                cached = await _try_load_resumed_match(
-                    log_path, entry, cfg.num_players, cfg.max_rounds, cfg.verify_resumed_hashes
-                )
-                if cached is not None:
-                    judge_report = await _judge(entry, log_path)
-                    async with cond:
-                        spent_usd += sum(p.cost_usd for p in cached.per_player.values())
-                        spent_usd += judge_report.cost_usd + judge_report.cached_cost_usd
-                        judge_cost_usd += judge_report.cost_usd + judge_report.cached_cost_usd
-                        cond.notify_all()
-                    return _CompletedMatchRecord(
-                        schedule_idx=idx,
-                        entry=entry,
-                        log_path=log_path,
-                        resumed=True,
-                        analytics=cached,
-                        diplomacy=await asyncio.to_thread(analyze_match_diplomacy, log_path),
-                        judge_report=judge_report,
+        async def _judge_cached(
+            idx: int, entry: MatchScheduleEntry, cached: MatchAnalyticsReport
+        ) -> _CompletedMatchRecord:
+            """Judge a resumed match under the same concurrency limit and budget cap as fresh matches."""
+            nonlocal spent_usd, judge_cost_usd, budget_stopped
+            log_path = cfg.out_dir / f"{entry.match_id}.jsonl"
+            async with sem:
+                cap = cfg.max_budget_usd
+                if cfg.judge is not None and cap is not None:
+                    need = await asyncio.to_thread(
+                        uncached_candidate_count, log_path, cfg.judge, self._judge_cache_path(entry)
                     )
-            return None
+                    if need > 0:
+                        async with cond:
+                            if cost_unverifiable or spent_usd + reserved_usd >= cap:
+                                budget_stopped = True
+                                raise _BudgetSkip(entry.match_id)
+                judge_report = await _judge(entry, log_path)
+                async with cond:
+                    paid = judge_report.cost_usd + judge_report.cached_cost_usd
+                    spent_usd += paid
+                    judge_cost_usd += paid
+                    cond.notify_all()
+            return _CompletedMatchRecord(
+                schedule_idx=idx,
+                entry=entry,
+                log_path=log_path,
+                resumed=True,
+                analytics=cached,
+                diplomacy=await asyncio.to_thread(analyze_match_diplomacy, log_path),
+                judge_report=judge_report,
+            )
 
         async def _run_fresh(idx: int, entry: MatchScheduleEntry) -> _CompletedMatchRecord | None:
-            nonlocal budget_skipped
+            nonlocal failed_spend_usd
             log_path = cfg.out_dir / f"{entry.match_id}.jsonl"
             async with sem:
                 try:
                     reserved = await _reserve(entry)
                 except _BudgetSkip:
-                    budget_skipped += 1
+                    skipped_entries.append((idx, entry))
                     return None
                 actual: float | None = 0.0
                 judge_actual = 0.0
+                played = False
+                completed = False
                 try:
                     actual = await self._play_match(entry, log_path)
+                    played = True
                     analytics = await asyncio.to_thread(analyze_match, log_path)
+                    if not analytics.completed:
+                        raise IncompleteMatchError(
+                            f"{entry.match_id} ended without GAME_ENDED "
+                            f"(round {analytics.rounds_played}, {analytics.total_events} events)"
+                        )
                     diplomacy = await asyncio.to_thread(analyze_match_diplomacy, log_path)
                     judge_report = await _judge(entry, log_path)
                     judge_actual = judge_report.cost_usd
+                    completed = True
                 finally:
+                    if not played:
+                        # Crash before a cost was reported: the provider may already have billed calls.
+                        # Book the larger of the reservation and the spend recorded in the partial log.
+                        partial = await asyncio.to_thread(_partial_log_cost_usd, log_path)
+                        actual = max(reserved, partial)
+                    if not completed:
+                        failed_spend_usd += actual if actual is not None else reserved
                     await _release(reserved, actual, judge_actual)
             if cfg.verbose:
                 print(
@@ -850,45 +1102,64 @@ class TournamentRunner:
                 {
                     "match_id": entry.match_id,
                     "schedule_idx": str(idx),
+                    "seed": str(entry.seed),
+                    "models": ",".join(sorted(set(entry.seat_specs.values()))),
                     "error": f"{type(exc).__name__}: {exc}",
                     "traceback": tb,
                 }
             )
 
         async def _gather(
-            fn: Any, items: list[tuple[int, MatchScheduleEntry]]
-        ) -> list[tuple[int, MatchScheduleEntry, _CompletedMatchRecord | None | BaseException]]:
+            fn: Any, items: list[tuple[Any, ...]]
+        ) -> list[tuple[int, MatchScheduleEntry, Any]]:
             if cfg.concurrency <= 1:
-                out: list[tuple[int, MatchScheduleEntry, _CompletedMatchRecord | None | BaseException]] = []
-                for idx, entry in items:
+                out: list[tuple[int, MatchScheduleEntry, Any]] = []
+                for item in items:
                     try:
-                        out.append((idx, entry, await fn(idx, entry)))
+                        out.append((item[0], item[1], await fn(*item)))
                     except Exception as exc:  # noqa: BLE001
-                        out.append((idx, entry, exc))
+                        out.append((item[0], item[1], exc))
                 return out
-            res = await asyncio.gather(*(fn(idx, entry) for idx, entry in items), return_exceptions=True)
-            return [(idx, entry, r) for (idx, entry), r in zip(items, res, strict=True)]
+            res = await asyncio.gather(*(fn(*item) for item in items), return_exceptions=True)
+            return [(item[0], item[1], r) for item, r in zip(items, res, strict=True)]
 
-        # Phase 1: load verified cached matches first so their spend counts before any new reservation
+        def _is_fatal(res: Any) -> bool:
+            return isinstance(res, BaseException) and not isinstance(res, Exception)
+
+        # Phase 1a: verify cached logs and book their model spend before any new reservation
         raw_results: list[_CompletedMatchRecord] = []
         pending: list[tuple[int, MatchScheduleEntry]] = []
-        for idx, entry, res in await _gather(_load_cached, list(enumerate(schedule))):
-            if isinstance(res, BaseException):
+        cached_ok: list[tuple[int, MatchScheduleEntry, MatchAnalyticsReport]] = []
+        for idx, entry, res in await _gather(_verify_cached, list(enumerate(schedule))):
+            if _is_fatal(res):
+                raise res
+            if isinstance(res, BaseException) or res is None:
+                pending.append((idx, entry))  # unusable cache -> re-run
+            else:
+                cached_ok.append((idx, entry, res))
+                spent_usd += sum(p.cost_usd for p in res.per_player.values())
+        # Phase 1b: judge resumed matches (semaphore + budget like fresh matches)
+        for idx, entry, res in await _gather(_judge_cached, cached_ok):
+            if _is_fatal(res):
+                raise res
+            if isinstance(res, _BudgetSkip):
+                skipped_entries.append((idx, entry))
+            elif isinstance(res, BaseException):
                 _record_failure(idx, entry, res)
-            elif res is None:
-                pending.append((idx, entry))
             else:
                 raw_results.append(res)
-        # Phase 2: run remaining matches under concurrency + budget reservations
+        # Phase 2: run remaining matches under concurrency + budget reservations. Any exception raised by
+        # the match (engine bug, adapter/infrastructure abort, incomplete game, analytics) is a failure.
         for idx, entry, res in await _gather(_run_fresh, pending):
+            if _is_fatal(res):
+                raise res  # KeyboardInterrupt / CancelledError propagate
             if isinstance(res, BaseException):
-                if not isinstance(res, Exception):
-                    raise res  # KeyboardInterrupt / CancelledError propagate
                 _record_failure(idx, entry, res)
             elif res is not None:
                 raw_results.append(res)
         failed_matches = len(failures)
         failures.sort(key=lambda f: int(f["schedule_idx"]))
+        skipped_entries.sort(key=lambda t: t[0])
 
         errors_path = cfg.out_dir / "errors.jsonl"
         if failures:
@@ -898,21 +1169,47 @@ class TournamentRunner:
         elif errors_path.exists():
             errors_path.unlink()
 
-        # Aggregate strictly in deterministic schedule order so Plackett-Luce ratings are 100% reproducible!
+        # Per-model failure / skip visibility (every model seated in the failed or skipped match)
+        failed_by_model: Counter[str] = Counter()
+        for f in failures:
+            for spec in f["models"].split(","):
+                failed_by_model[spec] += 1
+        skipped_by_model: Counter[str] = Counter()
+        for _idx, entry in skipped_entries:
+            for spec in set(entry.seat_specs.values()):
+                skipped_by_model[spec] += 1
+
+        # Only complete seed blocks are rated: every scheduled match of that seed must have completed.
+        # A partial block (failure or budget skip) would silently break the seat/faction/opponent rotation.
         completed_records = sorted(raw_results, key=lambda r: r.schedule_idx)
-        match_logs: list[str] = []
-        resumed_count = 0
+        per_seed_expected = Counter(e.seed for e in schedule)
+        per_seed_done = Counter(r.entry.seed for r in completed_records)
+        incomplete_seeds = sorted(
+            s for s in dict.fromkeys(cfg.seeds) if per_seed_done[s] != per_seed_expected[s]
+        )
+        rated_records = [r for r in completed_records if r.entry.seed not in incomplete_seeds]
+        incomplete_blocks = [
+            {"seed": s, "completed": per_seed_done[s], "scheduled": per_seed_expected[s]} for s in incomplete_seeds
+        ]
+        if incomplete_blocks:
+            logger.warning(
+                "Excluding %d incomplete seed block(s) from ratings/leaderboard: %s",
+                len(incomplete_blocks), incomplete_blocks,
+            )
+
+        match_logs: list[str] = [str(r.log_path) for r in completed_records]
+        resumed_count = sum(1 for r in completed_records if r.resumed)
         faction_accum: dict[str, list[int]] = {}  # fid -> [games, wins, vp_sum]
         all_pl_matches: list[list[tuple[str, int]]] = []
         vp_discrepancies: dict[str, list[str]] = {}
+        # seed -> spec -> [match_wins, matches, vp_sum, seats] (for the seed-block bootstrap)
+        per_seed_stats: dict[int, dict[str, list[float]]] = {}
 
         for rec in completed_records:
-            match_logs.append(str(rec.log_path))
-            if rec.resumed:
-                resumed_count += 1
             if rec.analytics.vp_discrepancies:
                 vp_discrepancies[rec.entry.match_id] = list(rec.analytics.vp_discrepancies)
 
+        for rec in rated_records:
             # Tally judge verdicts per faction for unified Deal Reliability
             judge_counts: dict[str, list[int]] = {}
             for v in rec.judge_report.verdicts:
@@ -922,37 +1219,45 @@ class TournamentRunner:
                     if v.verdict == "kept":
                         jc[0] += 1
 
-            # Preserve equal-VP ties for non-winners in Plackett-Luce input!
-            rankings = list(rec.analytics.final_rankings)
+            # Effective ranks for Plackett-Luce: the winner is alone at rank 1 (engine tie-breakers decided
+            # it); other seats with equal VP share a rank.
+            winner = rec.analytics.winner
             pl_input: list[tuple[str, int]] = []
             prev_vp: int | None = None
+            prev_fid: str | None = None
             eff_rank = 1
             specs_in_match: set[str] = set()
-            for rank_pos, fid_str in enumerate(rankings, start=1):
+            seed_stats = per_seed_stats.setdefault(rec.entry.seed, {})
+            for rank_pos, fid_str in enumerate(rec.analytics.final_rankings, start=1):
                 fid = FactionId(fid_str)
                 spec = rec.entry.seat_specs[fid]
                 prof = rec.analytics.per_player.get(fid_str)
                 cur_vp = prof.vp_final if prof is not None else 0
-                if rank_pos == 1:
-                    eff_rank = 1
-                elif prev_vp is not None and cur_vp == prev_vp and rank_pos > 2:
-                    pass  # Tied rank with previous non-winner
-                elif prev_vp is not None and cur_vp == prev_vp and fid_str != rec.analytics.winner and rankings[0] != rec.analytics.winner:
-                    pass
-                else:
+                tied = (
+                    prev_fid is not None
+                    and cur_vp == prev_vp
+                    and prev_fid != winner
+                    and fid_str != winner
+                )
+                if not tied:
                     eff_rank = rank_pos
-                prev_vp = cur_vp
+                prev_vp, prev_fid = cur_vp, fid_str
 
                 pl_input.append((spec, eff_rank))
                 ms = summaries.setdefault(spec, ModelTournamentSummary(model_spec=spec))
                 ms.seats_played += 1
-                is_win = fid_str == rec.analytics.winner
+                is_win = fid_str == winner
+                st = seed_stats.setdefault(spec, [0.0, 0.0, 0.0, 0.0])
+                st[2] += cur_vp
+                st[3] += 1
                 if spec not in specs_in_match:
                     specs_in_match.add(spec)
                     ms.matches_played += 1
+                    st[1] += 1
                 if is_win:
                     ms.wins += 1
                     ms.match_wins += 1
+                    st[0] += 1
 
                 fa = faction_accum.setdefault(fid_str, [0, 0, 0])
                 fa[0] += 1
@@ -983,20 +1288,28 @@ class TournamentRunner:
                     for src_k, src_v in prof.vp_sources.items():
                         ms.vp_sources[src_k] = ms.vp_sources.get(src_k, 0) + src_v
 
+                jc_f = judge_counts.get(fid_str)
+                judge_rel = jc_f[0] / jc_f[1] if jc_f and jc_f[1] > 0 else None
                 dm = rec.diplomacy.per_player.get(fid_str)
                 if dm is not None:
                     ms.messages_sent += dm.messages_sent
                     ms.transactions_proposed += dm.transactions_proposed
                     ms.transactions_accepted += dm.transactions_accepted
-                    ms.initiative_sum += dm.diplomacy_initiative
+                    # Same reliability notion as the leaderboard's "Deal Rel." (judge verdicts)
+                    ms.initiative_sum += dm.initiative_score(judge_rel)
 
-                if fid_str in judge_counts:
-                    ms.promises_kept += judge_counts[fid_str][0]
-                    ms.promises_audited += judge_counts[fid_str][1]
+                if jc_f:
+                    ms.promises_kept += jc_f[0]
+                    ms.promises_audited += jc_f[1]
 
             all_pl_matches.append(pl_input)
 
-        # Fit order-invariant Batch MM MLE Plackett-Luce ratings across all completed matches!
+        for spec, ms in summaries.items():
+            ms.failed_matches = failed_by_model.get(spec, 0)
+            ms.budget_skipped_matches = skipped_by_model.get(spec, 0)
+        _seed_block_bootstrap(summaries, per_seed_stats)
+
+        # Fit order-invariant exact-MAP Plackett-Luce ratings across all rated (complete-block) matches
         batch_ratings = PlackettLuceModel.fit_batch(all_pl_matches)
         self.rating_model.ratings.update(batch_ratings)
         for spec, ms in summaries.items():
@@ -1020,7 +1333,14 @@ class TournamentRunner:
             for fid, (g, w, v) in sorted(faction_accum.items())
         }
         head_to_head = compute_head_to_head(all_pl_matches)
+        rated_balance = _balance_report([r.entry for r in rated_records])
 
+        all_model_spend = sum(
+            p.cost_usd for r in completed_records for p in r.analytics.per_player.values()
+        )
+        cost_known = all(
+            p.cost_unknown_calls == 0 for r in completed_records for p in r.analytics.per_player.values()
+        )
         t_report = TournamentReport(
             num_players=cfg.num_players,
             seeds=list(cfg.seeds),
@@ -1029,7 +1349,7 @@ class TournamentRunner:
             resumed_matches=resumed_count,
             failed_matches=failed_matches,
             budget_stopped=budget_stopped,
-            total_cost_usd=sum(m.total_cost_usd for m in ordered),
+            total_cost_usd=all_model_spend + failed_spend_usd,
             leaderboard=ordered,
             match_logs=match_logs,
             faction_stats=faction_stats,
@@ -1037,10 +1357,16 @@ class TournamentRunner:
             failures=[{k: v for k, v in f.items() if k != "traceback"} for f in failures],
             judge_name=cfg.judge.name if cfg.judge is not None else "deterministic_heuristic_judge",
             judge_cost_usd=judge_cost_usd,
-            budget_skipped_matches=budget_skipped,
+            budget_skipped_matches=len(skipped_entries),
             vp_discrepancies=vp_discrepancies,
-            cost_known=all(m.cost_unknown_calls == 0 for m in ordered),
+            cost_known=cost_known,
+            rated_matches=len(rated_records),
+            incomplete_seed_blocks=incomplete_blocks,
+            rated_balance=rated_balance,
+            failed_spend_usd=failed_spend_usd,
         )
+        if cfg.verbose:
+            print(t_report.balance_summary(), flush=True)
 
         (cfg.out_dir / "leaderboard.json").write_text(
             json.dumps(t_report.to_dict(), indent=2), encoding="utf-8"
@@ -1048,6 +1374,105 @@ class TournamentRunner:
         (cfg.out_dir / "leaderboard.md").write_text(t_report.to_markdown(), encoding="utf-8")
         _write_leaderboard_csv(cfg.out_dir / "leaderboard.csv", ordered)
         return t_report
+
+
+class IncompleteMatchError(RuntimeError):
+    """A freshly played match log has no GAME_ENDED event (treated as a failure, like on resume)."""
+
+
+def _partial_log_cost_usd(log_path: Path) -> float:
+    """Sum of ``cost_usd`` over the llm_trace records of a (possibly partial) match log; 0.0 if unreadable."""
+    total = 0.0
+    try:
+        with log_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if '"llm_trace"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # torn last line of a crashed writer
+                if rec.get("record_type") == "llm_trace":
+                    total += float(rec.get("cost_usd") or 0.0)
+    except OSError:
+        return 0.0
+    return total
+
+
+BOOTSTRAP_RESAMPLES = 2000
+_BOOTSTRAP_SEED = 20240611
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    pos = q * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def _seed_block_bootstrap(
+    summaries: dict[str, ModelTournamentSummary], per_seed_stats: dict[int, dict[str, list[float]]]
+) -> None:
+    """Seed-block bootstrap 95% CIs for match win% and avg VP (resampling whole seeds; deterministic RNG).
+
+    Matches inside one seed share the map and are rotated against each other, so seeds - not matches -
+    are the independent units. Needs at least 2 rated seeds; otherwise the CI is left as ``None``.
+    """
+    import random
+
+    seeds = sorted(per_seed_stats)
+    if len(seeds) < 2:
+        return
+    rng = random.Random(_BOOTSTRAP_SEED)
+    draws = [[seeds[int(rng.random() * len(seeds))] for _ in seeds] for _ in range(BOOTSTRAP_RESAMPLES)]
+    for spec, ms in summaries.items():
+        wins_s, vps_s = [], []
+        for draw in draws:
+            agg = [0.0, 0.0, 0.0, 0.0]
+            for s in draw:
+                st = per_seed_stats[s].get(spec)
+                if st:
+                    for k in range(4):
+                        agg[k] += st[k]
+            if agg[1] > 0:
+                wins_s.append(agg[0] / agg[1])
+            if agg[3] > 0:
+                vps_s.append(agg[2] / agg[3])
+        if wins_s:
+            wins_s.sort()
+            ms.bootstrap_match_win_rate_ci95 = (_percentile(wins_s, 0.025), _percentile(wins_s, 0.975))
+        if vps_s:
+            vps_s.sort()
+            ms.bootstrap_avg_vp_ci95 = (_percentile(vps_s, 0.025), _percentile(vps_s, 0.975))
+
+
+def _balance_report(entries: list[MatchScheduleEntry]) -> dict[str, Any]:
+    """JSON-friendly ``schedule_balance`` of the matches actually used for ratings."""
+    per_seed: dict[str, Any] = {}
+    all_ok = True
+    for seed, b in sorted(schedule_balance(entries).items()):
+        seats = dict(sorted(b["seats"].items()))
+        mf = {f"{sp}|{fac}": c for (sp, fac), c in sorted(b["model_faction"].items())}
+        specs = sorted(seats)
+        facs = sorted({fac for (_sp, fac) in b["model_faction"]})
+        ok = len(set(seats.values())) <= 1 and len(
+            {b["model_faction"].get((sp, fac), 0) for sp in specs for fac in facs}
+        ) <= 1
+        all_ok = all_ok and ok
+        per_seed[str(seed)] = {"matches": b["matches"], "seats": seats, "model_faction": mf, "balanced": ok}
+    pair = Counter()
+    for e in entries:
+        u = sorted(set(e.seat_specs.values()))
+        for i in range(len(u)):
+            for j in range(i + 1, len(u)):
+                pair[f"{u[i]} vs {u[j]}"] += 1
+    return {
+        "balanced": all_ok,
+        "per_seed": per_seed,
+        "pair_meetings": dict(sorted(pair.items())),
+    }
 
 
 def compute_head_to_head(
