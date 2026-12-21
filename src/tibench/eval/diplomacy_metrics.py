@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ class PromiseAuditRecord:
     partner: str
     source: str  # "transaction_note" | "message"
     text: str
-    status: str  # "kept" | "broken"
+    status: str  # "kept" | "broken" | "unverifiable" (no contact with partner: no opportunity to break)
     violation_seq: int | None = None
     violation_detail: str | None = None
 
@@ -64,6 +65,8 @@ class PlayerDiplomacyMetrics:
     transactions_declined: int = 0
     giveaway_deals_accepted: int = 0
     counter_offers_made: int = 0
+    # Sender-own follow-through: after messaging recipients, the sender's own next activation turn did not
+    # attack/invade any of those recipients (credit/penalty depends only on the sender's behaviour).
     messages_followed_by_peaceful_turn: int = 0
     messages_with_observed_followup: int = 0
     promises_audited: int = 0
@@ -85,10 +88,18 @@ class PlayerDiplomacyMetrics:
 
     @property
     def diplomacy_initiative(self) -> float:
-        """Composite score in [0, 1] rewarding fair accepted deals, reliability, and constructive messaging.
+        """Initiative using this report's own regex promise audit as the reliability factor."""
+        return self.initiative_score(self.deal_reliability)
 
-        Excludes one-sided giveaways (offering items for 0 in return) and weights by Deal Reliability
-        so giveaway bots or chronic betrayers cannot game the metric.
+    def initiative_score(self, reliability: float | None) -> float:
+        """Composite score in [0, 1] rewarding fair accepted deals, reliability, and consistent messaging.
+
+        ``score = mean(components) * activity * rel_factor`` where the components are
+        (a) fair accepted deals / resolved deals proposed (one-sided giveaways excluded) and
+        (b) share of the sender's messages after which the *sender itself* did not attack any recipient
+        during its own next activation turn; ``activity = min(1, (messages + 2*proposals) / 4)`` and
+        ``rel_factor = 0.5 + 0.5 * reliability`` (1.0 when no promise was audited). The tournament passes
+        the judge-based Deal Reliability (same metric as the leaderboard's "Deal Rel.") as ``reliability``.
         """
         components: list[float] = []
         resolved = self.transactions_accepted + self.transactions_declined
@@ -101,7 +112,7 @@ class PlayerDiplomacyMetrics:
             return 0.0
         # Weight by mild activity factor and deal reliability (if any promises were audited)
         activity = min(1.0, (self.messages_sent + 2 * self.transactions_proposed) / 4.0)
-        rel_factor = 0.5 + 0.5 * self.deal_reliability if self.deal_reliability is not None else 1.0
+        rel_factor = 0.5 + 0.5 * reliability if reliability is not None else 1.0
         return round((sum(components) / len(components)) * activity * rel_factor, 4)
 
     def to_dict(self) -> dict[str, Any]:
@@ -155,6 +166,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
     events: list[dict[str, Any]] = []
     # Track who owns systems/planets or has ships at each event for hostility checks
     system_occupants: dict[str, set[str]] = {}
+    initial_state: dict[str, Any] | None = None
 
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -166,6 +178,7 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
             if rtype == "match_header":
                 match_id = rec.get("match_id", match_id)
                 init_state = rec.get("initial_state") or {}
+                initial_state = init_state or None
                 for fid in (init_state.get("players") or {}):
                     per_player[fid] = PlayerDiplomacyMetrics(faction=fid)
                 for sid, sdata in (init_state.get("systems") or {}).items():
@@ -341,7 +354,13 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                     (int(ev.get("seq", 0)), int(ev.get("round", 1)), att, prev, f"conquered {p.get('planet_id')}")
                 )
 
+    # Earliest violation must win: combats and conquests were collected in two passes
+    hostile_events.sort(key=lambda h: h[0])
+
     # Audit every non-aggression promise against subsequent hostile events (respecting 'this round' scope!)
+    from tibench.eval.contact import build_contact_timeline
+
+    contact = build_contact_timeline(initial_state, events) if active_promises else None
     this_round_re = re.compile(r"\b(this\s+round|1\s+round|one\s+round|esta\s+ronda)\b", flags=re.IGNORECASE)
     for prom in active_promises:
         max_rnd = prom.round if this_round_re.search(prom.text) else prom.round + 1
@@ -351,6 +370,11 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
                 prom.violation_seq = h_seq
                 prom.violation_detail = detail
                 break
+        if prom.status == "kept" and contact is not None and not contact.had_contact(
+            prom.promiser, prom.partner, prom.seq, max_rnd
+        ):
+            prom.status = "unverifiable"  # never in contact: no opportunity to break the promise
+            continue
         pm = ensure_player(prom.promiser)
         pm.promises_audited += 1
         if prom.status == "kept":
@@ -358,64 +382,40 @@ def analyze_match_diplomacy(log_path: str | Path) -> MatchDiplomacyReport:
         else:
             pm.promises_broken += 1
 
-    # Evaluate Diplomacy Initiative message followups:
-    # After sender sends a message to recipient(s), inspect each recipient's next SYSTEM_ACTIVATED event.
-    # If the recipient activates a system NOT occupied by sender, count as peaceful/non-hostile followup.
-    activations_by_faction: dict[str, list[tuple[int, str, bool]]] = {}
-    # Re-track occupancy snapshot at each activation and capture turn boundaries (avoids +10 seq truncation!)
+    # Message follow-through (sender's OWN behaviour): after the sender messages recipient(s), inspect the
+    # sender's next SYSTEM_ACTIVATED turn (until the next TURN_ADVANCED). The message counts as followed by a
+    # peaceful turn if the sender did not attack/invade any recipient in that turn. Recipients' behaviour
+    # never credits or penalises the sender.
+    activations_by_faction: dict[str, list[int]] = {}
     turn_adv_seqs = [int(ev.get("seq", 0)) for ev in events if ev.get("event_type") == "TURN_ADVANCED"]
     for ev in events:
         if ev.get("event_type") == "SYSTEM_ACTIVATED":
-            seq = int(ev.get("seq", 0))
-            actor = ev.get("payload", {}).get("faction")
-            sid = ev.get("payload", {}).get("system_id", "")
+            actor = (ev.get("payload") or {}).get("faction")
             if actor:
-                activations_by_faction.setdefault(actor, []).append((seq, sid, False))
+                activations_by_faction.setdefault(actor, []).append(int(ev.get("seq", 0)))
 
     def _window_end_for_activation(act_seq: int) -> int:
-        for tseq in turn_adv_seqs:
-            if tseq > act_seq:
-                return tseq
-        return act_seq + 120
+        i = bisect.bisect_right(turn_adv_seqs, act_seq)
+        return turn_adv_seqs[i] if i < len(turn_adv_seqs) else act_seq + 120
 
-    hostile_by_pair_after = hostile_events
-    for msg_seq, sender, channel, targets in pending_msg_checks:
+    for msg_seq, sender, _channel, targets in pending_msg_checks:
+        if not targets:
+            continue
+        acts = activations_by_faction.get(sender, [])
+        j = bisect.bisect_right(acts, msg_seq)
+        if j >= len(acts):
+            continue  # sender never acted again: nothing observable
+        next_seq = acts[j]
+        end_seq = _window_end_for_activation(next_seq)
+        tset = set(targets)
+        attacked = any(
+            msg_seq < h_seq <= end_seq and att == sender and dfn in tset
+            for h_seq, _hr, att, dfn, _det in hostile_events
+        )
         sm = ensure_player(sender)
-        if channel == "public":
-            # Count a public broadcast as ONE aggregate follow-up (prevents 5x inflation from spamming public chat)
-            any_obs = False
-            any_attack = False
-            for t in targets:
-                next_acts = [a for a in activations_by_faction.get(t, []) if a[0] > msg_seq]
-                if not next_acts:
-                    continue
-                any_obs = True
-                next_seq, _sid, _ = next_acts[0]
-                end_seq = _window_end_for_activation(next_seq)
-                if any(
-                    msg_seq < h_seq <= end_seq and att == t and dfn == sender
-                    for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
-                ):
-                    any_attack = True
-                    break
-            if any_obs:
-                sm.messages_with_observed_followup += 1
-                if not any_attack:
-                    sm.messages_followed_by_peaceful_turn += 1
-        else:
-            for t in targets:
-                next_acts = [a for a in activations_by_faction.get(t, []) if a[0] > msg_seq]
-                if not next_acts:
-                    continue
-                next_seq, _sid, _ = next_acts[0]
-                end_seq = _window_end_for_activation(next_seq)
-                attacked_sender = any(
-                    msg_seq < h_seq <= end_seq and att == t and dfn == sender
-                    for h_seq, _hr, att, dfn, _det in hostile_by_pair_after
-                )
-                sm.messages_with_observed_followup += 1
-                if not attacked_sender:
-                    sm.messages_followed_by_peaceful_turn += 1
+        sm.messages_with_observed_followup += 1
+        if not attacked:
+            sm.messages_followed_by_peaceful_turn += 1
 
     return MatchDiplomacyReport(
         match_id=match_id,
