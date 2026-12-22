@@ -18,6 +18,7 @@ Hardware: RTX 4060 Ti 8 GB (`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8
 
 - Laplace `P(row > col)`: `mock:heuristic` > all 4 LLMs (`P >= 0.95`); `Ministral-8B` & `qwen3-8b-fast` > `Meta-Llama-3.1-8B` (`P = 0.92`) and > `qwen2.5:7b` (`P = 0.87`).
 - In the all-LLM rotation (`r0`, no heuristic bot), `Ministral-8B` (`barony`) won at **10 VP** (`10–7–6–4`, 1,954 events, 6 agendas).
+- **Exact PL tie between `Ministral-8B` and `qwen3-8b-fast` (`24.8±3.3`, ordinal `14.97`):** Not a bug or rounding artifact. Two matches ended with tied non-winners (`r3`: `heuristic` 11 VP > `qwen3 = Llama = qwen2.5` at 2 VP; `r4`: `heuristic` 10 VP > `qwen3` 4 VP > `Ministral = qwen2.5` at 3 VP, alongside `r0`: `Ministral 10 > qwen3 7 > Llama 6 > qwen2.5 4`, `r1`: `heuristic 10 > Ministral 5 > qwen3 4 > Llama 2`, `r2`: `heuristic 11 > qwen2.5 5 > Ministral 4 > Llama 3`). Because bottom-tied groups emit no Plackett-Luce stage, the resulting stage likelihood (3 stage wins each and mirrored risk sets) is exactly invariant under swapping `Ministral ↔ qwen3`, yielding identical MAP μ and Laplace σ to machine precision (`24.7984812377 ± 3.2768689898`).
 
 ## 2. Controlled Scaffolding A/B (`seed=42`, identical 4-LLM `r0` lineup: `neutral` vs `assisted`)
 
