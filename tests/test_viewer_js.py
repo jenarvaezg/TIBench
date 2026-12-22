@@ -341,3 +341,93 @@ def test_event_feed_only_shows_events_up_to_current_frame_descending(tmp_path: P
     body = m.group("body")
     assert "store.getVisibleEvents(currentIdx" in body
     assert "currentIdx +" not in body
+
+
+_ROUND_DISPLAY_JS = """
+const { MatchStore } = await import(process.argv[2]);
+const header = JSON.parse(process.argv[3]);
+header.initial_state.max_rounds = 9;
+header.max_rounds = 9;
+const f0 = Object.keys(header.initial_state.players)[0];
+
+const store = new MatchStore();
+const ev = (seq, round, event_type, payload = {}) => JSON.stringify({
+  record_type: "event",
+  seq,
+  round,
+  phase: "strategy",
+  event_type,
+  actor: f0,
+  payload,
+});
+
+// In-progress match at round 3 (max_rounds = 9): no GAME_ENDED yet.
+store.ingestLines([
+  JSON.stringify(header),
+  ev(1, 2, "PHASE_CHANGED", { round: 2, phase: "strategy" }),
+  ev(2, 3, "PHASE_CHANGED", { round: 3, phase: "strategy" }),
+], true);
+const inProgress = {
+  gameEnded: store.gameEnded,
+  played: store.getPlayedRounds(),
+  r1: store.formatRoundDisplay(1, 9),
+  r3: store.formatRoundDisplay(3, 9),
+};
+
+// Match finishes early in round 6 out of max_rounds=9.
+store.ingestLines([
+  ev(3, 4, "PHASE_CHANGED", { round: 4, phase: "strategy" }),
+  ev(4, 5, "PHASE_CHANGED", { round: 5, phase: "strategy" }),
+  ev(5, 6, "PHASE_CHANGED", { round: 6, phase: "strategy" }),
+  ev(6, 6, "GAME_ENDED", { winner: f0, reason: "vp_threshold_reached" }),
+]);
+const endedEarly = {
+  gameEnded: store.gameEnded,
+  played: store.getPlayedRounds(),
+  rounds: [...store.roundFirstIdx.keys()],
+  r1: store.formatRoundDisplay(1, 9),
+  r6: store.formatRoundDisplay(6, 9),
+};
+
+// Match reaching max_rounds=9.
+const storeFull = new MatchStore();
+const linesFull = [JSON.stringify(header)];
+for (let r = 2; r <= 9; r++) {
+  linesFull.push(ev(r - 1, r, "PHASE_CHANGED", { round: r, phase: "strategy" }));
+}
+linesFull.push(ev(9, 9, "GAME_ENDED", { winner: f0, reason: "max_rounds_reached" }));
+storeFull.ingestLines(linesFull, true);
+const endedFull = {
+  played: storeFull.getPlayedRounds(),
+  r9: storeFull.formatRoundDisplay(9, 9),
+};
+
+console.log(JSON.stringify({ inProgress, endedEarly, endedFull }));
+"""
+
+
+def test_round_display_matches_played_rounds_on_completed_matches(tmp_path: Path) -> None:
+    """Issue #3: Header round denominator matches played rounds once GAME_ENDED, and labels max_rounds while live."""
+    engine = GameEngine.create(match_id="rounds", seed=1, num_players=4, max_rounds=9)
+    log = tmp_path / "h.jsonl"
+    with MatchLogger(log) as logger:
+        logger.write_header(engine.state)
+    header_line = log.read_text(encoding="utf-8").splitlines()[0]
+
+    out = json.loads(
+        _node(_ROUND_DISPLAY_JS, (VIEWER_JS / "state_engine.js").as_uri(), header_line, tmp_path=tmp_path)
+    )
+    assert out["inProgress"]["gameEnded"] is False
+    assert out["inProgress"]["played"] == 3
+    assert out["inProgress"]["r3"]["text"] == "3 / máx. 9"
+
+    assert out["endedEarly"]["gameEnded"] is True
+    assert out["endedEarly"]["played"] == 6
+    assert out["endedEarly"]["rounds"] == [1, 2, 3, 4, 5, 6]
+    assert out["endedEarly"]["r1"]["text"] == "1 / 6"
+    assert out["endedEarly"]["r6"]["text"] == "6 / 6"
+    assert "9" in out["endedEarly"]["r6"]["title"]
+
+    assert out["endedFull"]["played"] == 9
+    assert out["endedFull"]["r9"]["text"] == "9 / 9"
+    assert "límite máx" not in out["endedFull"]["r9"]["title"]

@@ -193,3 +193,15 @@ def test_objectives_and_laws_have_dedicated_right_tab() -> None:
     assert 'id="laws-list"' not in html
     assert "function renderObjectivesTab(" in app_js
     assert "renderObjectivesTab(st);" in app_js
+
+
+def test_header_round_uses_played_rounds_helper() -> None:
+    """Issue #3: Top header round counter uses store.formatRoundDisplay instead of raw state.max_rounds."""
+    viewer = Path(__file__).resolve().parents[1] / "viewer"
+    app_js = (viewer / "js" / "app.js").read_text(encoding="utf-8")
+    state_js = (viewer / "js" / "state_engine.js").read_text(encoding="utf-8")
+
+    assert "store.formatRoundDisplay(state.round, state.max_rounds)" in app_js
+    assert "`${state.round} / ${state.max_rounds}`" not in app_js
+    assert "formatRoundDisplay(" in state_js
+    assert "getPlayedRounds()" in state_js

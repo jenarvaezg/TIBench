@@ -822,6 +822,7 @@ export class MatchStore {
     this.skipped = [];         // first MAX_SKIPPED_DETAILS [{ line, reason }] — surfaced in the UI
     this.schemaVersion = null; // header schema_version ("1.0" = legacy, not verifiable with the current engine)
     this.legacy = false;
+    this.gameEnded = false;
     this.roundFirstIdx = new Map();
     this.messages = [];
     this.seenMessageSeqs = new Set();
@@ -978,6 +979,7 @@ export class MatchStore {
         else if (rec.event_type === "OBJECTIVE_SCORED" || rec.event_type === "CUSTODIANS_CLAIMED") this.markers.vp.push(idx);
         else if (rec.event_type === "DIPLOMACY_MESSAGE_SENT" || rec.event_type === "TRANSACTION_PROPOSED") this.markers.diplo.push(idx);
         else if (rec.event_type === "AGENDA_REVEALED") this.markers.agenda.push(idx);
+        if (rec.event_type === "GAME_ENDED") this.gameEnded = true;
 
         if (!this.roundFirstIdx.has(this.liveState.round)) {
           this.roundFirstIdx.set(this.liveState.round, idx);
@@ -1159,6 +1161,26 @@ export class MatchStore {
     }
     this.stateCache.set(idx, st);
     return st;
+  }
+
+  getPlayedRounds() {
+    if (this.roundFirstIdx.size === 0) return 0;
+    return Math.max(...this.roundFirstIdx.keys());
+  }
+
+  formatRoundDisplay(round, maxRounds) {
+    const played = Math.max(round || 0, this.getPlayedRounds());
+    if (this.gameEnded && played > 0) {
+      const title = maxRounds && played !== maxRounds
+        ? `Ronda ${round} de ${played} jugadas (límite máx: ${maxRounds})`
+        : `Ronda ${round} de ${played} jugadas`;
+      return { text: `${round} / ${played}`, title };
+    }
+    const cap = maxRounds || played;
+    return {
+      text: cap ? `${round} / máx. ${cap}` : `${round}`,
+      title: cap ? `Partida en curso · límite máximo: ${cap} rondas` : "",
+    };
   }
 
   getVisibleEvents(frameIdx, { filter = "all", hiddenTypes = null, limit = 150 } = {}) {

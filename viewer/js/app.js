@@ -448,11 +448,14 @@ function renderLiveStage(frame) {
 }
 
 // ---------------------------------------------------------------------------
-// Left Sidebar: Rich Player Scorecards, Public Objectives, Active Laws
+// Left Sidebar: Rich Player Scorecards
 // ---------------------------------------------------------------------------
 
 function renderLeftSidebar(state) {
-  document.getElementById("hdr-round").textContent = `${state.round} / ${state.max_rounds}`;
+  const hdrRound = document.getElementById("hdr-round");
+  const roundDisp = store.formatRoundDisplay(state.round, state.max_rounds);
+  hdrRound.textContent = roundDisp.text;
+  if (hdrRound.parentElement) hdrRound.parentElement.title = roundDisp.title;
   const phasePill = document.getElementById("hdr-phase-pill");
   phasePill.className = `pill phase-${state.phase}`;
   document.getElementById("hdr-phase").textContent = state.phase.toUpperCase();
