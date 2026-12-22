@@ -261,3 +261,83 @@ def test_app_js_has_no_unescaped_llm_fields() -> None:
         raw = re.search(r"\$\{\s*" + re.escape(field) + r"\s*(\}|\|\|)", src)
         assert raw is None, f"unescaped interpolation of {field}: {raw.group(0) if raw else ''}"
     assert "function esc(" not in src  # single implementation lives in sanitize.js
+
+
+_VISIBLE_EVENTS_JS = """
+const { MatchStore } = await import(process.argv[2]);
+const header = JSON.parse(process.argv[3]);
+const factions = Object.keys(header.initial_state.players);
+const f0 = factions[0];
+
+const mk = (seq, event_type, payload = {}) => JSON.stringify({
+  record_type: "event",
+  seq,
+  round: 1,
+  phase: "action",
+  event_type,
+  actor: f0,
+  payload,
+});
+
+const store = new MatchStore();
+// match_header seeds frame idx=0 (seq=0, MATCH_START); subsequent events occupy idx 1..6.
+const lines = [
+  JSON.stringify(header),
+  mk(1, "OBJECTIVE_SCORED", { faction: f0, objective_id: "corner_the_market", vp_gained: 1 }),
+  mk(2, "TURN_ADVANCED", { active_player_idx: 0 }),
+  mk(3, "COMBAT_STARTED", { system_id: "18" }),
+  mk(4, "TURN_ADVANCED", { active_player_idx: 1 }),
+  mk(5, "PHASE_CHANGED", { round: 1, phase: "action" }),
+  mk(6, "OBJECTIVE_SCORED", { faction: f0, objective_id: "develop_weaponry", vp_gained: 1 }),
+];
+store.ingestLines(lines, true);
+
+const hidden = new Set(["TURN_ADVANCED"]);
+const seqs = (arr) => arr.map(({ idx, entry }) => [idx, entry.event.seq]);
+
+console.log(JSON.stringify({
+  atStart: seqs(store.getVisibleEvents(0, { filter: "all", hiddenTypes: hidden })),
+  atMid: seqs(store.getVisibleEvents(3, { filter: "all", hiddenTypes: hidden })),
+  atHiddenCurrent: seqs(store.getVisibleEvents(4, { filter: "all", hiddenTypes: hidden })),
+  vpFiltered: seqs(store.getVisibleEvents(5, { filter: "vp", hiddenTypes: hidden })),
+  limited: seqs(store.getVisibleEvents(6, { filter: "all", hiddenTypes: hidden, limit: 2 })),
+  clampedHigh: seqs(store.getVisibleEvents(999, { filter: "all", hiddenTypes: hidden })),
+  negative: seqs(store.getVisibleEvents(-1, { filter: "all", hiddenTypes: hidden })),
+  empty: seqs(new MatchStore().getVisibleEvents(0)),
+}));
+"""
+
+
+def test_event_feed_only_shows_events_up_to_current_frame_descending(tmp_path: Path) -> None:
+    """Issue #1: Events tab must never leak future events and must list past events newest-first."""
+    engine = GameEngine.create(match_id="feed", seed=1, num_players=4, max_rounds=1)
+    log = tmp_path / "h.jsonl"
+    with MatchLogger(log) as logger:
+        logger.write_header(engine.state)
+    header_line = log.read_text(encoding="utf-8").splitlines()[0]
+
+    out = json.loads(
+        _node(_VISIBLE_EVENTS_JS, (VIEWER_JS / "state_engine.js").as_uri(), header_line, tmp_path=tmp_path)
+    )
+    # At frame 0, only event #0 is visible (no future events #1..#6).
+    assert out["atStart"] == [[0, 0]]
+    # At frame 3, only events <= 3 appear, newest first, skipping hidden non-current event #2.
+    assert out["atMid"] == [[3, 3], [1, 1], [0, 0]]
+    # When the current frame itself is a hidden event type (#4), it stays visible at the top; earlier hidden #2 is skipped.
+    assert out["atHiddenCurrent"] == [[4, 4], [3, 3], [1, 1], [0, 0]]
+    # Category filter keeps current frame (#5) at top plus matching past events (#1), never future #6.
+    assert out["vpFiltered"] == [[5, 5], [1, 1]]
+    # Limit caps the number of visible (post-filter) rows, newest first.
+    assert out["limited"] == [[6, 6], [5, 5]]
+    # Out-of-bounds indices clamp cleanly or return empty.
+    assert out["clampedHigh"] == [[6, 6], [5, 5], [3, 3], [1, 1], [0, 0]]
+    assert out["negative"] == []
+    assert out["empty"] == []
+
+    # Guard that renderEventFeed delegates to store.getVisibleEvents(currentIdx, ...) without looking ahead.
+    app_src = (VIEWER_JS / "app.js").read_text(encoding="utf-8")
+    m = re.search(r"function renderEventFeed\(\)\s*\{(?P<body>[\s\S]*?)\n\}", app_src)
+    assert m is not None
+    body = m.group("body")
+    assert "store.getVisibleEvents(currentIdx" in body
+    assert "currentIdx +" not in body

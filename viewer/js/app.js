@@ -811,14 +811,14 @@ function renderEventFeed() {
     `<button class="filter-pill${eventFilter === k ? " on" : ""}" data-flt="${k}">${lbl}</button>`
   ).join("")}</div>`;
 
-  const start = Math.max(0, currentIdx - 90);
-  const end = Math.min(store.length - 1, currentIdx + 90);
+  const visible = store.getVisibleEvents(currentIdx, {
+    filter: eventFilter,
+    hiddenTypes: HIDDEN_FEED_EVENTS,
+    limit: 150,
+  });
 
-  for (let i = end; i >= start; i--) {
-    const entry = store.events[i];
+  for (const { idx: i, entry } of visible) {
     const ev = entry.event;
-    if (i !== currentIdx && HIDDEN_FEED_EVENTS.has(ev.event_type)) continue;
-    if (eventFilter !== "all" && entry.category !== eventFilter && i !== currentIdx) continue;
 
     let diceHtml = "";
     const p = ev.payload || {};
