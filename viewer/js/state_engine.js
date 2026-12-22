@@ -1161,6 +1161,21 @@ export class MatchStore {
     return st;
   }
 
+  getVisibleEvents(frameIdx, { filter = "all", hiddenTypes = null, limit = 150 } = {}) {
+    // Return events up to frameIdx (inclusive), most recent first — never future events.
+    if (this.events.length === 0 || frameIdx < 0 || limit <= 0) return [];
+    const cur = Math.min(this.events.length - 1, frameIdx);
+    const out = [];
+    for (let i = cur; i >= 0; i--) {
+      const entry = this.events[i];
+      if (i !== cur && hiddenTypes && hiddenTypes.has(entry.event.event_type)) continue;
+      if (filter !== "all" && entry.category !== filter && i !== cur) continue;
+      out.push({ idx: i, entry });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
   getTracesNear(frameIdx, count = 20) {
     // Return traces with trace.frameIdx <= frameIdx + 1 (most recent first)
     const out = [];
