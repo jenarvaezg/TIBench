@@ -178,3 +178,18 @@ def test_view_log_outside_logs_dir_warns(tmp_path: Path, capsys: pytest.CaptureF
     assert "outside" in capsys.readouterr().err
     assert _view_query_for_log(str(tmp_path / "missing.jsonl"), tmp_path) == ""
     assert "does not exist" in capsys.readouterr().err
+
+
+def test_objectives_and_laws_have_dedicated_right_tab() -> None:
+    """Issue #2: Public objectives and active laws live in their own right-sidebar tab, not stacked under players."""
+    viewer = Path(__file__).resolve().parents[1] / "viewer"
+    html = (viewer / "index.html").read_text(encoding="utf-8")
+    app_js = (viewer / "js" / "app.js").read_text(encoding="utf-8")
+
+    assert 'data-tab="objectives"' in html
+    assert 'id="tab-objectives"' in html
+    # Removed from left sidebar under #players-list
+    assert 'id="objectives-list"' not in html
+    assert 'id="laws-list"' not in html
+    assert "function renderObjectivesTab(" in app_js
+    assert "renderObjectivesTab(st);" in app_js
