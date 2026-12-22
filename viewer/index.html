@@ -39,22 +39,14 @@
 </section>
 
 <main id="main-grid">
-  <!-- Left Sidebar: Live Players + Public Objectives + Active Laws -->
+  <!-- Left Sidebar: Live Players -->
   <aside>
     <div class="section-title">
       <span>Facciones en Mesa</span>
       <span id="hdr-vp-goal">Meta: 10 PV</span>
     </div>
-    <div class="scroll" style="flex: 1.55;">
+    <div class="scroll">
       <div id="players-list"></div>
-    </div>
-    <div class="section-title">
-      <span>Objetivos Públicos y Leyes</span>
-      <span id="hdr-obj-count" style="font-size:10px;color:var(--gold);"></span>
-    </div>
-    <div class="scroll" style="flex: 1;">
-      <div id="objectives-list"></div>
-      <div id="laws-list" style="margin-top: 8px;"></div>
     </div>
   </aside>
 
@@ -103,17 +95,21 @@
     </div>
   </section>
 
-  <!-- Right Sidebar: 6 Rich Live-Table Tabs -->
+  <!-- Right Sidebar: 7 Rich Live-Table Tabs -->
   <aside class="right">
     <div class="tabs">
       <div class="tab active" data-tab="events">Eventos</div>
       <div class="tab" data-tab="inspector">Sistema</div>
       <div class="tab" data-tab="diplomacy">Chat (<span id="msg-count">0</span>)</div>
       <div class="tab" data-tab="llm">LLM</div>
+      <div class="tab" data-tab="objectives" title="Objetivos públicos revelados y leyes galácticas activas">Objetivos (<span id="obj-count">0</span>)</div>
       <div class="tab" data-tab="tokens">Fichas</div>
       <div class="tab" data-tab="charts">Gráficas</div>
     </div>
     <div id="tab-events" class="tab-pane active"></div>
+    <div id="tab-objectives" class="tab-pane">
+      <div style="color: var(--muted); padding: 12px;">Carga una partida para ver los objetivos públicos revelados y las leyes galácticas activas.</div>
+    </div>
     <div id="tab-inspector" class="tab-pane">
       <div style="color: var(--muted); padding: 12px;">Haz clic en cualquier hexágono 3D del mapa para inspeccionar planetas, flotas, rasgos, tech skips y sistemas adyacentes.</div>
     </div>

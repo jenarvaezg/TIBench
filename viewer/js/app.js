@@ -564,44 +564,6 @@ function renderLeftSidebar(state) {
     });
     pList.appendChild(card);
   }
-
-  // Public Objectives with full rulebook descriptions
-  const oList = document.getElementById("objectives-list");
-  oList.innerHTML = "";
-  const pubIds = state.revealed_public_objectives || [];
-  document.getElementById("hdr-obj-count").textContent = `${pubIds.length} revelados`;
-
-  for (const oid of pubIds) {
-    const def = OBJECTIVES[oid];
-    const scorers = Object.values(state.players).filter(pl => pl.scored_objectives.includes(oid));
-    const dots = scorers.map(pl => `<span class="faction-dot" title="${U(pl.faction)}" style="background:${fCols[pl.faction]}"></span>`).join("");
-    const el = document.createElement("div");
-    el.className = "obj-item";
-    el.innerHTML = `
-      <div class="obj-head">
-        <span><span class="stage-pill${def?.stage === "II" ? " s2" : ""}">E${esc(def?.stage || "I")} • ${esc(def?.vp || 1)}PV</span> ${esc(def ? def.name : String(oid).replace(/_/g, " "))}</span>
-        <span style="color:var(--gold);font-size:10px;">${scorers.length}</span>
-      </div>
-      ${def ? `<div class="obj-desc">${esc(def.desc)}</div>` : ""}
-      <div class="dot-row">${dots || '<span style="color:var(--muted);font-size:9.5px;">Sin anotar aún</span>'}</div>
-    `;
-    oList.appendChild(el);
-  }
-
-  // Active Laws with full rulebook descriptions
-  const lList = document.getElementById("laws-list");
-  if (state.active_laws && state.active_laws.length > 0) {
-    lList.innerHTML = `<div style="font-size:10px;color:var(--purple);margin-bottom:4px;font-weight:800;text-transform:uppercase;">⚖ Leyes Galácticas Activas</div>` +
-      state.active_laws.map(law => {
-        const adef = AGENDAS[law.agenda_id];
-        return `<div class="obj-item" style="border-left:3px solid var(--purple);">
-          <div class="obj-head"><strong>${esc(adef ? adef.name : law.agenda_id)}</strong><span class="stage-pill law">${esc(law.elected_outcome)}</span></div>
-          ${adef ? `<div class="obj-desc">${esc(adef.desc)}</div>` : ""}
-        </div>`;
-      }).join("");
-  } else {
-    lList.innerHTML = "";
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -788,7 +750,7 @@ function renderPlayerMat() {
 }
 
 // ---------------------------------------------------------------------------
-// Right Sidebar Tabs (Events, Inspector, Diplomacy, LLM Brain, Tokens, Charts)
+// Right Sidebar Tabs (Events, Objectives & Laws, Inspector, Diplomacy, LLM Brain, Tokens, Charts)
 // ---------------------------------------------------------------------------
 
 function switchRightTab(name) {
@@ -846,6 +808,62 @@ function renderEventFeed() {
   pane.querySelectorAll(".event-row").forEach(row => {
     row.onclick = () => { stopPlayback(); goToFrame(Number(row.dataset.idx)); };
   });
+}
+
+function renderObjectivesTab(state) {
+  const pane = document.getElementById("tab-objectives");
+  if (!pane || !state) return;
+  const fCols = store.factionColors;
+  const pubIds = state.revealed_public_objectives || [];
+  const laws = state.active_laws || [];
+
+  const badge = document.getElementById("obj-count");
+  if (badge) badge.textContent = laws.length > 0 ? `${pubIds.length}+${laws.length}` : `${pubIds.length}`;
+
+  const objHtml = pubIds.length === 0
+    ? `<div style="color:var(--muted);font-size:11px;">Sin objetivos públicos revelados aún.</div>`
+    : pubIds.map(oid => {
+        const def = OBJECTIVES[oid];
+        const scorers = Object.values(state.players).filter(pl => pl.scored_objectives.includes(oid));
+        const dots = scorers.map(pl =>
+          `<span class="faction-dot" title="${U(pl.faction)}" style="background:${fCols[pl.faction]}"></span>`
+        ).join("");
+        return `<div class="obj-item">
+          <div class="obj-head">
+            <span><span class="stage-pill${def?.stage === "II" ? " s2" : ""}">E${esc(def?.stage || "I")} • ${esc(def?.vp || 1)}PV</span> ${esc(def ? def.name : String(oid).replace(/_/g, " "))}</span>
+            <span style="color:var(--gold);font-size:10px;">${scorers.length}</span>
+          </div>
+          ${def ? `<div class="obj-desc">${esc(def.desc)}</div>` : ""}
+          <div class="dot-row">${dots || '<span style="color:var(--muted);font-size:9.5px;">Sin anotar aún</span>'}</div>
+        </div>`;
+      }).join("");
+
+  const lawHtml = laws.length === 0
+    ? `<div style="color:var(--muted);font-size:11px;">Sin leyes galácticas activas.</div>`
+    : laws.map(law => {
+        const adef = AGENDAS[law.agenda_id];
+        return `<div class="obj-item" style="border-left:3px solid var(--purple);">
+          <div class="obj-head"><strong>${esc(adef ? adef.name : law.agenda_id)}</strong><span class="stage-pill law">${esc(law.elected_outcome)}</span></div>
+          ${adef ? `<div class="obj-desc">${esc(adef.desc)}</div>` : ""}
+        </div>`;
+      }).join("");
+
+  pane.innerHTML = `
+    <div class="inspector-box">
+      <h4>
+        <span>🏆 Objetivos Públicos</span>
+        <span style="color:var(--gold);font-size:10px;">${pubIds.length} revelados</span>
+      </h4>
+      ${objHtml}
+    </div>
+    <div class="inspector-box">
+      <h4>
+        <span style="color:var(--purple);">⚖ Leyes Galácticas Activas</span>
+        <span style="color:var(--purple);font-size:10px;">${laws.length}</span>
+      </h4>
+      ${lawHtml}
+    </div>
+  `;
 }
 
 function renderInspector(state) {
@@ -1241,6 +1259,7 @@ function syncView(triggerVfx = false) {
   renderLeftSidebar(st);
   renderLiveStage(currentFrame);
   renderEventFeed();
+  renderObjectivesTab(st);
   renderInspector(st);
   renderDiplomacyTab();
   renderLlmTab();
