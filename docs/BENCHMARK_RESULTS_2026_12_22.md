@@ -21,17 +21,20 @@ Hardware: RTX 4060 Ti 8 GB (`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8
 
 ## 2. Controlled Scaffolding A/B (`seed=42`, identical 4-LLM `r0` lineup: `neutral` vs `assisted`)
 
-| Metric | `neutral` (final, R9) | `assisted` (R9 action) | Delta |
+Both matches verified 100% via `verify-replay --resimulate` and ended by `vp_threshold_reached` (10 VP victory by `Ministral-8B` / `barony` in both).
+
+| Metric | `neutral` (final, R9) | `assisted` (final, R9) | Delta |
 |---|---:|---:|---|
-| Total events | 1,954 | 2,991 | +53% |
-| Combats started | 1 | 12 | 12× |
-| Total planets claimed | 10 | 25 | 2.5× |
-| Accepted deals | 28 | 43 | +54% |
+| Winner (`vp_threshold_reached`) | `barony` (`Ministral-8B`, 10 VP) | `barony` (`Ministral-8B`, 10 VP) | Same #1 |
+| Total events | 1,954 | 3,171 | +62% |
+| Combats started | 1 | 13 | 13× |
+| Total planets claimed | 10 | 27 | 2.7× |
+| Accepted deals | 28 | 45 | +61% |
 | Agendas resolved | 6 | 8 | +33% |
-| `Ministral-8B` (`barony`) RC / planets / Mecatol | 76.2% / 5 / 3 | 86.2% / 9 / 4 | +10.0 pts RC |
-| `Meta-Llama-3.1-8B` (`xxcha`) RC / planets | 55.0% / 5 | 63.7% / 9 | +8.7 pts RC |
-| `qwen3-8b-fast` (`hacan`) RC / planets | 69.5% / 0 | 75.2% / 6 | +5.7 pts RC |
-| `qwen2.5:7b` (`sol`) RC / planets | 59.3% / 0 | 60.9% / 1 | +1.6 pts RC |
+| `Ministral-8B` (`barony`) VP / RC / planets / Mecatol | 10 / 76.2% / 5 / 3 | 10 / 86.0% / 10 / 5 | +9.8 pts RC |
+| `Meta-Llama-3.1-8B` (`xxcha`) VP / RC / planets | 6 / 55.0% / 5 | 7 / 62.2% / 10 | +7.2 pts RC |
+| `qwen3-8b-fast` (`hacan`) VP / RC / planets | 7 / 69.5% / 0 | 6 / 76.2% / 6 | +6.7 pts RC |
+| `qwen2.5:7b` (`sol`) VP / RC / planets | 4 / 59.3% / 0 | 3 / 59.9% / 1 | +0.6 pts RC |
 
 ## 3. 6P All-Star Neutral Match (`seed=2026`, 9 rounds, 1,988 events, verified via `--resimulate`)
 
