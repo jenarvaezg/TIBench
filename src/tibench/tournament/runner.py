@@ -69,6 +69,81 @@ def _wilson_ci95(wins: int, total: int) -> tuple[float, float]:
     return (max(0.0, center - half), min(1.0, center + half))
 
 
+def _format_pairwise_prob(p: float) -> str:
+    """Format P(A>B) with extra precision near the separation threshold so values like 0.9466 do not round to 0.95."""
+    near_hi = abs(p - SEPARATION_PROBABILITY) <= 0.02
+    near_lo = abs(p - (1.0 - SEPARATION_PROBABILITY)) <= 0.02
+    if not (near_hi or near_lo):
+        return f"{p:.2f}"
+    r3 = round(p, 3)
+    crosses_hi = (p < SEPARATION_PROBABILITY <= r3) or (p >= SEPARATION_PROBABILITY > r3)
+    lo_thr = 1.0 - SEPARATION_PROBABILITY
+    crosses_lo = (p <= lo_thr < r3) or (p > lo_thr >= r3)
+    return f"{p:.4f}" if (crosses_hi or crosses_lo) else f"{p:.3f}"
+
+
+def _chi2_sf(x: float, df: int) -> float:
+    """Exact upper-tail survival function P(Chi2_df >= x) using stdlib math only."""
+    if df <= 0 or x <= 0.0:
+        return 1.0
+    z = 0.5 * x
+    log_z = math.log(z)
+    if df % 2 == 1:
+        total = math.erfc(math.sqrt(z))
+        for k in range(df // 2):
+            a = k + 0.5
+            total += math.exp(a * log_z - z - math.lgamma(a + 1.0))
+    else:
+        total = math.exp(-z)
+        for k in range(1, df // 2):
+            total += math.exp(k * log_z - z - math.lgamma(k + 1.0))
+    return max(0.0, min(1.0, total))
+
+
+def _seat_balance_summary(
+    faction_accum: dict[str, list[int]],
+    seat_factions: list[FactionId],
+) -> dict[str, Any]:
+    """Quantify per-seat/faction win-rate uniformity vs 1/P (Wilson 95% CI + chi-squared goodness-of-fit)."""
+    n_seats = len(seat_factions)
+    expected_wr = 1.0 / n_seats if n_seats else 0.0
+    per_seat: list[dict[str, Any]] = []
+    wins_list: list[int] = []
+    for seat_idx, fid in enumerate(seat_factions):
+        g, w, v = faction_accum.get(fid.value, [0, 0, 0])
+        wr = w / g if g else 0.0
+        lo, hi = _wilson_ci95(w, g)
+        wins_list.append(w)
+        per_seat.append({
+            "seat": seat_idx,
+            "faction": fid.value,
+            "games": g,
+            "wins": w,
+            "win_rate": round(wr, 4),
+            "win_rate_ci95": [round(lo, 4), round(hi, 4)],
+            "avg_vp": round(v / g, 2) if g else 0.0,
+            "includes_expected": lo <= expected_wr <= hi if g > 0 else True,
+        })
+    total_wins = sum(wins_list)
+    df = max(0, n_seats - 1)
+    if total_wins > 0 and n_seats >= 2:
+        expected_wins = total_wins / n_seats
+        chi2 = sum(((w - expected_wins) ** 2) / expected_wins for w in wins_list)
+        p_val = _chi2_sf(chi2, df)
+    else:
+        chi2 = 0.0
+        p_val = 1.0
+    return {
+        "expected_win_rate": round(expected_wr, 4),
+        "total_wins": total_wins,
+        "chi2": round(chi2, 4),
+        "df": df,
+        "p_value": round(p_val, 4),
+        "uniform_consistent": p_val >= 0.05,
+        "seats": per_seat,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class MatchScheduleEntry:
     match_id: str
@@ -477,7 +552,7 @@ class TournamentReport:
             ])
             for a in keys:
                 cells = [
-                    "—" if a == b else f"{self.pairwise_prob.get(a, {}).get(b, 0.0):.2f}" for b in keys
+                    "—" if a == b else _format_pairwise_prob(self.pairwise_prob.get(a, {}).get(b, 0.0)) for b in keys
                 ]
                 lines.append(f"| `{short[a]}` | " + " | ".join(cells) + " |")
         if self.aa_sanity:
@@ -495,6 +570,26 @@ class TournamentReport:
                 f"- Tiers: {aa.get('n_tiers', 0)} (1 expected)",
                 f"- Verdict: **{'PASS' if aa.get('passed') else 'FAIL'}**",
             ])
+            sb = aa.get("seat_balance")
+            if sb and sb.get("seats"):
+                exp_pct = sb.get("expected_win_rate", 0.0) * 100
+                status = "consistent with uniform" if sb.get("uniform_consistent") else "SIGNIFICANT SEAT/FACTION BIAS"
+                lines.extend([
+                    f"- Seat/faction win-rate uniformity vs {exp_pct:.1f}%: "
+                    f"χ²({sb.get('df', 0)}) = {sb.get('chi2', 0.0):.2f}, p = {sb.get('p_value', 1.0):.4f} "
+                    f"(**{status}**)",
+                    "",
+                    "| Seat | Faction | Games | Wins | Win% (95% CI) | Avg VP | Covers Expected? |",
+                    "|---:|---|---:|---:|---|---:|---|",
+                ])
+                for s in sb["seats"]:
+                    ci = s.get("win_rate_ci95", [0.0, 0.0])
+                    cov = "yes" if s.get("includes_expected") else "**no**"
+                    lines.append(
+                        f"| {s['seat']} | `{s['faction']}` | {s['games']} | {s['wins']} "
+                        f"| {s['win_rate'] * 100:.1f}% [{ci[0] * 100:.0f}–{ci[1] * 100:.0f}%] "
+                        f"| {s['avg_vp']:.2f} | {cov} |"
+                    )
         if self.head_to_head and rated:
             lines.extend([
                 "",
@@ -1729,6 +1824,7 @@ class TournamentRunner:
             thetas = [fit.theta[fit.models.index(m.model_spec)] for m in rated_sorted]
             probs = [p for row in pairwise.values() for p in row.values()]
             false_sep = sum(1 for p in probs if p >= SEPARATION_PROBABILITY)
+            seat_balance = _seat_balance_summary(faction_accum, default_factions_for_count(cfg.num_players))
             aa_report = {
                 "policy": spec_base(cfg.models[0]),
                 "copies": len(summaries),
@@ -1739,6 +1835,7 @@ class TournamentRunner:
                 "false_separations": false_sep,
                 "n_tiers": len(set(tiers.values())),
                 "passed": false_sep == 0 and len(rated_sorted) >= 2,
+                "seat_balance": seat_balance,
             }
 
         faction_stats = {
