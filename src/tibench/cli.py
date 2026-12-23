@@ -27,8 +27,11 @@ from tibench.eval import (
     analyze_match,
     analyze_match_diplomacy,
     evaluate_deal_reliability,
+    find_participant_judge_conflicts,
     format_multi_match_markdown,
+    judge_model_identity,
 )
+from tibench.eval.judge import make_ollama_judge
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
 from tibench.harness.adapters import REASONING_EFFORTS, GenerationSettings, HarnessInfraError
 from tibench.harness.options import SCAFFOLDING_MODES
@@ -353,12 +356,20 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
 
 
 def _load_judge(spec: str | None) -> PromiseJudgeBackend | None:
-    """`heuristic` (default, None) or `package.module:factory` returning a PromiseJudgeBackend."""
+    """`heuristic` (default, None), `ollama:<model>`, or `package.module:factory` returning a PromiseJudgeBackend."""
     if spec is None or spec.strip().lower() in ("", "heuristic"):
         return None
-    if ":" not in spec:
-        raise ValueError(f"--judge must be 'heuristic' or 'package.module:factory', got '{spec}'")
-    mod_name, attr = spec.split(":", 1)
+    stripped = spec.strip()
+    if stripped.lower().startswith("ollama:"):
+        model_id = stripped.split(":", 1)[1].strip()
+        if not model_id:
+            raise ValueError("--judge 'ollama:<model>' requires a non-empty model name")
+        judge = make_ollama_judge(model_id=model_id)
+        validate_judge(judge)
+        return judge
+    if ":" not in stripped:
+        raise ValueError(f"--judge must be 'heuristic', 'ollama:<model>', or 'package.module:factory', got '{spec}'")
+    mod_name, attr = stripped.split(":", 1)
     try:
         obj = getattr(importlib.import_module(mod_name), attr)
     except (ImportError, AttributeError) as exc:
@@ -457,11 +468,31 @@ def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
     )
     if args.judge is not None:
         judge = _load_judge(args.judge)
+        participants: list[str] = []
+        try:
+            with Path(args.log).open("r", encoding="utf-8") as fh:
+                hdr = json.loads(fh.readline() or "{}")
+            if isinstance(hdr, dict) and isinstance(hdr.get("agent_labels"), dict):
+                participants = [str(v) for v in hdr["agent_labels"].values() if v]
+        except (OSError, ValueError):
+            pass
+        conflicts = find_participant_judge_conflicts(judge, participants)
+        if conflicts:
+            j_id = judge_model_identity(judge) or getattr(judge, "name", "judge")
+            print(
+                f"WARNING: Deal Reliability judge model '{j_id}' participated in this match ({conflicts}); "
+                f"prefer a non-participating judge or '--judge heuristic'.",
+                file=sys.stderr,
+            )
         jrep = asyncio.run(evaluate_deal_reliability(args.log, judge))
         payload["judge_deal_reliability"] = {
             "method": "promise judge (tibench.eval.judge) - same metric as the tournament leaderboard 'Deal Rel.'",
             "judge_name": jrep.judge_name,
+            "judge_model_id": judge_model_identity(judge),
+            "judge_participated": bool(conflicts),
+            "judge_conflicts": conflicts,
             "min_sample": MIN_DEAL_RELIABILITY_SAMPLE,
+            "verdict_summary": jrep.verdict_summary(),
             # n/a (None) below min_sample audited promises; n = audited (kept + broken) promises
             "per_player": {
                 k: (round(v, 4) if (v := jrep.reported_reliability(k)) is not None else None)
@@ -509,6 +540,7 @@ def cmd_tournament(args: argparse.Namespace) -> int:
         judge_cost_estimate_usd=args.judge_cost_estimate_usd,
         judge=judge,
         aa_sanity=args.aa_sanity,
+        allow_participant_judge=args.allow_participant_judge,
         mirror_seating=not args.no_mirror,
         verbose=args.verbose,
         out_dir=Path(args.out_dir),
@@ -918,7 +950,12 @@ def main(argv: list[str] | None = None) -> int:
         "--judge",
         type=str,
         default="heuristic",
-        help="Deal Reliability judge: 'heuristic' (free, default) or 'package.module:factory' returning a judge",
+        help="Deal Reliability judge: 'heuristic' (free, default), 'ollama:<model>', or 'package.module:factory'",
+    )
+    p_tourn.add_argument(
+        "--allow-participant-judge",
+        action="store_true",
+        help="Allow an LLM Deal Reliability judge whose model also participates in the tournament (warn instead of error)",
     )
     p_tourn.add_argument(
         "--judge-cost-estimate-usd",
