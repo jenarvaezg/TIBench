@@ -77,6 +77,10 @@ uv run pytest -k "not soak_1000" -v
 
 - `v4_full10vp_diplomacy_4x_qwen7b.jsonl` y `v6_full10vp_4x_qwen3_8b.jsonl` son partidas reales con LLMs (Ollama) que no se pueden regenerar: se conservan como logs **legacy (esquema 1.0)**. El visualizador las carga y las etiqueta como legacy; `verify-replay` las reporta como "legacy schema, not verifiable with this engine" (código 3) salvo con `--allow-legacy`. CI (`tests.yml` y `pages.yml` antes de desplegar) comprueba que las demos con esquema actual verifiquen y re-simulen, y que las legacy se detecten como tales.
 
+## Reglas oficiales de TI4 (desarrollo)
+
+[`tools/rules_rag/`](tools/rules_rag/README.md) busca en las reglas, FAQs y cartas oficiales para contrastar el motor: `tools/rules_rag/ti4 "space cannon"`. Los modelos que juegan no la ven. Origen y derechos de los textos en [`SOURCES.md`](tools/rules_rag/SOURCES.md).
+
 ## Modelos 3D
 
 `viewer/models/ti4_miniatures.bin` se genera con `viewer/build_models.py` a partir de las mallas OBJ del repositorio [TI4-Online/TI4-TTPG](https://github.com/TI4-Online/TI4-TTPG) (`assets/Models`), fijado al commit `f5750930f0ed3283e15fc891af206eded2ebe739` (el `.bin` del repositorio es idéntico byte a byte a una reconstrucción desde ese commit). Créditos de las mallas a los autores de TI4-TTPG. El `LICENSE` de TI4-TTPG (Unlicense) indica que solo cubre el software y las herramientas, **no** los *art assets*, por lo que aquí no se declara ninguna licencia para las mallas. *Twilight Imperium* es una marca de Fantasy Flight Games.
