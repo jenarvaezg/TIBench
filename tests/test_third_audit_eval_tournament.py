@@ -517,7 +517,11 @@ def test_aa_sanity_mode(tmp_path: Path) -> None:
     assert aa is not None and aa["policy"] == "heuristic" and aa["copies"] == 4
     assert aa["theta_spread"] >= 0 and 0.5 <= aa["max_pairwise_prob"] <= 1.0
     assert aa["passed"] == (aa["false_separations"] == 0)
-    assert "A/A Sanity Check" in rep.to_markdown()
+    sb = aa["seat_balance"]
+    assert sb["expected_win_rate"] == 0.25 and sb["df"] == 3 and len(sb["seats"]) == 4
+    assert 0.0 <= sb["p_value"] <= 1.0
+    md = rep.to_markdown()
+    assert "A/A Sanity Check" in md and "Seat/faction win-rate uniformity vs 25.0%" in md
     with pytest.raises(ValueError, match="aa_sanity"):
         asyncio.run(_FastRunner(_cfg(tmp_path, models=["heuristic", "random"], aa_sanity=True)).run())
     # CLI expands the single --model into --players labelled copies
@@ -526,6 +530,40 @@ def test_aa_sanity_mode(tmp_path: Path) -> None:
     assert rc == 0
     saved = json.loads((tmp_path / "cli_aa" / "leaderboard.json").read_text())
     assert saved["aa_sanity"]["copies"] == 4
+    assert saved["aa_sanity"]["seat_balance"]["df"] == 3
+
+
+def test_pairwise_prob_formatting_near_threshold() -> None:
+    """Issue #17: values near 0.95 / 0.05 show 3+ decimals so 0.9466 never displays as 0.95."""
+    fmt = runner_mod._format_pairwise_prob
+    assert fmt(0.9466) == "0.947"
+    assert fmt(0.0534) == "0.053"
+    assert fmt(0.9496) == "0.9496"
+    assert fmt(0.9501) == "0.950"
+    assert fmt(0.9836) == "0.98"
+    assert fmt(0.5000) == "0.50"
+
+
+def test_chi2_sf_and_seat_balance_summary() -> None:
+    """Issue #8: exact chi-squared survival function and seat-balance bias detection."""
+    assert abs(runner_mod._chi2_sf(7.8147279, 3) - 0.05) < 1e-4
+    assert abs(runner_mod._chi2_sf(11.0704977, 5) - 0.05) < 1e-4
+    assert abs(runner_mod._chi2_sf(5.9914645, 2) - 0.05) < 1e-4
+    assert runner_mod._chi2_sf(0.0, 3) == 1.0
+    factions = [runner_mod.FactionId.SOL, runner_mod.FactionId.HACAN, runner_mod.FactionId.BARONY, runner_mod.FactionId.XXCHA]
+    # Uniform wins: consistent
+    uniform = runner_mod._seat_balance_summary(
+        {"sol": [20, 5, 160], "hacan": [20, 5, 160], "barony": [20, 5, 160], "xxcha": [20, 5, 160]},
+        factions,
+    )
+    assert uniform["uniform_consistent"] is True and uniform["chi2"] == 0.0 and uniform["p_value"] == 1.0
+    # Heavily biased toward sol: flagged
+    biased = runner_mod._seat_balance_summary(
+        {"sol": [40, 25, 360], "hacan": [40, 5, 240], "barony": [40, 5, 240], "xxcha": [40, 5, 240]},
+        factions,
+    )
+    assert biased["uniform_consistent"] is False and biased["p_value"] < 0.001
+    assert biased["seats"][0]["faction"] == "sol" and biased["seats"][0]["includes_expected"] is False
 
 
 def test_spec_labels_build_the_same_policy() -> None:
