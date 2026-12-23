@@ -18,11 +18,13 @@ from tibench.eval.judge import (
     derive_card_targets,
     evaluate_deal_reliability,
     extract_promise_candidates,
+    find_participant_judge_conflicts,
     heuristic_verdict,
     hostile_card_targets,
     is_hostility_declaration,
     is_vote_request,
     judge_cache_identity,
+    judge_model_identity,
     uncached_candidate_count,
 )
 from tibench.eval.match_analytics import (
@@ -59,11 +61,13 @@ __all__ = [
     "derive_card_targets",
     "evaluate_deal_reliability",
     "extract_promise_candidates",
+    "find_participant_judge_conflicts",
     "format_multi_match_markdown",
     "heuristic_verdict",
     "hostile_card_targets",
     "is_hostility_declaration",
     "is_vote_request",
     "judge_cache_identity",
+    "judge_model_identity",
     "uncached_candidate_count",
 ]

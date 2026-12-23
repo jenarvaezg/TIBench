@@ -28,7 +28,9 @@ from tibench.eval import (
     analyze_match,
     analyze_match_diplomacy,
     evaluate_deal_reliability,
+    find_participant_judge_conflicts,
     judge_cache_identity,
+    judge_model_identity,
 )
 from tibench.harness import (
     LLMAgent,
@@ -179,6 +181,8 @@ class TournamentConfig:
     judge_cost_estimate_usd: float | None = None
     # A/A sanity run: every spec is a copy (``#label``) of one policy; the report gives the rating spread
     aa_sanity: bool = False
+    # Reject a judge whose underlying model also participates in the tournament unless explicitly allowed (#11)
+    allow_participant_judge: bool = False
 
 
 @dataclass
@@ -1292,6 +1296,22 @@ class TournamentRunner:
         cfg = self.config
         if cfg.judge is not None:
             validate_judge(cfg.judge)  # fail before any match is played, not after
+            conflicts = find_participant_judge_conflicts(cfg.judge, cfg.models)
+            if conflicts:
+                j_id = judge_model_identity(cfg.judge) or getattr(cfg.judge, "name", "judge")
+                if not cfg.allow_participant_judge:
+                    raise ValueError(
+                        f"Deal Reliability judge model '{j_id}' is also a tournament participant "
+                        f"({conflicts}). Use a non-participating judge (e.g. '--judge heuristic', "
+                        f"'--judge ollama:<other-model>', or a separate API model), or pass "
+                        f"--allow-participant-judge / allow_participant_judge=True to override."
+                    )
+                logger.warning(
+                    "Deal Reliability judge '%s' overlaps with tournament participant(s) %s "
+                    "(allowed via allow_participant_judge=True); Deal Reliability may be self-judged.",
+                    j_id,
+                    conflicts,
+                )
         seeds = list(dict.fromkeys(cfg.seeds))
         if len(seeds) != len(cfg.seeds):
             dupes = sorted({s for s in cfg.seeds if cfg.seeds.count(s) > 1})
