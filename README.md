@@ -79,7 +79,7 @@ uv run pytest -k "not soak_1000" -v
 
 ## Reglas oficiales de TI4 (desarrollo)
 
-[`tools/rules_rag/`](tools/rules_rag/README.md) busca en las reglas, FAQs y cartas oficiales para contrastar el motor: `tools/rules_rag/ti4 "space cannon"`. Los modelos que juegan no la ven. Origen y derechos de los textos en [`SOURCES.md`](tools/rules_rag/SOURCES.md).
+[`tools/rules_rag/`](tools/rules_rag/README.md) busca en las reglas, FAQs y cartas oficiales para contrastar el motor: `tools/rules_rag/ti4 "space cannon"`. Los modelos que juegan no la ven. Origen de los textos en [`SOURCES.md`](tools/rules_rag/SOURCES.md).
 
 ## Modelos 3D
 

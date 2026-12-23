@@ -22,4 +22,4 @@ El índice (`chunks.jsonl`, ignorado por git) se genera en la primera búsqueda.
 1. Busca la regla y la carta concreta. Precedencia: carta (la versión Codex más reciente) > LRR > Learn to Play. El FAQ comunitario no es oficial.
 2. Si TI4-Lite se aparta a propósito de la regla oficial, anótalo en `docs/SPEC.md` §3.
 
-Origen y derechos de los textos: [SOURCES.md](SOURCES.md).
+Origen de los textos: [SOURCES.md](SOURCES.md).

@@ -11,9 +11,3 @@ Obtenidos el 2026-12-19. Solo se incluye texto: ni los PDF ni sus imágenes.
 | `sources/cards_json/*.json` | Textos y datos de cartas | [AsyncTI4](https://github.com/AsyncTI4/TI4_map_generator_bot) |
 
 De los JSON de AsyncTI4 se han quitado las entradas que no son oficiales (*homebrew* y otras fuentes). Se conservan `base`, `pok`, `codex1`–`codex4` y `thunders_edge`.
-
-## Derechos
-
-Los textos pertenecen a sus autores. *Twilight Imperium* y sus reglas y cartas son de Fantasy Flight Games. Se incluyen con permiso, según ha confirmado el mantenedor del repositorio. Ese permiso no se extiende a terceros: ninguna licencia de este repositorio cubre `sources/`.
-
-La licencia de AsyncTI4 (Unlicense) solo cubre su software y sus herramientas, no los *art assets*.
