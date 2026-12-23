@@ -4,13 +4,53 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tibench.harness.metrics import compliance_from_counts, trace_compliance
 
 logger = logging.getLogger(__name__)
+
+# Tool-calling / interface errors where the model failed to produce a valid tool invocation or option ID.
+FORMAT_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "NO_TOOL_CALL",
+        "AMBIGUOUS_TOOL_CALL",
+        "MALFORMED_TOOL_JSON",
+        "UNKNOWN_TOOL",
+        "SCHEMA_VALIDATION_ERROR",
+        "INVALID_OPTION_ID",
+        "MODEL_OUTPUT_ERROR",
+    }
+)
+
+# Non-compliance / infrastructure / internal errors kept separate from format & rules rejections.
+NON_COMPLIANCE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "API_ERROR",
+        "OUTPUT_TRUNCATED",
+        "MODEL_REFUSAL",
+        "ENGINE_EXCEPTION",
+        "INTERNAL_ERROR",
+    }
+)
+
+
+def classify_rejection_error(code: str, error_class: str | None = None) -> Literal["format", "rules", "other"]:
+    """Classify a `validation_error.error` code into ``"format"``, ``"rules"``, or ``"other"``.
+
+    - ``"format"``: tool-calling / JSON / Pydantic schema / option-ID errors.
+    - ``"rules"``: game-state / legal-domain / phase / turn-budget / semantic-argument errors
+      (including ``INVALID_TOOL_ARGS``, emitted after schema validation passes).
+    - ``"other"``: non-compliance outcomes (truncation, refusal, API infra failure, engine/internal exception).
+    """
+    if error_class in ("infra", "truncation", "refusal") or code in NON_COMPLIANCE_ERROR_CODES:
+        return "other"
+    if code in FORMAT_ERROR_CODES:
+        return "format"
+    return "rules"
 
 
 @dataclass
@@ -35,11 +75,19 @@ class PlayerStrategicProfile:
     productions: int = 0
     techs_researched: int = 0
     action_cards_played: int = 0
+    transactions_accepted: int = 0  # accepted deals this seat participated in (proposer or target)
     llm_calls: int = 0
     legal_actions: int = 0  # rule_compliance numerator (see tibench.harness.metrics.compliance_from_counts)
     illegal_attempts: int = 0
     fallbacks_used: int = 0
     api_errors: int = 0
+    truncated_outputs: int = 0
+    refusals: int = 0
+    format_rejections: int = 0
+    rules_rejections: int = 0
+    rejections_by_code: dict[str, int] = field(default_factory=dict)
+    rejections_by_decision: dict[str, dict[str, int]] = field(default_factory=dict)
+    other_errors: dict[str, int] = field(default_factory=dict)
     cost_unknown_calls: int = 0  # model calls whose trace had cost_usd=null (unknown pricing)
     input_tokens: int = 0
     cache_read_tokens: int = 0
@@ -47,6 +95,10 @@ class PlayerStrategicProfile:
     output_tokens: int = 0
     cost_usd: float = 0.0
     total_latency_ms: float = 0.0
+
+    @property
+    def total_rejections(self) -> int:
+        return self.format_rejections + self.rules_rejections
 
     @property
     def tactic_efficiency(self) -> float | None:
@@ -116,11 +168,22 @@ class PlayerStrategicProfile:
             "productions": self.productions,
             "techs_researched": self.techs_researched,
             "action_cards_played": self.action_cards_played,
+            "transactions_accepted": self.transactions_accepted,
             "llm_calls": self.llm_calls,
             "legal_actions": self.legal_actions,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
             "api_errors": self.api_errors,
+            "truncated_outputs": self.truncated_outputs,
+            "refusals": self.refusals,
+            "format_rejections": self.format_rejections,
+            "rules_rejections": self.rules_rejections,
+            "rejections_by_code": dict(sorted(self.rejections_by_code.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "rejections_by_decision": {
+                dec: dict(sorted(codes.items(), key=lambda kv: (-kv[1], kv[0])))
+                for dec, codes in sorted(self.rejections_by_decision.items())
+            },
+            "other_errors": dict(sorted(self.other_errors.items(), key=lambda kv: (-kv[1], kv[0]))),
             "rule_compliance": round(self.rule_compliance, 4) if self.rule_compliance is not None else None,
             "cache_hit_rate": round(self.cache_hit_rate, 4),
             "cost_usd": round(self.cost_usd, 6),
@@ -142,6 +205,7 @@ class MatchAnalyticsReport:
     agendas_resolved: int
     total_combats: int
     per_player: dict[str, PlayerStrategicProfile] = field(default_factory=dict)
+    total_transactions_accepted: int = 0
     # "replay" = VPs reconstructed via engine apply_event (authoritative); "events" = best-effort mirror
     vp_authority: str = "events"
     vp_discrepancies: list[str] = field(default_factory=list)
@@ -152,7 +216,57 @@ class MatchAnalyticsReport:
     def vp_consistent(self) -> bool:
         return not self.vp_discrepancies
 
+    @property
+    def winner_label(self) -> str | None:
+        if self.winner and self.winner in self.per_player:
+            return self.per_player[self.winner].agent_label or None
+        return None
+
+    @property
+    def total_planets_claimed(self) -> int:
+        return sum(p.planets_claimed for p in self.per_player.values())
+
+    @property
+    def total_format_rejections(self) -> int:
+        return sum(p.format_rejections for p in self.per_player.values())
+
+    @property
+    def total_rules_rejections(self) -> int:
+        return sum(p.rules_rejections for p in self.per_player.values())
+
+    @property
+    def total_rejections(self) -> int:
+        return self.total_format_rejections + self.total_rules_rejections
+
+    @property
+    def rejections_by_code(self) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        for p in self.per_player.values():
+            counts.update(p.rejections_by_code)
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    @property
+    def rejections_by_decision(self) -> dict[str, dict[str, int]]:
+        merged: dict[str, Counter[str]] = {}
+        for p in self.per_player.values():
+            for dec, codes in p.rejections_by_decision.items():
+                merged.setdefault(dec, Counter()).update(codes)
+        return {
+            dec: dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+            for dec, c in sorted(merged.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+        }
+
+    @property
+    def other_errors_by_code(self) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        for p in self.per_player.values():
+            counts.update(p.other_errors)
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
     def to_dict(self) -> dict[str, Any]:
+        by_code = self.rejections_by_code
+        fmt_codes = {k: v for k, v in by_code.items() if classify_rejection_error(k) == "format"}
+        rule_codes = {k: v for k, v in by_code.items() if classify_rejection_error(k) == "rules"}
         return {
             "match_id": self.match_id,
             "seed": self.seed,
@@ -161,10 +275,22 @@ class MatchAnalyticsReport:
             "total_events": self.total_events,
             "completed": self.completed,
             "winner": self.winner,
+            "winner_label": self.winner_label,
             "end_reason": self.end_reason,
             "final_rankings": list(self.final_rankings),
             "agendas_resolved": self.agendas_resolved,
             "total_combats": self.total_combats,
+            "total_planets_claimed": self.total_planets_claimed,
+            "total_transactions_accepted": self.total_transactions_accepted,
+            "rejections": {
+                "total": self.total_rejections,
+                "format": self.total_format_rejections,
+                "rules": self.total_rules_rejections,
+                "by_code": by_code,
+                "by_category": {"format": fmt_codes, "rules": rule_codes},
+                "by_decision": self.rejections_by_decision,
+                "other_errors": self.other_errors_by_code,
+            },
             "vp_authority": self.vp_authority,
             "vp_consistent": self.vp_consistent,
             "vp_discrepancies": list(self.vp_discrepancies),
@@ -172,30 +298,101 @@ class MatchAnalyticsReport:
         }
 
     def to_markdown(self) -> str:
+        ordered = sorted(self.per_player.values(), key=lambda p: (p.rank if p.rank > 0 else 99, -p.vp_final, p.faction))
+        winner_str = f"`{self.winner}`"
+        if self.winner_label:
+            winner_str += f" (`{self.winner_label}`)"
+        if self.winner and self.winner in self.per_player:
+            winner_str += f", {self.per_player[self.winner].vp_final} VP"
         lines = [
             f"# Match Analytics: `{self.match_id}`",
             "",
-            f"- **Seed:** {self.seed} | **Players:** {self.num_players} | **Rounds:** {self.rounds_played} | **Winner:** `{self.winner}` ({self.end_reason or '?'})",
-            f"- **Events:** {self.total_events} | **Combats:** {self.total_combats} | **Agendas Resolved:** {self.agendas_resolved}",
+            f"- **Seed:** {self.seed} | **Players:** {self.num_players} | **Rounds:** {self.rounds_played} | **Winner:** {winner_str} ({self.end_reason or '?'})",
+            f"- **Events:** {self.total_events} | **Planets Claimed:** {self.total_planets_claimed} | **Combats:** {self.total_combats} | **Accepted Deals:** {self.total_transactions_accepted} | **Agendas Resolved:** {self.agendas_resolved}",
+            f"- **Rejections:** {self.total_rejections} total ({self.total_format_rejections} format, {self.total_rules_rejections} rules)",
         ]
+        other_errs = self.other_errors_by_code
+        total_fb = sum(p.fallbacks_used for p in ordered)
+        if other_errs or total_fb:
+            parts = [f"{k}={v}" for k, v in other_errs.items()]
+            if total_fb:
+                parts.append(f"fallbacks={total_fb}")
+            lines.append(f"- **Non-compliance / Fallbacks:** {', '.join(parts)}")
         if self.vp_discrepancies:
             lines.append(f"- **VP accounting discrepancies ({self.vp_authority}):** " + "; ".join(self.vp_discrepancies))
+
         lines += [
             "",
-            "| Rank | Faction | Agent | VP | Tempo | Planets | Tactic Eff. | Combat W% | Techs | Rule Comp. | Cost ($) |",
-            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Rank | Faction | Agent | VP | Tempo | Planets | Deals | Tactic Eff. | Combat W% | Techs | Rule Comp. | Rej (Fmt/Rule) | Cost ($) |",
+            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
-        ordered = sorted(self.per_player.values(), key=lambda p: (p.rank if p.rank > 0 else 99, -p.vp_final))
         for p in ordered:
             tempo = f"R{p.objective_tempo:.1f}" if p.objective_tempo is not None else "—"
             teff = f"{p.tactic_efficiency * 100:.0f}%" if p.tactic_efficiency is not None else "—"
             cwr = f"{p.combat_win_rate * 100:.0f}%" if p.combat_win_rate is not None else "—"
             rc = f"{p.rule_compliance * 100:.1f}%" if p.rule_compliance is not None else "—"
+            rej = f"{p.total_rejections} ({p.format_rejections}/{p.rules_rejections})"
             lines.append(
                 f"| {p.rank or '-'} | `{p.faction}` | `{p.agent_label or '-'}` | {p.vp_final} | {tempo} "
-                f"| {p.planets_claimed} | {teff} | {cwr} | {p.techs_researched} "
-                f"| {rc} | ${p.cost_usd:.4f} |"
+                f"| {p.planets_claimed} | {p.transactions_accepted} | {teff} | {cwr} | {p.techs_researched} "
+                f"| {rc} | {rej} | ${p.cost_usd:.4f} |"
             )
+
+        # --- VP Sources ---
+        vp_cols = _ordered_vp_sources(ordered)
+        lines += ["", "## VP Sources", ""]
+        if vp_cols:
+            lines.append("| Faction | Agent | VP | " + " | ".join(vp_cols) + " |")
+            lines.append("|---|---|---:|" + "---:|" * len(vp_cols))
+            for p in ordered:
+                vals = " | ".join(str(p.vp_sources.get(src, 0)) for src in vp_cols)
+                lines.append(f"| `{p.faction}` | `{p.agent_label or '-'}` | {p.vp_final} | {vals} |")
+        else:
+            lines.append("_No VPs scored._")
+
+        # --- Rejections Breakdown ---
+        by_code = self.rejections_by_code
+        lines += ["", "## Rejections", ""]
+        if by_code:
+            factions = [p.faction for p in ordered]
+            lines.append("### By Error Code (Format vs Rules)")
+            lines.append("")
+            lines.append("| Category | Error Code | Total | " + " | ".join(f"`{f}`" for f in factions) + " |")
+            lines.append("|---|---|---:|" + "---:|" * len(factions))
+            code_rows = sorted(
+                by_code.items(),
+                key=lambda kv: (0 if classify_rejection_error(kv[0]) == "format" else 1, -kv[1], kv[0]),
+            )
+            for code, total in code_rows:
+                cat = classify_rejection_error(code)
+                seat_vals = " | ".join(str(self.per_player[f].rejections_by_code.get(code, 0)) for f in factions)
+                lines.append(f"| {cat} | `{code}` | {total} | {seat_vals} |")
+
+            by_dec = self.rejections_by_decision
+            if by_dec:
+                lines += [
+                    "",
+                    "### By Decision Type",
+                    "",
+                    "| Decision Kind | Total | Format | Rules | By Seat | Error Codes |",
+                    "|---|---:|---:|---:|---|---|",
+                ]
+                for dec, codes in by_dec.items():
+                    tot = sum(codes.values())
+                    fmt_n = sum(v for k, v in codes.items() if classify_rejection_error(k) == "format")
+                    rule_n = tot - fmt_n
+                    seat_parts = [
+                        f"`{p.faction}`={sum(p.rejections_by_decision[dec].values())}"
+                        for p in ordered
+                        if dec in p.rejections_by_decision
+                    ]
+                    code_parts = [f"`{k}`={v}" for k, v in codes.items()]
+                    lines.append(
+                        f"| `{dec}` | {tot} | {fmt_n} | {rule_n} | {', '.join(seat_parts)} | {', '.join(code_parts)} |"
+                    )
+        else:
+            lines.append("_No rejected actions._")
+
         lines.append("")
         return "\n".join(lines)
 
@@ -291,6 +488,7 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
     final_rankings: list[str] = []
     agendas_resolved = 0
     total_combats = 0
+    total_transactions_accepted = 0
     game_end_vps: dict[str, int] | None = None
 
     profiles: dict[str, PlayerStrategicProfile] = {}
@@ -475,11 +673,16 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     # The engine applies the *pending* transaction's bundles (not the resolve payload).
                     tx = pending_tx
                     pending_tx = None
-                    if p.get("accepted"):
+                    if p.get("accepted") and not p.get("failed"):
+                        total_transactions_accepted += 1
                         if tx is None:
                             tx = p  # Legacy logs: bundles echoed in the resolve payload
-                        prop = tx.get("proposer")
-                        targ = tx.get("target")
+                        prop = tx.get("proposer") or p.get("proposer")
+                        targ = tx.get("target") or p.get("target")
+                        if prop:
+                            ensure(prop).transactions_accepted += 1
+                        if targ and targ != prop:
+                            ensure(targ).transactions_accepted += 1
                         if prop and targ:
                             heur_support_transfer(prop, targ, tx.get("offer") or {}, rnd)
                             heur_support_transfer(targ, prop, tx.get("request") or {}, rnd)
@@ -546,7 +749,15 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                 if not fid:
                     continue
                 prof = ensure(fid)
+                if not prof.agent_label:
+                    prov = rec.get("provider")
+                    mid = rec.get("model_id")
+                    if prov and mid:
+                        prof.agent_label = f"{prov}:{mid}"
+                    elif mid:
+                        prof.agent_label = str(mid)
                 verr = rec.get("validation_error")
+                err_class = rec.get("error_class")
                 is_api_error = bool(rec.get("api_error")) or (
                     isinstance(verr, dict) and verr.get("error") == "API_ERROR"
                 )
@@ -564,6 +775,35 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     prof.illegal_attempts += 1
                 elif verdict == "legal":
                     prof.legal_actions += 1
+                if not rec.get("fallback_used"):
+                    err_code: str | None = None
+                    if isinstance(verr, dict) and verr.get("error"):
+                        err_code = str(verr["error"])
+                    elif verr:
+                        err_code = str(verr)
+                    elif is_api_error:
+                        err_code = "API_ERROR"
+                    elif err_class == "truncation":
+                        err_code = "OUTPUT_TRUNCATED"
+                    elif err_class == "refusal" or rec.get("refusal"):
+                        err_code = "MODEL_REFUSAL"
+                    if err_code is not None:
+                        cat = classify_rejection_error(err_code, err_class if isinstance(err_class, str) else None)
+                        if cat == "other":
+                            prof.other_errors[err_code] = prof.other_errors.get(err_code, 0) + 1
+                            if err_code == "OUTPUT_TRUNCATED" or err_class == "truncation":
+                                prof.truncated_outputs += 1
+                            elif err_code == "MODEL_REFUSAL" or err_class == "refusal" or rec.get("refusal"):
+                                prof.refusals += 1
+                        else:
+                            if cat == "format":
+                                prof.format_rejections += 1
+                            else:
+                                prof.rules_rejections += 1
+                            prof.rejections_by_code[err_code] = prof.rejections_by_code.get(err_code, 0) + 1
+                            dec_kind = str(rec.get("decision_kind") or "unknown")
+                            dec_map = prof.rejections_by_decision.setdefault(dec_kind, {})
+                            dec_map[err_code] = dec_map.get(err_code, 0) + 1
                 prof.input_tokens += int(rec.get("input_tokens") or 0)
                 prof.cache_read_tokens += int(rec.get("cache_read_tokens") or 0)
                 prof.cache_write_tokens += int(rec.get("cache_write_tokens") or 0)
@@ -650,11 +890,285 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
         final_rankings=final_rankings,
         agendas_resolved=agendas_resolved,
         total_combats=total_combats,
+        total_transactions_accepted=total_transactions_accepted,
         per_player=profiles,
         vp_authority=authority,
         vp_discrepancies=discrepancies,
         end_reason=end_reason,
     )
+
+
+_VP_SOURCE_ORDER = (
+    "stage_i",
+    "stage_ii",
+    "secret_action",
+    "secret_status",
+    "secret_agenda",
+    "secret",
+    "custodians",
+    "support",
+    "imperial",
+    "agenda",
+    "action_card",
+    "objective",
+    "initial",
+    "other",
+)
+
+
+def _ordered_vp_sources(profiles: list[PlayerStrategicProfile]) -> list[str]:
+    present = {src for p in profiles for src, val in p.vp_sources.items() if val != 0}
+    ordered = [s for s in _VP_SOURCE_ORDER if s in present]
+    extras = sorted(present - set(ordered))
+    return ordered + extras
+
+
+def aggregate_match_analyses(reports: list[MatchAnalyticsReport]) -> dict[str, Any]:
+    """Aggregate multiple ``MatchAnalyticsReport`` objects by match, by agent/model, and by rejection code/decision."""
+    per_agent: dict[str, dict[str, Any]] = {}
+    all_codes: Counter[str] = Counter()
+    all_other: Counter[str] = Counter()
+    by_decision: dict[str, Counter[str]] = {}
+    decision_by_agent: dict[str, Counter[str]] = {}
+    matches_summary: list[dict[str, Any]] = []
+
+    for rep in reports:
+        matches_summary.append(
+            {
+                "match_id": rep.match_id,
+                "seed": rep.seed,
+                "num_players": rep.num_players,
+                "rounds_played": rep.rounds_played,
+                "completed": rep.completed,
+                "winner": rep.winner,
+                "winner_label": rep.winner_label,
+                "winner_vp": rep.per_player[rep.winner].vp_final if rep.winner in rep.per_player else None,
+                "end_reason": rep.end_reason,
+                "total_planets_claimed": rep.total_planets_claimed,
+                "total_combats": rep.total_combats,
+                "total_transactions_accepted": rep.total_transactions_accepted,
+                "format_rejections": rep.total_format_rejections,
+                "rules_rejections": rep.total_rules_rejections,
+                "total_rejections": rep.total_rejections,
+            }
+        )
+        for p in rep.per_player.values():
+            key = p.agent_label or p.faction
+            slot = per_agent.setdefault(
+                key,
+                {
+                    "agent": key,
+                    "matches": 0,
+                    "wins": 0,
+                    "total_vp": 0,
+                    "vp_sources": Counter(),
+                    "planets_claimed": 0,
+                    "combats_total": 0,
+                    "transactions_accepted": 0,
+                    "legal_actions": 0,
+                    "illegal_attempts": 0,
+                    "format_rejections": 0,
+                    "rules_rejections": 0,
+                    "fallbacks_used": 0,
+                    "api_errors": 0,
+                    "truncated_outputs": 0,
+                    "refusals": 0,
+                    "rejections_by_code": Counter(),
+                    "rejections_by_decision": {},
+                    "other_errors": Counter(),
+                    "cost_usd": 0.0,
+                },
+            )
+            slot["matches"] += 1
+            if p.won:
+                slot["wins"] += 1
+            slot["total_vp"] += p.vp_final
+            slot["vp_sources"].update(p.vp_sources)
+            slot["planets_claimed"] += p.planets_claimed
+            slot["combats_total"] += p.combats_initiated + p.combats_defended
+            slot["transactions_accepted"] += p.transactions_accepted
+            slot["legal_actions"] += p.legal_actions
+            slot["illegal_attempts"] += p.illegal_attempts
+            slot["format_rejections"] += p.format_rejections
+            slot["rules_rejections"] += p.rules_rejections
+            slot["fallbacks_used"] += p.fallbacks_used
+            slot["api_errors"] += p.api_errors
+            slot["truncated_outputs"] += p.truncated_outputs
+            slot["refusals"] += p.refusals
+            slot["rejections_by_code"].update(p.rejections_by_code)
+            slot["other_errors"].update(p.other_errors)
+            slot["cost_usd"] += p.cost_usd
+            all_codes.update(p.rejections_by_code)
+            all_other.update(p.other_errors)
+            for dec, codes in p.rejections_by_decision.items():
+                by_decision.setdefault(dec, Counter()).update(codes)
+                decision_by_agent.setdefault(dec, Counter())[key] += sum(codes.values())
+                slot["rejections_by_decision"].setdefault(dec, Counter()).update(codes)
+
+    agents_out: dict[str, dict[str, Any]] = {}
+    for key, s in sorted(
+        per_agent.items(),
+        key=lambda kv: (-kv[1]["wins"], -(kv[1]["total_vp"] / max(1, kv[1]["matches"])), kv[0]),
+    ):
+        m = max(1, s["matches"])
+        rc = compliance_from_counts(s["legal_actions"], s["illegal_attempts"])
+        agents_out[key] = {
+            "agent": key,
+            "matches": s["matches"],
+            "wins": s["wins"],
+            "avg_vp": round(s["total_vp"] / m, 2),
+            "vp_sources": {k: v for k, v in s["vp_sources"].items() if v != 0},
+            "planets_claimed": s["planets_claimed"],
+            "avg_planets": round(s["planets_claimed"] / m, 2),
+            "combats_total": s["combats_total"],
+            "transactions_accepted": s["transactions_accepted"],
+            "legal_actions": s["legal_actions"],
+            "illegal_attempts": s["illegal_attempts"],
+            "rule_compliance": round(rc, 4) if rc is not None else None,
+            "format_rejections": s["format_rejections"],
+            "rules_rejections": s["rules_rejections"],
+            "total_rejections": s["format_rejections"] + s["rules_rejections"],
+            "fallbacks_used": s["fallbacks_used"],
+            "api_errors": s["api_errors"],
+            "truncated_outputs": s["truncated_outputs"],
+            "refusals": s["refusals"],
+            "rejections_by_code": dict(sorted(s["rejections_by_code"].items(), key=lambda kv: (-kv[1], kv[0]))),
+            "rejections_by_decision": {
+                dec: dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+                for dec, c in sorted(s["rejections_by_decision"].items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+            },
+            "other_errors": dict(sorted(s["other_errors"].items(), key=lambda kv: (-kv[1], kv[0]))),
+            "cost_usd": round(s["cost_usd"], 6),
+        }
+
+    by_code_sorted = dict(sorted(all_codes.items(), key=lambda kv: (-kv[1], kv[0])))
+    fmt_total = sum(v for k, v in by_code_sorted.items() if classify_rejection_error(k) == "format")
+    rules_total = sum(v for k, v in by_code_sorted.items() if classify_rejection_error(k) == "rules")
+    by_dec_sorted = {
+        dec: dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+        for dec, c in sorted(by_decision.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+    }
+    return {
+        "match_count": len(reports),
+        "matches": matches_summary,
+        "per_agent": agents_out,
+        "rejections": {
+            "total": fmt_total + rules_total,
+            "format": fmt_total,
+            "rules": rules_total,
+            "by_code": by_code_sorted,
+            "by_category": {
+                "format": {k: v for k, v in by_code_sorted.items() if classify_rejection_error(k) == "format"},
+                "rules": {k: v for k, v in by_code_sorted.items() if classify_rejection_error(k) == "rules"},
+            },
+            "by_decision": by_dec_sorted,
+            "decision_by_agent": {
+                dec: dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+                for dec, c in decision_by_agent.items()
+            },
+            "other_errors": dict(sorted(all_other.items(), key=lambda kv: (-kv[1], kv[0]))),
+        },
+    }
+
+
+def format_multi_match_markdown(reports: list[MatchAnalyticsReport], *, include_per_match: bool = False) -> str:
+    """Render an aggregated Markdown report across multiple matches (plus optional per-match details)."""
+    agg = aggregate_match_analyses(reports)
+    rej = agg["rejections"]
+    lines = [
+        f"# Multi-Match Analytics ({agg['match_count']} matches)",
+        "",
+        f"- **Total Planets Claimed:** {sum(m['total_planets_claimed'] for m in agg['matches'])} "
+        f"| **Total Combats:** {sum(m['total_combats'] for m in agg['matches'])} "
+        f"| **Total Accepted Deals:** {sum(m['total_transactions_accepted'] for m in agg['matches'])}",
+        f"- **Total Rejections:** {rej['total']} ({rej['format']} format, {rej['rules']} rules)",
+    ]
+    if rej["other_errors"]:
+        parts = [f"{k}={v}" for k, v in rej["other_errors"].items()]
+        lines.append(f"- **Non-compliance Errors:** {', '.join(parts)}")
+
+    # 1. Per-match summary
+    lines += [
+        "",
+        "## Matches",
+        "",
+        "| Match | Winner (Agent) | VP | Rounds | Planets | Combats | Deals | Rej (Fmt/Rule) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for m in agg["matches"]:
+        w = f"`{m['winner']}`" + (f" (`{m['winner_label']}`)" if m["winner_label"] else "")
+        vp = str(m["winner_vp"]) if m["winner_vp"] is not None else "—"
+        rj = f"{m['total_rejections']} ({m['format_rejections']}/{m['rules_rejections']})"
+        lines.append(
+            f"| `{m['match_id']}` | {w} | {vp} | {m['rounds_played']} | {m['total_planets_claimed']} "
+            f"| {m['total_combats']} | {m['total_transactions_accepted']} | {rj} |"
+        )
+
+    # 2. Per-agent summary (with VP sources)
+    agents = list(agg["per_agent"].values())
+    present_vp = {src for a in agents for src, val in a["vp_sources"].items() if val != 0}
+    vp_cols = [s for s in _VP_SOURCE_ORDER if s in present_vp] + sorted(present_vp - set(_VP_SOURCE_ORDER))
+    lines += [
+        "",
+        "## By Model / Agent",
+        "",
+        "| Agent | Matches | Wins | Avg VP | Planets | Deals | Rule Comp. | Rej (Fmt/Rule) | VP Sources |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for a in agents:
+        rc = f"{a['rule_compliance'] * 100:.1f}%" if a["rule_compliance"] is not None else "—"
+        rj = f"{a['total_rejections']} ({a['format_rejections']}/{a['rules_rejections']})"
+        vp_src_str = ", ".join(f"{s}={a['vp_sources'][s]}" for s in vp_cols if a["vp_sources"].get(s, 0) != 0) or "—"
+        lines.append(
+            f"| `{a['agent']}` | {a['matches']} | {a['wins']} | {a['avg_vp']:.2f} | {a['planets_claimed']} "
+            f"| {a['transactions_accepted']} | {rc} | {rj} | {vp_src_str} |"
+        )
+
+    # 3. Rejections by error code across agents
+    lines += ["", "## Rejections", ""]
+    if rej["by_code"]:
+        agent_keys = [a["agent"] for a in agents]
+        lines += [
+            "### By Error Code (Format vs Rules)",
+            "",
+            "| Category | Error Code | Total | " + " | ".join(f"`{k}`" for k in agent_keys) + " |",
+            "|---|---|---:|" + "---:|" * len(agent_keys),
+        ]
+        code_rows = sorted(
+            rej["by_code"].items(),
+            key=lambda kv: (0 if classify_rejection_error(kv[0]) == "format" else 1, -kv[1], kv[0]),
+        )
+        for code, total in code_rows:
+            cat = classify_rejection_error(code)
+            vals = " | ".join(str(agg["per_agent"][k]["rejections_by_code"].get(code, 0)) for k in agent_keys)
+            lines.append(f"| {cat} | `{code}` | {total} | {vals} |")
+
+        if rej["by_decision"]:
+            lines += [
+                "",
+                "### By Decision Type",
+                "",
+                "| Decision Kind | Total | Format | Rules | By Agent | Error Codes |",
+                "|---|---:|---:|---:|---|---|",
+            ]
+            for dec, codes in rej["by_decision"].items():
+                tot = sum(codes.values())
+                fmt_n = sum(v for k, v in codes.items() if classify_rejection_error(k) == "format")
+                rule_n = tot - fmt_n
+                agent_parts = [f"`{k}`={v}" for k, v in rej["decision_by_agent"].get(dec, {}).items()]
+                code_parts = [f"`{k}`={v}" for k, v in codes.items()]
+                lines.append(
+                    f"| `{dec}` | {tot} | {fmt_n} | {rule_n} | {', '.join(agent_parts)} | {', '.join(code_parts)} |"
+                )
+    else:
+        lines.append("_No rejected actions._")
+
+    if include_per_match:
+        for rep in reports:
+            lines += ["", "---", "", rep.to_markdown().rstrip()]
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _faction(fid: str) -> Any:

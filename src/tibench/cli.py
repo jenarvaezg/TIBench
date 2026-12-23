@@ -1,9 +1,10 @@
-"""Command-line interface for TI4-Bench (simulate, verify-replay, view)."""
+"""Command-line interface for TI4-Bench (simulate, verify-replay, analyze, view)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import glob
 import http.server
 import importlib
 import inspect
@@ -22,8 +23,11 @@ from tibench.engine.replay import LegacySchemaError, verify_log
 from tibench.eval import (
     MIN_DEAL_RELIABILITY_SAMPLE,
     PromiseJudgeBackend,
+    aggregate_match_analyses,
+    analyze_match,
     analyze_match_diplomacy,
     evaluate_deal_reliability,
+    format_multi_match_markdown,
 )
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
 from tibench.harness.adapters import REASONING_EFFORTS, GenerationSettings, HarnessInfraError
@@ -372,6 +376,75 @@ def _load_judge(spec: str | None) -> PromiseJudgeBackend | None:
     except ValueError as exc:
         raise ValueError(f"--judge '{spec}' did not produce a PromiseJudgeBackend: {exc}") from None
     return judge
+
+
+def _resolve_analyze_paths(raw_args: list[str]) -> list[Path]:
+    """Expand file paths, directories, and glob patterns into an ordered, deduplicated list of log paths."""
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        key = p.resolve()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(p)
+
+    for raw in raw_args:
+        if glob.has_magic(raw):
+            matches = [Path(m) for m in sorted(glob.glob(raw)) if Path(m).is_file()]
+            if not matches:
+                raise FileNotFoundError(f"no files matched pattern: {raw}")
+            # If a glob spans a tournament directory containing errors.jsonl, prefer actual match logs when any exist.
+            match_logs = [m for m in matches if _is_match_log(m)]
+            for m in (match_logs or matches):
+                _add(m)
+            continue
+        p = Path(raw)
+        if p.is_dir():
+            match_logs = [f for f in sorted(p.glob("*.jsonl")) if f.is_file() and _is_match_log(f)]
+            if not match_logs:
+                raise FileNotFoundError(f"no match .jsonl logs found in directory: {raw}")
+            for f in match_logs:
+                _add(f)
+        elif p.is_file():
+            _add(p)
+        else:
+            raise FileNotFoundError(f"log file not found: {raw}")
+    return resolved
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    """Analyze one or more match .jsonl logs (VP sources, rejections by code/decision, match summary)."""
+    try:
+        paths = _resolve_analyze_paths(args.logs)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    reports = []
+    for p in paths:
+        try:
+            reports.append(analyze_match(p))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(f"ERROR: could not analyze {p}: {exc}", file=sys.stderr)
+            return 1
+
+    if len(reports) == 1:
+        if args.json:
+            print(json.dumps(reports[0].to_dict(), indent=2))
+        else:
+            print(reports[0].to_markdown(), end="")
+    else:
+        if args.json:
+            print(
+                json.dumps(
+                    {"matches": [r.to_dict() for r in reports], "aggregate": aggregate_match_analyses(reports)},
+                    indent=2,
+                )
+            )
+        else:
+            print(format_multi_match_markdown(reports, include_per_match=args.per_match), end="")
+    return 0
 
 
 def cmd_eval_diplomacy(args: argparse.Namespace) -> int:
@@ -773,6 +846,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Also rebuild the engine from the header and re-run the logged actions; events must be identical",
     )
     p_ver.set_defaults(func=cmd_verify_replay)
+
+    p_analyze = sub.add_parser(
+        "analyze",
+        help="Analyze .jsonl match log(s): rejections by error code/decision (format vs rules), VP sources, and match summary",
+    )
+    p_analyze.add_argument(
+        "logs",
+        nargs="+",
+        type=str,
+        help="Path(s) to .jsonl match log(s), directory, or glob pattern",
+    )
+    p_analyze.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown")
+    p_analyze.add_argument(
+        "--per-match",
+        action="store_true",
+        help="When analyzing multiple logs, also append each individual match's full Markdown report",
+    )
+    p_analyze.set_defaults(func=cmd_analyze)
 
     p_diplo = sub.add_parser("eval-diplomacy", help="Compute Diplomacy Initiative & Deal Reliability from a .jsonl log")
     p_diplo.add_argument("log", type=str, help="Path to .jsonl match log")

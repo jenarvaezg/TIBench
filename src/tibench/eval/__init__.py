@@ -26,14 +26,21 @@ from tibench.eval.judge import (
     uncached_candidate_count,
 )
 from tibench.eval.match_analytics import (
+    FORMAT_ERROR_CODES,
+    NON_COMPLIANCE_ERROR_CODES,
     MatchAnalyticsReport,
     PlayerStrategicProfile,
+    aggregate_match_analyses,
     analyze_match,
+    classify_rejection_error,
+    format_multi_match_markdown,
 )
 
 __all__ = [
+    "FORMAT_ERROR_CODES",
     "JUDGE_PROMPT_VERSION",
     "MIN_DEAL_RELIABILITY_SAMPLE",
+    "NON_COMPLIANCE_ERROR_CODES",
     "DealJudgeReport",
     "HeuristicPromiseJudge",
     "JudgeVerdict",
@@ -45,11 +52,14 @@ __all__ = [
     "PromiseAuditRecord",
     "PromiseCandidate",
     "PromiseJudgeBackend",
+    "aggregate_match_analyses",
     "analyze_match",
     "analyze_match_diplomacy",
+    "classify_rejection_error",
     "derive_card_targets",
     "evaluate_deal_reliability",
     "extract_promise_candidates",
+    "format_multi_match_markdown",
     "heuristic_verdict",
     "hostile_card_targets",
     "is_hostility_declaration",
