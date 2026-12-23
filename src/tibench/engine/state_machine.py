@@ -2657,9 +2657,10 @@ class GameEngine:
                         continue
                     techs = set(self.state.players[b_target].technologies)
                     if is_hit_assignment_trivial(fleet, b_target, techs, b_hits, b_nf):
+                        had_non_fighter = fleet.total_non_fighter_ships() > 0
                         auto_a = auto_assign_hits(fleet, b_target, techs, b_hits, b_nf)
                         self._apply_hit_assignments_events(b_target, tac.target_system, auto_a, direct_hit_opponent=b_shooter)
-                        if not self.state.systems[tac.target_system].has_ships(b_target):
+                        if had_non_fighter and not self.state.systems[tac.target_system].has_non_fighter_ships(b_target):
                             self._try_score_action_secret(b_shooter, "turn_their_fleets_to_dust")
                         if self.state.reactive_stack:
                             paused = True
@@ -3095,10 +3096,15 @@ class GameEngine:
                 ok, msg = validate_hit_assignments(fleet, player_id, techs, hits, action.assign_hits, nf_only)
                 if not ok:
                     return self._fail("INVALID_HIT_ASSIGNMENT", msg)
+                had_non_fighter = fleet.total_non_fighter_ships() > 0
                 self._apply_hit_assignments_events(
                     player_id, tac.target_system, action.assign_hits, direct_hit_opponent=shooter
                 )
-                if shooter is not None and not self.state.systems[tac.target_system].has_ships(player_id):
+                if (
+                    shooter is not None
+                    and had_non_fighter
+                    and not self.state.systems[tac.target_system].has_non_fighter_ships(player_id)
+                ):
                     self._try_score_action_secret(shooter, "turn_their_fleets_to_dust")
             del tac_copy.space_cannon_pending[player_id]
             tac_copy.space_cannon_shooter = None

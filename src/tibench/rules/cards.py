@@ -279,7 +279,7 @@ OBJECTIVES: dict[str, ObjectiveDef] = {
     ),
     "turn_their_fleets_to_dust": ObjectiveDef(
         "turn_their_fleets_to_dust", "Turn Their Fleets to Dust", ObjectiveStage.SECRET_ACTION, 1,
-        "Use Space Cannon to destroy the last of a player's ships in a system.",
+        "Use Space Cannon to destroy the last of a player's non-fighter ships in the active system.",
     ),
     "unveil_flagship": ObjectiveDef(
         "unveil_flagship", "Unveil Flagship", ObjectiveStage.SECRET_ACTION, 1,
