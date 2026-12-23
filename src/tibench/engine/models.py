@@ -113,6 +113,10 @@ class SystemState(BaseModel):
         fleet = self.space_units.get(faction)
         return fleet is not None and fleet.total_ships() > 0
 
+    def has_non_fighter_ships(self, faction: FactionId) -> bool:
+        fleet = self.space_units.get(faction)
+        return fleet is not None and fleet.total_non_fighter_ships() > 0
+
     def clean_fleets(self) -> None:
         for f in list(self.space_units.keys()):
             self.space_units[f].clean()

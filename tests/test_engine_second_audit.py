@@ -167,6 +167,93 @@ def test_space_cannon_credit_stays_with_each_shooter(monkeypatch: pytest.MonkeyP
     assert "turn_their_fleets_to_dust" not in eng.state.players[later].scored_objectives
 
 
+def test_turn_their_fleets_to_dust_scores_when_fighters_remain_trivial(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #18: Graviton / trivial Space Cannon destroying last non-fighter scores even if fighters survive."""
+    eng = _to_action_phase(_engine())
+    _clear_board(eng)
+    # Pick a system with a planet so active player's Space Dock keeps the fighters alive after Carrier dies
+    sid = next(s.system_id for s in eng.state.systems.values() if s.planets and s.home_faction is None and s.system_id != "18_mecatol")
+    a = eng.state.turn_order[eng.state.active_player_idx]
+    shooter = _clockwise(eng, a)[1]
+    planet = eng.state.systems[sid].planets[0]
+    planet.owner = a
+    planet.units = {UnitType.SPACE_DOCK: 1}
+
+    def fake_roll(_rng: Any, _state: Any, s: FactionId, _t: FactionId, _sid: str) -> tuple[list[dict[str, Any]], int, bool]:
+        if s == shooter:
+            return [{"unit": "pds", "roll": 10, "target": 6, "mod": 0, "hit": True}], 1, True
+        return [], 0, False
+
+    monkeypatch.setattr(sm, "roll_space_cannon_against", fake_roll)
+    eng.state.systems[sid].space_units[a] = SpaceFleet(units={UnitType.CARRIER: 1, UnitType.FIGHTER: 2})
+    eng.state.players[shooter].secret_objectives = ["turn_their_fleets_to_dust"]
+    eng.state.players[shooter].scored_objectives = []
+    eng.state.tactical = TacticalContext(active_player=a, target_system=sid, stage="space_cannon_offense")
+    eng._advance_tactical()
+    assert eng.state.systems[sid].has_ships(a)  # fighters still alive via Space Dock capacity
+    assert not eng.state.systems[sid].has_non_fighter_ships(a)
+    assert "turn_their_fleets_to_dust" in eng.state.players[shooter].scored_objectives
+
+
+def test_turn_their_fleets_to_dust_scores_when_fighters_remain_manual(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #18: manual Space Cannon hit assignment destroying last non-fighter scores even if fighters remain."""
+    eng = _to_action_phase(_engine())
+    _clear_board(eng)
+    sid = next(s.system_id for s in eng.state.systems.values() if s.planets and s.home_faction is None and s.system_id != "18_mecatol")
+    a = eng.state.turn_order[eng.state.active_player_idx]
+    shooter = _clockwise(eng, a)[1]
+    planet = eng.state.systems[sid].planets[0]
+    planet.owner = a
+    planet.units = {UnitType.SPACE_DOCK: 1}
+
+    def fake_roll(_rng: Any, _state: Any, s: FactionId, _t: FactionId, _sid: str) -> tuple[list[dict[str, Any]], int, bool]:
+        if s == shooter:
+            return [{"unit": "pds", "roll": 10, "target": 6, "mod": 0, "hit": True}], 1, False
+        return [], 0, False
+
+    monkeypatch.setattr(sm, "roll_space_cannon_against", fake_roll)
+    eng.state.systems[sid].space_units[a] = SpaceFleet(units={UnitType.CARRIER: 1, UnitType.FIGHTER: 2})
+    eng.state.players[shooter].secret_objectives = ["turn_their_fleets_to_dust"]
+    eng.state.players[shooter].scored_objectives = []
+    eng.state.tactical = TacticalContext(active_player=a, target_system=sid, stage="space_cannon_offense")
+    eng._advance_tactical()
+    assert eng.state.tactical is not None and a in eng.state.tactical.space_cannon_pending
+    res = eng.step(a, CombatDecisionAction(assign_hits=[HitAssignment(unit_type=UnitType.CARRIER, action="destroy", count=1)]))
+    assert res.ok, res.error_message
+    assert eng.state.systems[sid].has_ships(a)
+    assert not eng.state.systems[sid].has_non_fighter_ships(a)
+    assert "turn_their_fleets_to_dust" in eng.state.players[shooter].scored_objectives
+
+
+def test_turn_their_fleets_to_dust_does_not_score_on_fighter_only_fleet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #18: destroying fighters when the target had no non-fighter ships must not score the secret."""
+    eng = _to_action_phase(_engine())
+    _clear_board(eng)
+    sid = next(s.system_id for s in eng.state.systems.values() if s.planets and s.home_faction is None and s.system_id != "18_mecatol")
+    a = eng.state.turn_order[eng.state.active_player_idx]
+    shooter = _clockwise(eng, a)[1]
+    planet = eng.state.systems[sid].planets[0]
+    planet.owner = a
+    planet.units = {UnitType.SPACE_DOCK: 1}
+
+    def fake_roll(_rng: Any, _state: Any, s: FactionId, _t: FactionId, _sid: str) -> tuple[list[dict[str, Any]], int, bool]:
+        if s == shooter:
+            return [
+                {"unit": "pds", "roll": 10, "target": 6, "mod": 0, "hit": True},
+                {"unit": "pds", "roll": 10, "target": 6, "mod": 0, "hit": True},
+            ], 2, False
+        return [], 0, False
+
+    monkeypatch.setattr(sm, "roll_space_cannon_against", fake_roll)
+    eng.state.systems[sid].space_units[a] = SpaceFleet(units={UnitType.FIGHTER: 2})
+    eng.state.players[shooter].secret_objectives = ["turn_their_fleets_to_dust"]
+    eng.state.players[shooter].scored_objectives = []
+    eng.state.tactical = TacticalContext(active_player=a, target_system=sid, stage="space_cannon_offense")
+    eng._advance_tactical()
+    assert not eng.state.systems[sid].has_ships(a)
+    assert "turn_their_fleets_to_dust" not in eng.state.players[shooter].scored_objectives
+
+
 # ---------------------------------------------------------------------------
 # 3. Tech specialty planets used to skip a prerequisite are exhausted (event-sourced)
 # ---------------------------------------------------------------------------
