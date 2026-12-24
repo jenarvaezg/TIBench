@@ -616,11 +616,14 @@ def _decision_call_guide(
                 lines.append('  -> activate_system({"system_id": "<id from legal_domain.activatable_systems>"})')
             if unex:
                 lines.append(
-                    '  -> play_strategy_card({"card_id": "<unexhausted card>", ...}) (per-card args in the tool schema; '
-                    "technology REQUIRES target=tech_id)"
+                    '  -> play_strategy_card({"card_id": "<unexhausted card>", ...}) (omit unused fields; '
+                    "use exact IDs from legal_domain.strategy_card_targets / eligible_techs; technology REQUIRES target=tech_id)"
                 )
             if comps:
-                lines.append(f'  -> play_component({{"component_id": "<one of {comps}>"}})')
+                lines.append(
+                    f'  -> play_component({{"component_id": "<one of {comps}>", ...}}) (omit unused fields; '
+                    "use exact IDs from legal_domain.component_targets)"
+                )
             if tx_partners and aux_budget_remaining > 0:
                 lines.append(
                     f"  -> optional aux: send_message / propose_transaction (partners: {tx_partners})"
@@ -655,7 +658,7 @@ def _decision_call_guide(
         room = legal_domain.get("remaining_fleet_supply_room", 0)
         lines = [
             f"Moving into [{legal_domain['target_system']}]. Fleet supply room: {room} non-fighter ship(s).",
-            "RULE: Only ships with capacity>0 (e.g. carrier/dreadnought/flagship) can carry fighters or pickup_infantry; never exceed reachable_ships counts.",
+            "RULE: Only ships with capacity>0 (e.g. carrier/dreadnought/flagship) can carry fighters or pickup_infantry; never exceed reachable_ships counts. Put ONLY unit types in `units`; put planet_ids in `pickup_infantry`.",
             'Format: move_ships({"moves": [{"from_system": "<src>", "units": {"carrier": 1, "fighter": 2}, "pickup_infantry": {"<own_planet>": 2}}]})',
             'To skip movement (e.g. only producing here): move_ships({"moves": []})',
         ]

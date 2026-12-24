@@ -489,7 +489,53 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             )
         ]
 
-        return {
+        # Factual legal targets for the player's currently unexhausted strategy card(s) and components (#13)
+        mine_planets = sorted(p.planet_id for p in controlled_planets(state, pid))
+        sc_targets: dict[str, Any] = {}
+        for card_str in unex:
+            if card_str == StrategyCardId.WARFARE.value:
+                sc_targets[card_str] = {
+                    "removable_token_systems": sorted(
+                        sid for sid, s in state.systems.items() if pid in s.command_tokens
+                    )
+                }
+            elif card_str == StrategyCardId.IMPERIAL.value:
+                sc_targets[card_str] = {
+                    "scorable_public_objectives": [
+                        o for o in state.revealed_public_objectives if can_score_objective(state, pid, o)
+                    ]
+                }
+            elif card_str == StrategyCardId.POLITICS.value:
+                sc_targets[card_str] = {
+                    "valid_new_speakers": sorted(f.value for f in state.players if f != state.speaker)
+                }
+            elif card_str == StrategyCardId.DIPLOMACY.value:
+                sc_targets[card_str] = {
+                    "valid_systems": sorted(
+                        sid
+                        for sid, s in state.systems.items()
+                        if sid != "18_mecatol" and any(p.owner == pid for p in s.planets)
+                    ),
+                    "exhausted_planets": sorted(p.planet_id for p in controlled_planets(state, pid) if p.exhausted),
+                }
+            elif card_str == StrategyCardId.CONSTRUCTION.value:
+                sc_targets[card_str] = {"your_planets": mine_planets}
+            elif card_str == StrategyCardId.TRADE.value:
+                sc_targets[card_str] = {"other_factions": sorted(f.value for f in state.players if f != pid)}
+
+        comp_targets: dict[str, Any] = {}
+        if "orbital_drop" in comp_actions:
+            comp_targets["orbital_drop"] = {"your_planets": mine_planets}
+        if "unexpected_action" in comp_actions:
+            comp_targets["unexpected_action"] = {
+                "systems_with_your_tokens": sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
+            }
+        if "signal_jamming" in comp_actions:
+            comp_targets["signal_jamming"] = {
+                "other_factions": sorted(f.value for f in state.players if f != pid)
+            }
+
+        domain: dict[str, Any] = {
             "kind": kind,
             "can_pass": not unex,
             "unexhausted_strategy_cards": unex,
@@ -501,6 +547,11 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             "messages_remaining_in_window": max(0, 3 - state.message_counts_window.get(pid, 0)),
             "proposals_remaining_in_window": max(0, 3 - state.proposal_counts_window.get(pid, 0)),
         }
+        if sc_targets:
+            domain["strategy_card_targets"] = sc_targets
+        if comp_targets:
+            domain["component_targets"] = comp_targets
+        return domain
 
     if kind == "move_ships":
         assert state.tactical is not None

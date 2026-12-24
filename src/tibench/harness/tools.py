@@ -113,7 +113,10 @@ class MoveShipsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     moves: list[UnitMove] = Field(
         default_factory=list,
-        description="One entry per source system; units={type:count}; pickup_infantry={own_planet:count}. [] = no move.",
+        description=(
+            "One entry per source system. `units` maps ONLY unit types (e.g. carrier, fighter) to integer counts; "
+            "put planet_ids in `pickup_infantry` (NOT in `units`). [] = no move."
+        ),
     )
 
 
@@ -140,42 +143,53 @@ class TokenSplit(BaseModel):
 
 class PlayStrategyCardArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    card_id: StrategyCardId = Field(description="Your unexhausted strategy card.")
+    card_id: StrategyCardId = Field(description="Your unexhausted strategy card. Omit fields not used by this card.")
     target: str | None = Field(
         None,
         description=(
-            "technology: tech_id (REQUIRED); politics: new speaker; diplomacy: system_id; "
-            "construction: planet_id; warfare: system_id to lift your token from; imperial: objective_id; "
-            "trade: one faction for free secondary."
+            "Card-specific ID (omit if unused or no legal target): technology=eligible tech_id (REQUIRED); "
+            "politics=rival faction_id (not current speaker); diplomacy=system_id containing your planet (not 18_mecatol); "
+            "construction=your planet_id (not system_id); warfare=system_id containing your command token (omit if none); "
+            "imperial=scorable public objective_id (omit if none); trade=one rival faction_id for free secondary."
         ),
     )
     extra: str | None = Field(
         None,
         description=(
-            "technology: 2nd tech_id (+6 resources); construction: space_dock|pds (default space_dock); "
-            "diplomacy (Xxcha): Peace Accords planet_id."
+            "Optional (omit if unused): technology=2nd eligible tech_id (+6 resources); "
+            "construction='space_dock'|'pds' (default 'space_dock'); "
+            "diplomacy (Xxcha only)=unowned adjacent planet_id for Peace Accords."
         ),
     )
-    pds_planet: str | None = Field(None, description="construction: planet_id for the bonus PDS (default target).")
-    planets: list[str] | None = Field(None, description="diplomacy: up to 2 exhausted planet_ids to ready.")
-    players: list[FactionId] | None = Field(None, description="trade: factions that get the secondary free.")
+    pds_planet: str | None = Field(None, description="construction only: your planet_id for the bonus PDS (omit otherwise).")
+    planets: list[str] | None = Field(
+        None, description="diplomacy only: JSON array of up to 2 exhausted planet_ids to ready (omit otherwise)."
+    )
+    players: list[FactionId] | None = Field(
+        None, description="trade only: JSON array of rival faction_ids that get the secondary free (omit otherwise)."
+    )
     agenda_order: list[Literal["top", "bottom"]] | None = Field(
-        None, description="politics: top|bottom for each of the next 2 agendas."
+        None, description='politics only: JSON array of up to 2 strings ("top"|"bottom"), not a quoted string (omit otherwise).'
     )
     tokens: TokenSplit | None = Field(
         None,
-        description="leadership: tokens gained per pool; total = 3 + extra bought at 3 influence each (default 2/0/1).",
+        description="leadership only: tokens gained per pool; total = 3 + extra bought at 3 influence each (omit otherwise).",
     )
 
 
 class PlayComponentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    component_id: str = Field(description="orbital_drop or a COMPONENT action card id in your hand.")
+    component_id: str = Field(description="orbital_drop or a COMPONENT action card id in your hand. Omit unused fields.")
     target: str | None = Field(
         None,
-        description="orbital_drop: planet_id; focused_research: tech_id; unexpected_action/uprising/signal_jamming: system_id.",
+        description=(
+            "orbital_drop=your planet_id (NOT system_id); focused_research=eligible tech_id; "
+            "unexpected_action/uprising/signal_jamming=system_id."
+        ),
     )
-    target_faction: FactionId | None = Field(None, description="signal_jamming: faction that receives the token.")
+    target_faction: FactionId | None = Field(
+        None, description="signal_jamming ONLY: rival faction_id that receives the token (omit for all other components)."
+    )
 
 
 class AssignCombatHitsArgs(BaseModel):
@@ -421,7 +435,10 @@ def _validate_strategy_args(
         if args.target and args.target not in valid:
             return _arg_error(f"New speaker '{args.target}' is invalid.", f"Choose from {valid}")
         if args.agenda_order and len(args.agenda_order) > 2:
-            return _arg_error("agenda_order takes at most 2 entries (top|bottom).")
+            return _arg_error(
+                "agenda_order takes at most 2 entries (top|bottom).",
+                'Pass a JSON array of up to 2 strings, e.g. ["top", "bottom"], or omit agenda_order.',
+            )
     elif c == StrategyCardId.DIPLOMACY:
         if args.target:
             sys = state.systems.get(args.target)
@@ -450,7 +467,10 @@ def _validate_strategy_args(
         if args.target and args.target not in mine:
             return _arg_error(f"'{args.target}' is not a planet you control.", f"Yours: {_short_list(sorted(mine))}")
         if args.extra and args.extra not in ("space_dock", "pds"):
-            return _arg_error("construction `extra` must be 'space_dock' or 'pds'.")
+            return _arg_error(
+                "construction `extra` must be 'space_dock' or 'pds'.",
+                "Use extra='space_dock', extra='pds', or omit extra.",
+            )
         if args.pds_planet and args.pds_planet not in mine:
             return _arg_error(
                 f"pds_planet '{args.pds_planet}' is not a planet you control.",
@@ -460,12 +480,22 @@ def _validate_strategy_args(
         if args.target:
             tok = sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
             if args.target not in tok:
-                return _arg_error(f"No command token of yours in '{args.target}'.", f"Systems with your tokens: {tok}")
+                hint = (
+                    f"Systems with your tokens: {tok}"
+                    if tok
+                    else "You have no command tokens on the board; omit `target` to only redistribute tokens."
+                )
+                return _arg_error(f"No command token of yours in '{args.target}'.", hint)
     elif c == StrategyCardId.IMPERIAL:
         if args.target:
             scorable = [o for o in state.revealed_public_objectives if can_score_objective(state, pid, o)]
             if args.target not in scorable:
-                return _arg_error(f"Objective '{args.target}' is not scorable now.", f"Scorable: {scorable}")
+                hint = (
+                    f"Scorable: {scorable}"
+                    if scorable
+                    else "No public objective is scorable right now; omit `target` to draw a secret objective (or gain +1 VP for Mecatol)."
+                )
+                return _arg_error(f"Objective '{args.target}' is not scorable now.", hint)
     elif c == StrategyCardId.TRADE:
         bad = [f for f in ([args.target] if args.target else []) + [f.value for f in (args.players or [])] if f not in others]
         if bad:
@@ -477,17 +507,24 @@ def _validate_strategy_args(
         on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
         room = max(0, 16 - (pl_l.tactic_tokens + pl_l.fleet_tokens + pl_l.strategy_tokens) - on_board)
         min_free = min(3, room)
+        afford = (ready_influence(state, pid) + pl_l.trade_goods) // 3
+        max_total = min(3 + afford, room)
         if total < min_free:
-            return _arg_error(f"Leadership grants at least {min_free} token(s); your split totals {total}.")
+            return _arg_error(
+                f"Leadership grants at least {min_free} token(s); your split totals {total}.",
+                f"Make tactic+fleet+strategy between {min_free} and {max_total} (or omit tokens).",
+            )
         extra = max(0, total - 3)
         if extra > 0 and select_planets_for_spend(state, pid, extra * 3, "influence") is None:
-            afford = (ready_influence(state, pid) + pl_l.trade_goods) // 3
             return _arg_error(
                 f"{extra} extra token(s) cost {extra * 3} influence; you can afford {afford}.",
-                f"Make tactic+fleet+strategy <= {min(3 + afford, room)}.",
+                f"Make tactic+fleet+strategy <= {max_total}.",
             )
         if total > room:
-            return _arg_error(f"You can gain at most {room} token(s) (16-token limit); your split totals {total}.")
+            return _arg_error(
+                f"You can gain at most {room} token(s) (16-token limit); your split totals {total}.",
+                f"Make tactic+fleet+strategy <= {max_total}.",
+            )
     return None
 
 
@@ -523,13 +560,23 @@ def _validate_component_args(
         if args.target:
             sys = state.systems.get(args.target)
             if sys is None or sys.kind == "home":
-                return _arg_error(f"signal_jamming target '{args.target}' must be a non-home system.")
+                non_home = sorted(sid for sid, s in state.systems.items() if s.kind != "home")
+                return _arg_error(
+                    f"signal_jamming target '{args.target}' must be a non-home system.",
+                    f"Valid non-home systems: {_short_list(non_home)}",
+                )
     elif args.target_faction is not None:
-        return _arg_error("`target_faction` is only used by signal_jamming.")
+        return _arg_error(
+            "`target_faction` is only used by signal_jamming.",
+            "Omit `target_faction` unless component_id='signal_jamming'.",
+        )
     if cid == "orbital_drop" and args.target:
         mine = {p.planet_id for p in controlled_planets(state, pid)}
         if args.target not in mine:
-            return _arg_error(f"'{args.target}' is not a planet you control.")
+            return _arg_error(
+                f"'{args.target}' is not a planet you control.",
+                f"Controlled planet_ids (not system_id): {_short_list(sorted(mine))}",
+            )
     if cid == "unexpected_action" and args.target:
         tok = sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
         if args.target not in tok:
@@ -543,6 +590,25 @@ def _validate_component_args(
         if args.target not in cands:
             return _arg_error(f"uprising target '{args.target}' has no ready rival planet.", f"Valid: {_short_list(cands)}")
     return None
+
+
+def _schema_error_hint(tool_name: str, model_cls: type[BaseModel], exc: ValidationError) -> str:
+    """Return a factual schema hint tailored to common Pydantic validation errors (#13)."""
+    errs = exc.errors()
+    hints: list[str] = []
+    if any(e.get("type") == "extra_forbidden" for e in errs):
+        allowed_keys = sorted(model_cls.model_fields.keys())
+        hints.append(f"Allowed fields for '{tool_name}': {allowed_keys}.")
+    if any(e.get("type") == "list_type" for e in errs):
+        hints.append("Pass JSON arrays (e.g. [\"top\", \"bottom\"] or []), not quoted strings.")
+    if tool_name == "move_ships" and any("units" in (e.get("loc") or ()) for e in errs):
+        hints.append(
+            "In move_ships, `units` maps ONLY unit types (flagship, dreadnought, carrier, cruiser, destroyer, fighter, infantry) "
+            "to integer counts; put planet_ids in `pickup_infantry`."
+        )
+    if not hints:
+        return "Check required fields and exact IDs from Block 3."
+    return " ".join(hints)
 
 
 def parse_tool_call(
@@ -630,7 +696,7 @@ def parse_tool_call(
         return None, None, ValidationErrorDetail(
             error="SCHEMA_VALIDATION_ERROR",
             detail=f"Invalid arguments for '{tool_name}': {short_errs}",
-            hint="Check required fields and exact IDs from Block 3.",
+            hint=_schema_error_hint(tool_name, model_cls, exc),
         )
 
     # Auxiliary tools
