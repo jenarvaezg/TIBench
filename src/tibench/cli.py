@@ -35,6 +35,8 @@ from tibench.eval.judge import make_ollama_judge
 from tibench.harness import LLMAgent, create_adapter, run_harness_match
 from tibench.harness.adapters import REASONING_EFFORTS, GenerationSettings, HarnessInfraError
 from tibench.harness.options import SCAFFOLDING_MODES
+from tibench.mcp.server import McpStdioServer
+from tibench.mcp.session import McpMatchConfig, McpMatchSession, validate_mcp_config
 from tibench.rules.types import FactionId
 from tibench.tournament import TournamentConfig, TournamentRunner
 from tibench.tournament.runner import validate_judge
@@ -813,6 +815,81 @@ def cmd_view(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Serve TI4-Bench as an MCP (Model Context Protocol) JSON-RPC 2.0 stdio server (open-class)."""
+    # Keep stdout 100% clean for JSON-RPC frames; any diagnostic logging goes to stderr.
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
+
+    opp_overrides: dict[str, str] = {}
+    for item in args.opponent or []:
+        if "=" not in item:
+            print(
+                f"ERROR: --opponent must be '<faction>=<spec>', got '{item}'",
+                file=sys.stderr,
+            )
+            return 2
+        k, v = item.split("=", 1)
+        key = k.strip().lower()
+        if key in opp_overrides:
+            print(f"ERROR: --opponent given twice for faction '{key}'", file=sys.stderr)
+            return 2
+        opp_overrides[key] = v.strip()
+
+    mcp_seats: dict[str, str] = {}
+    seat_specs = args.seat or []
+    for idx, raw_seat in enumerate(seat_specs):
+        if "=" in raw_seat:
+            k, label = raw_seat.split("=", 1)
+            key = k.strip().lower()
+            lbl = label.strip()
+        else:
+            key = raw_seat.strip().lower()
+            lbl = args.agent_label if len(seat_specs) == 1 else f"{args.agent_label}-{idx + 1}"
+        if key in mcp_seats:
+            print(f"ERROR: --seat given twice for faction '{key}'", file=sys.stderr)
+            return 2
+        mcp_seats[key] = lbl
+
+    cfg = McpMatchConfig(
+        players=args.players,
+        seed=args.seed,
+        seat=next(iter(mcp_seats)) if len(mcp_seats) == 1 else "sol",
+        mcp_seats=mcp_seats,
+        default_opponent=args.opponents,
+        opponent_overrides=opp_overrides,
+        max_rounds=args.max_rounds,
+        scaffolding=args.scaffolding,
+        max_aux_calls_per_turn=args.max_aux_calls,
+        max_retries_opponents=args.max_retries,
+        agent_label=args.agent_label,
+        match_id=args.match_id,
+        out_path=args.out,
+        out_dir=args.out_dir,
+    )
+    try:
+        validate_mcp_config(cfg)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    session = McpMatchSession(default_config=cfg)
+    server = McpStdioServer(session, auto_start=args.auto_start)
+    try:
+        if args.transport == "http":
+            asyncio.run(server.run_http(host=args.host, port=args.port))
+        else:
+            asyncio.run(server.run_stdio())
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        print(f"ERROR: cannot listen on {args.host}:{args.port} ({exc.strerror or exc})", file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _load_dotenv()
     parser = argparse.ArgumentParser(prog="tibench", description="TI4-Bench CLI")
@@ -978,6 +1055,70 @@ def main(argv: list[str] | None = None) -> int:
     p_view.add_argument("--log", type=str, default=None, help="Optional .jsonl log to autoload")
     p_view.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
     p_view.set_defaults(func=cmd_view)
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run a stdio MCP (Model Context Protocol) server so Claude Code / Antigravity can play (open-class)",
+    )
+    p_mcp.add_argument("--players", type=int, choices=(4, 6), default=4)
+    p_mcp.add_argument("--seed", type=int, default=42)
+    p_mcp.add_argument(
+        "--seat",
+        action="append",
+        default=[],
+        help="External MCP seat(s): '<faction>' or '<faction>=<agent_label>' (repeatable for multi-seat HTTP; default: sol)",
+    )
+    p_mcp.add_argument(
+        "--opponents",
+        "--default",
+        dest="opponents",
+        type=str,
+        default="heuristic",
+        help="Default opponent spec (heuristic, random, first-option, mock:heuristic, ollama:<model>, ...)",
+    )
+    p_mcp.add_argument(
+        "--opponent",
+        action="append",
+        default=[],
+        help="Override one opponent seat, e.g. --opponent hacan=random",
+    )
+    p_mcp.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_mcp.add_argument("--max-retries", type=_positive_int, default=3, help="Model retry budget for LLM opponents")
+    p_mcp.add_argument(
+        "--scaffolding",
+        choices=SCAFFOLDING_MODES,
+        default="neutral",
+        help="neutral (default) or assisted",
+    )
+    p_mcp.add_argument(
+        "--max-aux-calls",
+        type=_non_negative_int,
+        default=None,
+        help="Optional per-turn aux budget for the MCP seat (omit for unbounded read-only inspect/lookup)",
+    )
+    p_mcp.add_argument(
+        "--agent-label",
+        type=str,
+        default="mcp:external",
+        help="Label logged for the MCP seat (e.g. mcp:claude-code, mcp:antigravity)",
+    )
+    p_mcp.add_argument("--match-id", type=str, default=None)
+    p_mcp.add_argument("--out", type=str, default=None, help="Explicit output .jsonl log path")
+    p_mcp.add_argument("--out-dir", type=str, default="logs", help="Output directory when --out is omitted")
+    p_mcp.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="Start the match immediately on server boot (otherwise client calls start_match)",
+    )
+    p_mcp.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="MCP transport: stdio (default) or local Streamable HTTP (POST /mcp)",
+    )
+    p_mcp.add_argument("--host", type=str, default="127.0.0.1", help="Bind host for --transport http")
+    p_mcp.add_argument("--port", type=_port, default=8766, help="Bind port for --transport http")
+    p_mcp.set_defaults(func=cmd_mcp)
 
     args = parser.parse_args(argv)
     return args.func(args)
