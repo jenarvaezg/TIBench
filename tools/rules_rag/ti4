@@ -1,0 +1,3 @@
+#!/bin/sh
+# Buscador de reglas TI4. Ej: ./ti4 "space cannon wormhole"   ./ti4 --grep Mahact   ./ti4 --id 128
+exec python3 -I "$(dirname "$0")/search.py" "$@"

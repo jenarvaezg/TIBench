@@ -14,3 +14,7 @@ build/
 *.egg-info/
 logs/*
 !logs/.gitkeep
+
+# Índice del buscador de reglas (se genera desde tools/rules_rag/sources/)
+tools/rules_rag/chunks.jsonl
+tools/rules_rag/chunks.tmp
