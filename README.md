@@ -20,6 +20,8 @@ Ver especificación completa y decisión arquitectónica **ADR-001 (Variant B)**
   - Calcula `Diplomacy Initiative` (tratos justos propuestos/aceptados; los mensajes no puntúan) y audita promesas no vinculantes escritas por el modelo (`Deal Reliability`, con `n` y *n/a* si `n < 5`) directamente desde los logs `.jsonl`. Definiciones en [SPEC §6](docs/SPEC.md).
 - **TournamentRunner (`src/tibench/tournament/`)**:
   - Rotación *duplicate bridge* (cuadrado latino de asientos y facciones por semilla) con ratings multijugador **Plackett-Luce** (ajuste MAP con *prior* gaussiano: `μ`, `σ`, `ordinal`), `P(A>B)` por pares, *tiers* de empates estadísticos, modo A/A (`--aa-sanity`), tope de presupuesto duro medido en vivo y reportes en JSON + Markdown + CSV.
+- **Servidor MCP (`src/tibench/mcp/`) — modo *open-class* para harnesses externos**:
+  - Servidor JSON-RPC 2.0 sobre `stdio` sin dependencias extra (`tibench mcp`) que expone las 16 tools Variant B + tools de sesión (`start_match`, `get_state`, `get_rules`, `get_match_summary`) para que **Claude Code**, **Antigravity** u otros clientes MCP jueguen partidas reales con logs esquema 2.0 verificables (`open_class: true`). Ver guía en [docs/MCP.md](docs/MCP.md).
 - **Visualizador Galáctico 3D Interactivo (`viewer/index.html`) — [Ver Demo 3D en vivo en GitHub Pages](https://jenarvaezg.github.io/TIBench/)**:
   - Motor **WebGL2 Instanced + WebAssembly** con **miniaturas 3D esculpidas de TI4**, **Hangar 3D / cargador `.STL` y `.OBJ`** (global o por facción), seguimiento en directo (`🔴 LIVE`), pestaña **Fichas**, inspector de sistemas, telemetría LLM y **Chat** diplomático sincronizado.
 
@@ -61,7 +63,10 @@ uv run python -m tibench.cli tournament --players 4 --seeds 1,2,3 --model mock:h
 #    Requiere un checkout del repo (sirve viewer/ y logs/ en 127.0.0.1); --log debe estar dentro de logs/.
 uv run python -m tibench.cli view --port 8765 --log logs/v2_variantb_4x_qwen7b.jsonl
 
-# 7. Lint y suite de tests
+# 7. Lanzar servidor MCP stdio para jugar desde Claude Code o Antigravity (ver docs/MCP.md)
+uv run python -m tibench.cli mcp --players 4 --seed 42 --seat sol --opponents heuristic --agent-label mcp:claude-code
+
+# 8. Lint y suite de tests
 uv run ruff check src tests
 uv run pytest -k "not soak_1000" -v
 ```
