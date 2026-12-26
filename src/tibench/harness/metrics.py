@@ -12,7 +12,7 @@ from tibench.rules.types import FactionId
 FALLBACK_RATE_WARN_THRESHOLD = 0.20
 
 
-READ_ONLY_AUX_TOOLS: frozenset[str] = frozenset({"inspect_system", "lookup_rule"})
+READ_ONLY_AUX_TOOLS: frozenset[str] = frozenset({"inspect_system", "lookup_rule", "update_notes"})
 
 
 def compliance_from_counts(legal_actions: int, illegal_attempts: int) -> float | None:
@@ -76,6 +76,7 @@ class PlayerHarnessMetrics:
     api_errors: int = 0  # Adapter/API exceptions (network, 4xx/5xx, SDK errors); not a rule violation
     aux_calls_used: int = 0
     inspect_calls: int = 0
+    notes_updates: int = 0
     messages_sent: int = 0
     transactions_proposed: int = 0
     transactions_accepted: int = 0
@@ -92,6 +93,7 @@ class PlayerHarnessMetrics:
     unpriced_calls: int = 0  # Calls whose model has no known price -> total cost is unknown
     total_latency_ms: float = 0.0
     scaffolding: str | None = None  # "neutral" | "assisted" for LLM seats, None for local bots
+    context_profile: str | None = None  # "compact" | "extended" for LLM seats, None for local bots
 
     @property
     def total_input_tokens(self) -> int:
@@ -169,6 +171,7 @@ class PlayerHarnessMetrics:
             "provider": self.provider,
             "model_id": self.model_id,
             "scaffolding": self.scaffolding,
+            "context_profile": self.context_profile,
             "vp": self.vp,
             "rank": self.rank,
             "won": self.won,
@@ -178,6 +181,7 @@ class PlayerHarnessMetrics:
             "api_error_rate": _round_or_none(self.api_error_rate, 4),
             "aux_calls_used": self.aux_calls_used,
             "inspect_calls": self.inspect_calls,
+            "notes_updates": self.notes_updates,
             "messages_sent": self.messages_sent,
             "transactions_proposed": self.transactions_proposed,
             "transactions_accepted": self.transactions_accepted,
@@ -219,6 +223,11 @@ class HarnessMatchReport:
     def scaffolding(self) -> str | None:
         modes = sorted({m.scaffolding for m in self.per_player.values() if m.scaffolding})
         return modes[0] if len(modes) == 1 else ("mixed" if modes else None)
+
+    @property
+    def context_profile(self) -> str | None:
+        profiles = sorted({m.context_profile for m in self.per_player.values() if m.context_profile})
+        return profiles[0] if len(profiles) == 1 else ("mixed" if profiles else None)
 
     @property
     def total_llm_calls(self) -> int:
@@ -265,6 +274,7 @@ class HarnessMatchReport:
             "seed": self.seed,
             "num_players": self.num_players,
             "scaffolding": self.scaffolding,
+            "context_profile": self.context_profile,
             "rounds_played": self.rounds_played,
             "total_decisions": self.total_decisions,
             "total_events": self.total_events,
