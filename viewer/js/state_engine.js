@@ -942,8 +942,13 @@ export class MatchStore {
         this.matchHeader = rec;
         this.schemaVersion = typeof rec.schema_version === "string" ? rec.schema_version : "1.0";
         this.legacy = LEGACY_SCHEMA_VERSIONS.includes(this.schemaVersion);
+        this.ruleset =
+          (isPlainObject(rec.engine_config) && typeof rec.engine_config.ruleset === "string" && rec.engine_config.ruleset) ||
+          (typeof init.ruleset === "string" && init.ruleset) ||
+          "lite-1";
         this.factionColors = sanitizeFactionColors(rec.faction_colors);
         this.liveState = cloneObj(rec.initial_state);
+        if (!this.liveState.ruleset) this.liveState.ruleset = this.ruleset;
         const startEv = { seq: 0, round: 1, phase: this.liveState.phase, event_type: "MATCH_START", actor: null, payload: {} };
         this.events.push({ event: startEv, focusSystems: [], category: "normal" });
         this.checkpoints.set(0, cloneObj(this.liveState));

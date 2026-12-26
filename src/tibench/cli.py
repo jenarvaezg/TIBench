@@ -37,6 +37,7 @@ from tibench.harness.adapters import REASONING_EFFORTS, GenerationSettings, Harn
 from tibench.harness.options import SCAFFOLDING_MODES
 from tibench.mcp.server import McpStdioServer
 from tibench.mcp.session import McpMatchConfig, McpMatchSession, validate_mcp_config
+from tibench.rules.rulesets import DEFAULT_RULESET, implemented_ruleset_names
 from tibench.rules.types import FactionId
 from tibench.tournament import TournamentConfig, TournamentRunner
 from tibench.tournament.runner import validate_judge
@@ -119,6 +120,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         seed=args.seed,
         num_players=args.players,
         max_rounds=args.max_rounds,
+        ruleset=args.ruleset,
     )
     agents = _build_agents(list(engine.state.players.keys()), args.bots, args.seed)
     out_path = Path(args.out) if args.out else Path("logs") / f"{match_id}.jsonl"
@@ -132,6 +134,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
                 "match_id": summary.match_id,
                 "seed": summary.seed,
                 "players": summary.num_players,
+                "ruleset": engine.state.ruleset,
                 "rounds_played": summary.rounds_played,
                 "total_decisions": summary.total_decisions,
                 "total_events": summary.total_events,
@@ -280,6 +283,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         seed=args.seed,
         num_players=args.players,
         max_rounds=args.max_rounds,
+        ruleset=args.ruleset,
     )
     try:
         participants = _build_benchmark_participants(args, engine)
@@ -526,6 +530,7 @@ def cmd_tournament(args: argparse.Namespace) -> int:
         seeds=seeds,
         num_players=args.players,
         max_rounds=args.max_rounds,
+        ruleset=args.ruleset,
         duplicate_bridge=not args.no_rotate,
         max_retries=args.max_retries,
         scaffolding=args.scaffolding,
@@ -858,6 +863,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         default_opponent=args.opponents,
         opponent_overrides=opp_overrides,
         max_rounds=args.max_rounds,
+        ruleset=args.ruleset,
         scaffolding=args.scaffolding,
         max_aux_calls_per_turn=args.max_aux_calls,
         max_retries_opponents=args.max_retries,
@@ -906,6 +912,12 @@ def main(argv: list[str] | None = None) -> int:
         help="mixed: alternate Heuristic/Random by seat; split: first half Heuristic, second half Random",
     )
     p_sim.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_sim.add_argument(
+        "--ruleset",
+        choices=implemented_ruleset_names(),
+        default=DEFAULT_RULESET,
+        help="Closed ruleset preset (default: lite-1)",
+    )
     p_sim.add_argument("--match-id", type=str, default=None)
     p_sim.add_argument("--out", type=str, default=None)
     p_sim.set_defaults(func=cmd_simulate)
@@ -916,6 +928,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--default", type=str, default="mock:heuristic", help="Default agent spec (e.g. mock:heuristic, heuristic, first-option, openai:gpt-4.1-mini, anthropic:claude-haiku-4-5, google:gemini-2.5-flash)")
     p_bench.add_argument("--seat", action="append", default=[], help="Override seat, e.g. --seat sol=openai:gpt-4.1-mini (faction must be seated)")
     p_bench.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_bench.add_argument(
+        "--ruleset",
+        choices=implemented_ruleset_names(),
+        default=DEFAULT_RULESET,
+        help="Closed ruleset preset (default: lite-1)",
+    )
     p_bench.add_argument("--max-retries", type=_positive_int, default=3, help="Model attempts per decision before the safe fallback (>= 1)")
     p_bench.add_argument(
         "--scaffolding",
@@ -995,6 +1013,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Repeatable model spec (e.g. --model mock:heuristic --model mock:random --model heuristic --model random)",
     )
     p_tourn.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_tourn.add_argument(
+        "--ruleset",
+        choices=implemented_ruleset_names(),
+        default=DEFAULT_RULESET,
+        help="Closed ruleset preset (default: lite-1; never mixed in Plackett-Luce ratings)",
+    )
     p_tourn.add_argument("--max-retries", type=_positive_int, default=3, help="Model attempts per decision (>= 1)")
     p_tourn.add_argument(
         "--scaffolding",
@@ -1084,6 +1108,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Override one opponent seat, e.g. --opponent hacan=random",
     )
     p_mcp.add_argument("--max-rounds", type=_positive_int, default=9)
+    p_mcp.add_argument(
+        "--ruleset",
+        choices=implemented_ruleset_names(),
+        default=DEFAULT_RULESET,
+        help="Closed ruleset preset (default: lite-1)",
+    )
     p_mcp.add_argument("--max-retries", type=_positive_int, default=3, help="Model retry budget for LLM opponents")
     p_mcp.add_argument(
         "--scaffolding",

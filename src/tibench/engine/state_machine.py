@@ -108,10 +108,9 @@ from tibench.rules.cards import (
     ACTION_CARDS,
     AGENDAS,
     OBJECTIVES,
-    PROMISSORY_NOTES,
-    build_action_card_deck,
 )
 from tibench.rules.factions import FACTIONS
+from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
@@ -224,24 +223,28 @@ class GameEngine:
         max_rounds: int = 9,
         vp_to_win: int = 10,
         hash_events: bool = True,
+        ruleset: str = DEFAULT_RULESET,
     ) -> GameEngine:
-        """Create and initialize a new deterministic TI4-Lite v1 match."""
+        """Create and initialize a new deterministic TI4-Bench match under ``ruleset``."""
+        rs = get_ruleset(ruleset, require_implemented=True)
         chosen_factions = list(factions) if factions is not None else default_factions_for_count(num_players)
         if len(chosen_factions) not in (4, 6):
-            raise ValueError(f"TI4-Lite v1 requires 4 or 6 players, got {len(chosen_factions)}.")
+            raise ValueError(f"TI4-Bench requires 4 or 6 players, got {len(chosen_factions)}.")
+        disallowed = [fid.value for fid in chosen_factions if fid not in rs.factions]
+        if disallowed:
+            raise ValueError(
+                f"Factions {disallowed} are not in ruleset {rs.name!r} "
+                f"(allowed: {[f.value for f in rs.factions]})."
+            )
 
         rng = random.Random(seed)
         systems = generate_galaxy(seed, chosen_factions)
 
-        stage_i_deck = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_I]
-        stage_ii_deck = [oid for oid, o in OBJECTIVES.items() if o.stage == ObjectiveStage.STAGE_II]
-        secret_deck = [
-            oid
-            for oid, o in OBJECTIVES.items()
-            if o.stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
-        ]
-        action_deck = build_action_card_deck()
-        agenda_deck = list(AGENDAS.keys())
+        stage_i_deck = list(rs.stage_i_objectives)
+        stage_ii_deck = list(rs.stage_ii_objectives)
+        secret_deck = list(rs.secret_objectives)
+        action_deck = rs.build_action_card_deck()
+        agenda_deck = list(rs.agendas)
 
         rng.shuffle(stage_i_deck)
         rng.shuffle(stage_ii_deck)
@@ -255,7 +258,7 @@ class GameEngine:
         for seat, fid in enumerate(chosen_factions):
             fdef = FACTIONS[fid]
             secret = [secret_deck.pop(0)] if secret_deck else []
-            notes = [f"{fid.value}:{nt.value}" for nt in PROMISSORY_NOTES]
+            notes = [f"{fid.value}:{nt.value}" for nt in rs.promissory_notes]
             players[fid] = PlayerState(
                 faction=fid,
                 seat=seat,
@@ -277,6 +280,7 @@ class GameEngine:
             match_id=match_id,
             seed=seed,
             num_players=len(chosen_factions),
+            ruleset=rs.name,
             max_rounds=max_rounds,
             vp_to_win=vp_to_win,
             round=1,

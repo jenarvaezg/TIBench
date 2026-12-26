@@ -31,6 +31,7 @@ from tibench.engine.models import (
     compute_event_chain_hash,
 )
 from tibench.rules.factions import FACTIONS
+from tibench.rules.rulesets import DEFAULT_RULESET
 
 if TYPE_CHECKING:
     from tibench.engine.state_machine import GameEngine
@@ -46,6 +47,7 @@ def engine_config_from_state(state: AuthoritativeState) -> dict[str, Any]:
         "match_id": state.match_id,
         "seed": state.seed,
         "num_players": state.num_players,
+        "ruleset": state.ruleset,
         "factions": [p.faction.value for p in sorted(state.players.values(), key=lambda pl: pl.seat)],
         "max_rounds": state.max_rounds,
         "vp_to_win": state.vp_to_win,
@@ -441,6 +443,7 @@ def _resimulate(
             factions=[FactionId(f) for f in cfg["factions"]],
             max_rounds=int(cfg["max_rounds"]),
             vp_to_win=int(cfg["vp_to_win"]),
+            ruleset=str(cfg.get("ruleset") or DEFAULT_RULESET),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ReplayVerificationError(f"resimulate: invalid engine_config in match_header ({exc!r})") from None

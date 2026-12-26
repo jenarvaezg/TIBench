@@ -139,6 +139,7 @@ def test_header_is_schema_2_with_engine_creation_parameters(full_log: Path) -> N
         "match_id": header["match_id"],
         "seed": header["seed"],
         "num_players": 4,
+        "ruleset": "lite-1",
         "factions": [p["faction"] for p in sorted(header["initial_state"]["players"].values(), key=lambda p: p["seat"])],
         "max_rounds": header["max_rounds"],
         "vp_to_win": header["vp_to_win"],
