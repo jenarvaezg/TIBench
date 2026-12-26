@@ -189,9 +189,16 @@ def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> di
 class McpStdioServer:
     """MCP JSON-RPC 2.0 server dispatching tool calls onto a :class:`McpMatchSession`."""
 
-    def __init__(self, session: McpMatchSession, *, auto_start: bool = False) -> None:
+    def __init__(
+        self,
+        session: McpMatchSession,
+        *,
+        auto_start: bool = False,
+        resume_log: str | None = None,
+    ) -> None:
         self.session = session
         self.auto_start = auto_start
+        self.resume_log = resume_log
         self._tools = build_mcp_tools()
         self._initialized = False
 
@@ -334,7 +341,13 @@ class McpStdioServer:
         out_stream = stdout if stdout is not None else sys.stdout.buffer
 
         try:
-            if self.auto_start and not self.session.is_active:
+            if self.resume_log and not self.session.is_active:
+                res = await self.session.resume_match(self.resume_log)
+                if res.is_error:
+                    print(f"ERROR resuming MCP match: {res.text}", file=sys.stderr, flush=True)
+                    raise RuntimeError(res.text)
+                print(res.text, file=sys.stderr, flush=True)
+            elif self.auto_start and not self.session.is_active:
                 res = await self.session.start_match()
                 if res.is_error:
                     print(f"ERROR auto-starting MCP match: {res.text}", file=sys.stderr, flush=True)
@@ -463,7 +476,13 @@ class McpStdioServer:
         httpd: http.server.ThreadingHTTPServer | None = None
         thread: threading.Thread | None = None
         try:
-            if self.auto_start and not self.session.is_active:
+            if self.resume_log and not self.session.is_active:
+                res = await self.session.resume_match(self.resume_log)
+                if res.is_error:
+                    print(f"ERROR resuming MCP match: {res.text}", file=sys.stderr, flush=True)
+                    raise RuntimeError(res.text)
+                print(res.text, file=sys.stderr, flush=True)
+            elif self.auto_start and not self.session.is_active:
                 res = await self.session.start_match()
                 if res.is_error:
                     print(f"ERROR auto-starting MCP match: {res.text}", file=sys.stderr, flush=True)

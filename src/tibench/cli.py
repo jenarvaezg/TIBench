@@ -866,14 +866,15 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         out_path=args.out,
         out_dir=args.out_dir,
     )
-    try:
-        validate_mcp_config(cfg)
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+    if not args.resume:
+        try:
+            validate_mcp_config(cfg)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     session = McpMatchSession(default_config=cfg)
-    server = McpStdioServer(session, auto_start=args.auto_start)
+    server = McpStdioServer(session, auto_start=args.auto_start, resume_log=args.resume)
     try:
         if args.transport == "http":
             asyncio.run(server.run_http(host=args.host, port=args.port))
@@ -1105,6 +1106,12 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument("--match-id", type=str, default=None)
     p_mcp.add_argument("--out", type=str, default=None, help="Explicit output .jsonl log path")
     p_mcp.add_argument("--out-dir", type=str, default="logs", help="Output directory when --out is omitted")
+    p_mcp.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Resume an incomplete schema 2.0 .jsonl MCP match log deterministically (appends in place)",
+    )
     p_mcp.add_argument(
         "--auto-start",
         action="store_true",

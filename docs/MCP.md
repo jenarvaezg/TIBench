@@ -85,6 +85,27 @@ Si quieres fijar semilla, facción, rivales y ruta de log desde la configuració
 
 También puedes mezclar rivales con `--opponent hacan=ollama:qwen3-8b` o `--opponent barony=first-option`, limitar el presupuesto auxiliar exactamente como en `AgentHarness` pasando `--max-aux-calls 4`, o exponer el servidor por HTTP local (*Streamable HTTP*, `POST /mcp`) con `--transport http --port 8766`.
 
+### Partidas multi-asiento (harness vs harness / 6 IAs en la misma mesa)
+
+En modo HTTP (`--transport http`) puedes repetir `--seat <facción>=<etiqueta>` para sentar varios agentes externos en la misma partida. Cada asiento se conecta a su propio endpoint `POST /mcp/<facción>` con privacidad asimétrica independiente y *long-polling* automático (`get_state` con `{"wait": true}` y acciones terminales que bloquean hasta que vuelve a ser tu turno, evitando gastar tokens en *polling*):
+
+```powershell
+uv run python -m tibench.cli mcp --transport http --port 8768 --players 6 --seed 42 --auto-start `
+  --seat sol=mcp:agent-1 --seat hacan=mcp:agent-2 --seat barony=mcp:agent-3 `
+  --seat jol_nar=mcp:agent-4 --seat sardakk=mcp:agent-5 --seat xxcha=mcp:agent-6 `
+  --out logs/mcp_6p_arena.jsonl
+```
+
+Además, `GET /health` devuelve el estado público en vivo (ronda, fase, turno pendiente y VP).
+
+### Reanudar una partida interrumpida (`--resume`)
+
+Si se corta la cuota o se reinicia el servidor a mitad de una partida, el log parcial `.jsonl` (esquema 2.0) permite reconstruir el `GameEngine` y el RNG exactamente en la última acción y continuar escribiendo sobre el mismo fichero:
+
+```powershell
+uv run python -m tibench.cli mcp --transport http --port 8768 --resume logs/mcp_6p_arena.jsonl
+```
+
 ## Multi-asiento por HTTP (harness vs harness)
 
 Para sentar varios agentes externos en la misma mesa (p. ej. Claude Code vs Antigravity vs bots), lanza un único servidor HTTP con varios `--seat` y conecta cada agente a su propia ruta `POST /mcp/<facción>`:

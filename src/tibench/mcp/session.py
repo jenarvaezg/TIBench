@@ -20,7 +20,7 @@ from tibench.engine.models import (
     SendMessageAction,
     ValidationErrorDetail,
 )
-from tibench.engine.replay import MatchLogger
+from tibench.engine.replay import _ACTION_ADAPTER, MatchLogger, verify_log
 from tibench.engine.state_machine import GameEngine
 from tibench.harness.adapters import create_adapter
 from tibench.harness.agent import LLMAgent, _safe_step
@@ -562,6 +562,191 @@ class McpMatchSession:
                 target_st, include_rules=True, include_full_map=True
             )
             return ToolCallOutcome("\n".join(header_lines) + state_text, is_error=False)
+
+    async def resume_match(self, log_path: str | Path) -> ToolCallOutcome:
+        """Deterministically resume an incomplete schema 2.0 MCP match log from its logged actions."""
+        cond = self._get_cond()
+        async with cond:
+            self.close()
+            path = Path(log_path)
+            if not path.is_file():
+                return ToolCallOutcome(f"RESUME_ERROR: log file not found: {path}", is_error=True)
+
+            try:
+                rep = verify_log(path, verify_hashes=True, allow_partial=True, resimulate=True)
+            except Exception as exc:
+                return ToolCallOutcome(f"RESUME_ERROR: cannot verify {path}: {exc}", is_error=True)
+
+            header: dict[str, Any] | None = None
+            actions: list[dict[str, Any]] = []
+            traces: list[dict[str, Any]] = []
+            with path.open("r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    if not raw_line.strip():
+                        continue
+                    rec = json.loads(raw_line)
+                    rt = rec.get("record_type")
+                    if rt == "match_header" and header is None:
+                        header = rec
+                    elif rt == "action":
+                        actions.append(rec)
+                    elif rt == "llm_trace":
+                        traces.append(rec)
+
+            if header is None:
+                return ToolCallOutcome(f"RESUME_ERROR: missing match_header in {path}", is_error=True)
+
+            eng_cfg = header["engine_config"]
+            engine = GameEngine.create(
+                match_id=str(eng_cfg["match_id"]),
+                seed=int(eng_cfg["seed"]),
+                num_players=int(eng_cfg["num_players"]),
+                factions=[FactionId(f) for f in eng_cfg["factions"]],
+                max_rounds=int(eng_cfg["max_rounds"]),
+                vp_to_win=int(eng_cfg["vp_to_win"]),
+            )
+
+            hcfg = header.get("harness_config") or {}
+            seats_meta = hcfg.get("seats") or {}
+            agent_labels = header.get("agent_labels") or {}
+            scaffolding = str(hcfg.get("scaffolding") or self.default_config.scaffolding or "neutral")
+            if scaffolding not in ("neutral", "assisted"):
+                scaffolding = self.default_config.scaffolding
+
+            mcp_seat_labels: dict[FactionId, str] = {}
+            max_aux_calls: int | None = self.default_config.max_aux_calls_per_turn
+            for fid in engine.state.players:
+                smeta = seats_meta.get(fid.value)
+                if isinstance(smeta, dict) and smeta.get("provider") == "mcp_external":
+                    mcp_seat_labels[fid] = str(smeta.get("agent") or agent_labels.get(fid.value) or "mcp:external")
+                    if "max_aux_calls_per_turn" in smeta:
+                        max_aux_calls = smeta["max_aux_calls_per_turn"]
+
+            if not mcp_seat_labels:
+                try:
+                    mcp_seat_labels, _ = validate_mcp_config(self.default_config)
+                except ValueError as exc:
+                    return ToolCallOutcome(f"RESUME_ERROR: {exc}", is_error=True)
+
+            cfg = McpMatchConfig(
+                players=engine.state.num_players,
+                seed=engine.state.seed,
+                seat=next(iter(mcp_seat_labels)).value,
+                mcp_seats={f.value: lbl for f, lbl in mcp_seat_labels.items()},
+                default_opponent=self.default_config.default_opponent,
+                opponent_overrides=dict(self.default_config.opponent_overrides),
+                max_rounds=engine.state.max_rounds,
+                scaffolding=scaffolding,
+                max_aux_calls_per_turn=max_aux_calls,
+                max_retries_opponents=self.default_config.max_retries_opponents,
+                agent_label=next(iter(mcp_seat_labels.values())),
+                match_id=engine.state.match_id,
+                out_path=str(path),
+                out_dir=str(path.parent),
+                max_decisions=self.default_config.max_decisions,
+            )
+
+            opponents: dict[FactionId, LLMAgent | AgentProtocol] = {}
+            for idx, fid in enumerate(engine.state.players):
+                if fid in mcp_seat_labels:
+                    continue
+                smeta = seats_meta.get(fid.value)
+                inferred = self.default_config.opponent_overrides.get(fid.value)
+                if inferred is None and isinstance(smeta, dict):
+                    lbl = str(smeta.get("agent") or "")
+                    if lbl.startswith("RandomBot"):
+                        inferred = "random"
+                    elif lbl.startswith("HeuristicBot"):
+                        inferred = "heuristic"
+                spec = inferred or self.default_config.default_opponent
+                opponents[fid] = self._participant_factory(
+                    spec,
+                    fid,
+                    engine,
+                    cfg.seed * 37 + idx,
+                    max_retries=cfg.max_retries_opponents,
+                    scaffolding=cfg.scaffolding,
+                )
+
+            self.config = cfg
+            self.engine = engine
+            self.log_path = path
+            self.opponents = opponents
+            self.mcp_seats = {}
+            for fid, label in mcp_seat_labels.items():
+                pb = ThreeBlockPromptBuilder(
+                    fid,
+                    engine.state,
+                    max_aux_calls_per_turn=(
+                        cfg.max_aux_calls_per_turn if cfg.max_aux_calls_per_turn is not None else 4
+                    ),
+                    scaffolding=cfg.scaffolding,
+                )
+                self.mcp_seats[fid] = _McpSeatState(
+                    faction=fid,
+                    agent_label=label,
+                    prompt_builder=pb,
+                    budget_remaining=self._effective_aux_budget(),
+                )
+
+            # Re-simulate every logged action so engine state, RNG, and prompt builders match the log exactly
+            for rec in actions:
+                player = FactionId(rec["player"])
+                action = _ACTION_ADAPTER.validate_python(rec["action"])
+                res = engine.step(player, action)
+                if not res.ok and not res.events:
+                    detail = res.error.detail if res.error else "?"
+                    return ToolCallOutcome(f"RESUME_ERROR: action replay failed ({detail})", is_error=True)
+                for st in self.mcp_seats.values():
+                    st.prompt_builder.observe_events(res.events, engine.state)
+                for p in self.opponents.values():
+                    if isinstance(p, LLMAgent):
+                        p.observe_events(res.events, engine.state)
+
+            # Drain the replayed actions so MatchLogger only appends NEW actions from this point onward
+            engine.drain_action_journal()
+
+            # Restore per-seat telemetry counts from existing llm_trace records
+            seen_decision_ids: dict[FactionId, set[str]] = {f: set() for f in self.mcp_seats}
+            for tr in traces:
+                pid_raw = tr.get("player_id")
+                try:
+                    pfid = FactionId(pid_raw)
+                except ValueError:
+                    continue
+                if pfid not in self.mcp_seats:
+                    continue
+                st = self.mcp_seats[pfid]
+                did = tr.get("decision_id")
+                if isinstance(did, str):
+                    seen_decision_ids[pfid].add(did)
+                comp = tr.get("compliance")
+                if comp == "legal":
+                    st.legal_actions += 1
+                elif comp == "illegal":
+                    st.illegal_attempts += 1
+                if tr.get("tool_name") in AUXILIARY_TOOLS and comp != "illegal":
+                    st.aux_calls += 1
+            for pfid, dids in seen_decision_ids.items():
+                self.mcp_seats[pfid].decisions_seen = len(dids)
+
+            self._total_decisions = len(actions)
+            self._total_events = rep.events
+            self._last_logged_round = engine.state.round
+            self._turn_budget_state = {}
+            self.logger = MatchLogger(path, append=True)
+
+            if engine.state.phase != Phase.GAME_OVER:
+                await self._advance_non_mcp_turns()
+            cond.notify_all()
+
+            dec = engine.get_pending_decision()
+            pending_str = f"{dec.player_id.value}:{dec.kind}" if dec else "GAME_OVER"
+            return ToolCallOutcome(
+                f"MATCH RESUMED: {engine.state.match_id} at round={engine.state.round}, "
+                f"events={self._total_events}, actions={self._total_decisions}, pending={pending_str}",
+                is_error=False,
+            )
 
     async def _advance_non_mcp_turns(self) -> None:
         """Advance all bot / internal LLMAgent turns until the pending decision belongs to ANY MCP seat or GAME_OVER."""
