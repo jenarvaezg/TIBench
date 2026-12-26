@@ -174,6 +174,7 @@ Seed 42, seis asientos MCP por HTTP y un proceso headless de Claude Code 2.1.358
 | | **Total** | | | | **21** | **32.8M** | **438k** | **$22.82** |
 
 - **Verificación:** `verify-replay --resimulate` OK (2341 eventos, 766 acciones).
+- **Log:** [`viewer/demos/demo_6p_claude_mcp_s42.jsonl`](../viewer/demos/demo_6p_claude_mcp_s42.jsonl), también como demo en el visualizador.
 - **Coste:** equivalente a precio de API según Claude Code. El 89% de los tokens son lecturas de caché.
 - **Rechazos:** 0 de formato y 21 de reglas; el más repetido es `WRONG_PHASE` (9).
 - **Diplomacia:** 63 tratos propuestos y 16 aceptados. `hacan` propuso 44 y le aceptaron 9.
