@@ -40,6 +40,7 @@ from tibench.harness import (
     run_harness_match,
 )
 from tibench.harness.adapters import GenerationSettings
+from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
 from tibench.rules.types import FactionId
 from tibench.tournament.ratings import SEPARATION_PROBABILITY, BatchFit, PlackettLuceModel
 
@@ -160,6 +161,7 @@ class TournamentConfig:
     seeds: list[int] = field(default_factory=lambda: [42])
     num_players: int = 4
     max_rounds: int = 9
+    ruleset: str = DEFAULT_RULESET
     duplicate_bridge: bool = True
     max_retries: int = 3
     concurrency: int = 1
@@ -401,6 +403,7 @@ class TournamentReport:
     end_reasons: dict[str, int] = field(default_factory=dict)  # GAME_ENDED reason counts over completed matches
     aa_sanity: dict[str, Any] | None = None
     scaffolding: str | None = None  # harness scaffolding mode(s) of the matches ("neutral" / "assisted")
+    ruleset: str = DEFAULT_RULESET  # closed ruleset preset (never mixed within one Plackett-Luce fit)
 
     @property
     def rated_models(self) -> list[ModelTournamentSummary]:
@@ -429,6 +432,7 @@ class TournamentReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "num_players": self.num_players,
+            "ruleset": self.ruleset,
             "seeds": self.seeds,
             "duplicate_bridge": self.duplicate_bridge,
             "scaffolding": self.scaffolding,
@@ -473,6 +477,7 @@ class TournamentReport:
             "# TI4-Bench Tournament Leaderboard",
             "",
             f"- **Players per match:** {self.num_players}",
+            f"- **Ruleset:** `{self.ruleset}`",
             f"- **Seeds:** {self.seeds}",
             f"- **Duplicate Bridge Rotation:** {self.duplicate_bridge}",
             f"- **Harness scaffolding:** `{self.scaffolding or 'neutral'}`",
@@ -1020,11 +1025,12 @@ def _verify_resume_header(
     num_players: int,
     max_rounds: int,
     *,
+    ruleset: str = DEFAULT_RULESET,
     scaffolding: str | None = None,
     generation: GenerationSettings | None = None,
 ) -> bool:
     """Ensure a cached log file actually matches this exact match_id, seed, player count, max_rounds,
-    scaffolding mode, and explicit generation settings."""
+    ruleset, scaffolding mode, and explicit generation settings."""
     with log_path.open("r", encoding="utf-8") as fh:
         first_line = fh.readline().strip()
     if not first_line:
@@ -1032,11 +1038,14 @@ def _verify_resume_header(
     rec = json.loads(first_line)
     if rec.get("record_type") != "match_header":
         return False
+    eng_cfg = rec.get("engine_config") if isinstance(rec.get("engine_config"), dict) else {}
+    log_ruleset = str(eng_cfg.get("ruleset") or DEFAULT_RULESET)
     if not (
         rec.get("match_id") == entry.match_id
         and int(rec.get("seed", -1)) == entry.seed
         and int(rec.get("num_players", -1)) == num_players
         and int(rec.get("max_rounds", -1)) == max_rounds
+        and log_ruleset == ruleset
     ):
         return False
     has_llm = any(spec_base(sp) not in ("heuristic", "random") for sp in entry.seat_specs.values())
@@ -1068,6 +1077,7 @@ async def _try_load_resumed_match(
     max_rounds: int,
     verify_hashes: bool,
     *,
+    ruleset: str = DEFAULT_RULESET,
     scaffolding: str | None = None,
     generation: GenerationSettings | None = None,
 ) -> MatchAnalyticsReport | None:
@@ -1085,6 +1095,7 @@ async def _try_load_resumed_match(
             entry,
             num_players,
             max_rounds,
+            ruleset=ruleset,
             scaffolding=scaffolding,
             generation=generation,
         )
@@ -1247,6 +1258,7 @@ class TournamentRunner:
     """
 
     def __init__(self, config: TournamentConfig) -> None:
+        get_ruleset(config.ruleset, require_implemented=True)
         self.config = config
         self.rating_model = PlackettLuceModel()
         self._cost_hooks: dict[str, Any] = {}
@@ -1267,6 +1279,7 @@ class TournamentRunner:
             seed=entry.seed,
             num_players=cfg.num_players,
             max_rounds=cfg.max_rounds,
+            ruleset=cfg.ruleset,
         )
         participants: dict[FactionId, LLMAgent | AgentProtocol] = {}
         for seat_i, (fid, spec) in enumerate(entry.seat_specs.items()):
@@ -1490,6 +1503,7 @@ class TournamentRunner:
                 cfg.num_players,
                 cfg.max_rounds,
                 cfg.verify_resumed_hashes,
+                ruleset=cfg.ruleset,
                 scaffolding=cfg.scaffolding,
                 generation=cfg.generation,
             )
@@ -1705,6 +1719,7 @@ class TournamentRunner:
         vp_discrepancies: dict[str, list[str]] = {}
         end_reasons: Counter[str] = Counter()
         scaffolding_modes: set[str] = set()
+        seen_rulesets: set[str] = set()
         # seed -> spec -> [match_wins, matches, vp_sum, seats] (for the seed-block bootstrap)
         per_seed_stats: dict[int, dict[str, list[float]]] = {}
 
@@ -1712,10 +1727,18 @@ class TournamentRunner:
             if rec.analytics.vp_discrepancies:
                 vp_discrepancies[rec.entry.match_id] = list(rec.analytics.vp_discrepancies)
             end_reasons[rec.analytics.end_reason or "unknown"] += 1
+            ecfg = _header_field(rec.log_path, "engine_config")
+            log_rs = str(ecfg.get("ruleset") or DEFAULT_RULESET) if isinstance(ecfg, dict) else DEFAULT_RULESET
+            seen_rulesets.add(log_rs)
             hcfg = _header_field(rec.log_path, "harness_config")
             mode = hcfg.get("scaffolding") if isinstance(hcfg, dict) else _header_field(rec.log_path, "scaffolding")
             if isinstance(mode, str) and mode:
                 scaffolding_modes.add(mode)
+
+        if len(seen_rulesets) > 1:
+            raise ValueError(
+                f"Cannot fit Plackett-Luce ratings across mixed rulesets: {sorted(seen_rulesets)}"
+            )
 
         for rec in rated_records:
             # Tally judge verdicts per faction for unified Deal Reliability
@@ -1906,6 +1929,7 @@ class TournamentRunner:
             end_reasons=dict(end_reasons),
             aa_sanity=aa_report,
             scaffolding=scaffolding if isinstance(scaffolding, str) else None,
+            ruleset=next(iter(seen_rulesets)) if seen_rulesets else cfg.ruleset,
         )
         if cfg.verbose:
             print(t_report.balance_summary(), flush=True)
