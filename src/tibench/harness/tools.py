@@ -249,13 +249,13 @@ TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
 
 ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
     "select_strategy_card": ("choose_option", "inspect_system", "lookup_rule", "send_message"),
-    "play_reactive": ("choose_option",),
-    "discard_action_cards": ("choose_option",),
-    "resolve_secondary": ("choose_option", "produce_units"),
-    "score_objective": ("choose_option",),
-    "combat_retreat": ("choose_option",),
-    "respond_transaction": ("choose_option", "respond_transaction"),
-    "negotiation_window": ("choose_option", "send_message", "propose_transaction"),
+    "play_reactive": ("choose_option", "lookup_rule"),
+    "discard_action_cards": ("choose_option", "lookup_rule"),
+    "resolve_secondary": ("choose_option", "produce_units", "lookup_rule"),
+    "score_objective": ("choose_option", "lookup_rule"),
+    "combat_retreat": ("choose_option", "lookup_rule"),
+    "respond_transaction": ("choose_option", "respond_transaction", "lookup_rule"),
+    "negotiation_window": ("choose_option", "send_message", "propose_transaction", "lookup_rule"),
     "action_turn": (
         "activate_system",
         "play_strategy_card",
@@ -267,10 +267,10 @@ ALLOWED_TOOLS_BY_DECISION: dict[str, tuple[str, ...]] = {
         "propose_transaction",
     ),
     "move_ships": ("choose_option", "move_ships", "inspect_system", "lookup_rule"),
-    "commit_ground_forces": ("choose_option", "commit_ground_forces"),
+    "commit_ground_forces": ("choose_option", "commit_ground_forces", "lookup_rule"),
     "produce_units": ("choose_option", "produce_units", "lookup_rule"),
-    "combat_assign_hits": ("choose_option", "assign_combat_hits"),
-    "redistribute_tokens": ("redistribute_tokens",),
+    "combat_assign_hits": ("choose_option", "assign_combat_hits", "lookup_rule"),
+    "redistribute_tokens": ("redistribute_tokens", "lookup_rule"),
     "vote_agenda": ("vote_agenda", "inspect_system", "lookup_rule", "send_message", "propose_transaction"),
 }
 
