@@ -30,6 +30,7 @@ from tibench.harness.prompt_builder import ThreeBlockPromptBuilder, _format_publ
 from tibench.harness.runner import harness_header_config
 from tibench.harness.tools import AUXILIARY_TOOLS, parse_tool_call
 from tibench.rules.rulebook import lookup_rule
+from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
 from tibench.rules.types import FactionId, Phase
 
 # Unlimited-in-practice budget sent to parse_tool_call when open-class aux budget is unbounded.
@@ -53,6 +54,7 @@ class McpMatchConfig:
     default_opponent: str = "heuristic"
     opponent_overrides: dict[str, str] = field(default_factory=dict)
     max_rounds: int = 9
+    ruleset: str = DEFAULT_RULESET
     scaffolding: str = "neutral"
     max_aux_calls_per_turn: int | None = None
     max_retries_opponents: int = 3
@@ -128,6 +130,7 @@ def validate_mcp_config(cfg: McpMatchConfig) -> tuple[dict[FactionId, str], dict
             f"max_aux_calls_per_turn must be >= 0 or None, got {cfg.max_aux_calls_per_turn}"
         )
     validate_scaffolding(cfg.scaffolding)
+    get_ruleset(cfg.ruleset, require_implemented=True)
 
     valid_factions = sorted(f.value for f in FactionId)
     from tibench.engine.map_gen import default_factions_for_count
@@ -437,6 +440,7 @@ class McpMatchSession:
                     default_opponent=str(raw.get("opponents", base.default_opponent)),
                     opponent_overrides=opp_overrides,
                     max_rounds=int(raw.get("max_rounds", base.max_rounds)),
+                    ruleset=str(raw.get("ruleset", base.ruleset)),
                     scaffolding=str(raw.get("scaffolding", base.scaffolding)),
                     max_aux_calls_per_turn=(
                         None
@@ -470,6 +474,7 @@ class McpMatchSession:
                 seed=cfg.seed,
                 num_players=cfg.players,
                 max_rounds=cfg.max_rounds,
+                ruleset=cfg.ruleset,
             )
 
             opponents: dict[FactionId, LLMAgent | AgentProtocol] = {}
@@ -597,6 +602,7 @@ class McpMatchSession:
                 return ToolCallOutcome(f"RESUME_ERROR: missing match_header in {path}", is_error=True)
 
             eng_cfg = header["engine_config"]
+            ruleset = str(eng_cfg.get("ruleset") or DEFAULT_RULESET)
             engine = GameEngine.create(
                 match_id=str(eng_cfg["match_id"]),
                 seed=int(eng_cfg["seed"]),
@@ -604,6 +610,7 @@ class McpMatchSession:
                 factions=[FactionId(f) for f in eng_cfg["factions"]],
                 max_rounds=int(eng_cfg["max_rounds"]),
                 vp_to_win=int(eng_cfg["vp_to_win"]),
+                ruleset=ruleset,
             )
 
             hcfg = header.get("harness_config") or {}
@@ -636,6 +643,7 @@ class McpMatchSession:
                 default_opponent=self.default_config.default_opponent,
                 opponent_overrides=dict(self.default_config.opponent_overrides),
                 max_rounds=engine.state.max_rounds,
+                ruleset=ruleset,
                 scaffolding=scaffolding,
                 max_aux_calls_per_turn=max_aux_calls,
                 max_retries_opponents=self.default_config.max_retries_opponents,
@@ -960,6 +968,7 @@ class McpMatchSession:
             num_players=cfg.players,
             max_rounds=cfg.max_rounds,
             scaffolding=cfg.scaffolding,
+            ruleset=cfg.ruleset,
         )
         return ToolCallOutcome(text, is_error=False)
 

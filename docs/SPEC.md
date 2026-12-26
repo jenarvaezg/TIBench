@@ -45,9 +45,25 @@ MatchOrchestrator (asyncio loop, ventanas paralelas, logging .jsonl)
 
 ---
 
-## 3. Reglas Exactas de TI4-Lite v1
+## 3. Rulesets y Reglas de TI4-Bench
 
-### 3.1. Alcance Confirmado
+### 3.0. Niveles de Complejidad (Rulesets)
+
+La complejidad de las reglas se configura mediante un **ruleset** cerrado e inmutable (`engine_config.ruleset` en `match_header`, `--ruleset` en CLI/MCP). No se permiten combinaciones arbitrarias de flags sueltos para que los ratings Plackett-Luce sean comparables (nunca se mezclan rulesets en un mismo torneo/ajuste). Los logs sin el campo `engine_config.ruleset` se interpretan como `lite-1`.
+
+| Ruleset | Contenido y mecánicas | Estado |
+| --- | --- | --- |
+| `lite-1` | TI4-Lite v1 base (6 facciones, 18 cartas de acción / 30 copias, 10 secretos, 15 agendas, 12 techs, 4 notas genéricas) | **Por defecto** (implementado) |
+| `lite-2` | `lite-1` + contenido de alto retorno sobre mecánicas ya existentes: +9 secretos (#24), +7 riders (#25), ~10 cartas de acción (#26), +8–10 agendas (#27) y pool de facciones con Winnu y Mentak (#28) | **Implementado** (en ampliación en milestone `lite-2`) |
+| `lite-3` | `lite-2` + tecnologías de facción, notas promisorias de facción y War Sun (#29) | Roadmap |
+| `base` | TI4 base completo (#30) | Roadmap |
+| `pok` | `base` + *Prophecy of Kings* (#31) | Roadmap |
+| `te` | `base` + PoK + *Thunder's Edge* (#32) | Roadmap |
+| `twilights_fall` | Modo independiente *Twilight's Fall* (no comparable con los demás, #32) | Roadmap |
+
+El resto de la §3 detalla la especificación exacta de **`lite-1`** (base sobre la que se construyen los presets superiores).
+
+### 3.1. Alcance Confirmado (`lite-1`)
 
 - **Jugadores:** 4 o 6 (configurable; en 4p cada jugador elige **2** Cartas de Estrategia por ronda, regla oficial TI4).
 - **Victoria:** Estándar a **10 PV** (inmediata al alcanzarse). Límite máximo de seguridad: **9 rondas**. Clasificación final en todos los finales (límite de rondas, objetivos públicos agotados, y el resto de puestos cuando alguien llega a 10 PV): PV -> objetivos anotados -> planetas controlados -> Trade Goods -> menor iniciativa de las cartas de estrategia que tenga -> orden horario desde el Speaker. Si varios jugadores alcanzan 10 PV a la vez, gana el de menor iniciativa (LRR 98.7).

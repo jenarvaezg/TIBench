@@ -1,0 +1,314 @@
+"""Closed, immutable ruleset presets for TI4-Bench (issue #23).
+
+Each preset fixes the exact catalog (factions, action cards + copy counts, objectives, agendas,
+technologies, promissory notes) and engine feature flags so tournament ratings remain comparable.
+Logs without ``engine_config.ruleset`` are interpreted as ``lite-1``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES, PROMISSORY_NOTES
+from tibench.rules.factions import FACTION_ORDER_6P, FACTIONS
+from tibench.rules.techs import TECHNOLOGIES
+from tibench.rules.types import FactionId, ObjectiveStage, PromissoryNoteType
+
+DEFAULT_RULESET = "lite-1"
+
+
+@dataclass(frozen=True, slots=True)
+class RulesetFlags:
+    """Engine mechanics toggles controlled solely by closed ruleset presets."""
+
+    war_sun: bool = False
+    faction_techs: bool = False
+    faction_promissory_notes: bool = False
+    exploration: bool = False
+    leaders: bool = False
+    mechs: bool = False
+    relics: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RulesetDef:
+    """Immutable definition of a named TI4-Bench ruleset."""
+
+    name: str
+    label: str
+    description: str
+    implemented: bool
+    factions: tuple[FactionId, ...]
+    action_cards: tuple[tuple[str, int], ...]
+    stage_i_objectives: tuple[str, ...]
+    stage_ii_objectives: tuple[str, ...]
+    secret_objectives: tuple[str, ...]
+    agendas: tuple[str, ...]
+    technologies: tuple[str, ...]
+    promissory_notes: tuple[PromissoryNoteType, ...]
+    flags: RulesetFlags = RulesetFlags()
+
+    def build_action_card_deck(self) -> list[str]:
+        """Return the unshuffled list of action card IDs in deterministic catalog order."""
+        deck: list[str] = []
+        for card_id, copies in self.action_cards:
+            deck.extend([card_id] * copies)
+        return deck
+
+
+# ---------------------------------------------------------------------------
+# Baseline lite-1 catalog (exact TI4-Lite v1, SPEC §3 — bit-for-bit frozen)
+# ---------------------------------------------------------------------------
+
+_LITE_1_FACTIONS: tuple[FactionId, ...] = tuple(FACTION_ORDER_6P)
+_LITE_1_ACTION_CARDS: tuple[tuple[str, int], ...] = tuple(
+    (card_id, card_def.copies) for card_id, card_def in ACTION_CARDS.items()
+)
+_LITE_1_STAGE_I: tuple[str, ...] = tuple(
+    oid for oid, obj in OBJECTIVES.items() if obj.stage == ObjectiveStage.STAGE_I
+)
+_LITE_1_STAGE_II: tuple[str, ...] = tuple(
+    oid for oid, obj in OBJECTIVES.items() if obj.stage == ObjectiveStage.STAGE_II
+)
+_LITE_1_SECRETS: tuple[str, ...] = tuple(
+    oid
+    for oid, obj in OBJECTIVES.items()
+    if obj.stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
+)
+_LITE_1_AGENDAS: tuple[str, ...] = tuple(AGENDAS.keys())
+_LITE_1_TECHS: tuple[str, ...] = tuple(TECHNOLOGIES.keys())
+_LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = tuple(PROMISSORY_NOTES.keys())
+
+
+RULESETS: dict[str, RulesetDef] = {
+    "lite-1": RulesetDef(
+        name="lite-1",
+        label="TI4-Lite v1",
+        description="TI4-Lite v1 baseline (6 factions, 18 action cards / 30 copies, 10 secrets, 15 agendas, 12 techs).",
+        implemented=True,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(),
+    ),
+    "lite-2": RulesetDef(
+        name="lite-2",
+        label="TI4-Lite v2",
+        description="TI4-Lite v2: lite-1 + expanded secrets, riders, action cards, agendas, and faction pool (#14, #24-#28).",
+        implemented=True,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(),
+    ),
+    "lite-3": RulesetDef(
+        name="lite-3",
+        label="TI4-Lite v3",
+        description="TI4-Lite v3: lite-2 + faction technologies, faction promissory notes, and War Sun (#29).",
+        implemented=False,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(war_sun=True, faction_techs=True, faction_promissory_notes=True),
+    ),
+    "base": RulesetDef(
+        name="base",
+        label="TI4 Base",
+        description="Full Twilight Imperium 4th Edition base game (#30).",
+        implemented=False,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(war_sun=True, faction_techs=True, faction_promissory_notes=True),
+    ),
+    "pok": RulesetDef(
+        name="pok",
+        label="TI4 + Prophecy of Kings",
+        description="TI4 Base + Prophecy of Kings expansion (#31).",
+        implemented=False,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(
+            war_sun=True,
+            faction_techs=True,
+            faction_promissory_notes=True,
+            exploration=True,
+            leaders=True,
+            mechs=True,
+            relics=True,
+        ),
+    ),
+    "te": RulesetDef(
+        name="te",
+        label="TI4 + PoK + Thunder's Edge",
+        description="TI4 Base + Prophecy of Kings + Thunder's Edge (#32).",
+        implemented=False,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(
+            war_sun=True,
+            faction_techs=True,
+            faction_promissory_notes=True,
+            exploration=True,
+            leaders=True,
+            mechs=True,
+            relics=True,
+        ),
+    ),
+    "twilights_fall": RulesetDef(
+        name="twilights_fall",
+        label="Twilight's Fall",
+        description="Standalone Twilight's Fall mode (not comparable with standard rulesets, #32).",
+        implemented=False,
+        factions=_LITE_1_FACTIONS,
+        action_cards=_LITE_1_ACTION_CARDS,
+        stage_i_objectives=_LITE_1_STAGE_I,
+        stage_ii_objectives=_LITE_1_STAGE_II,
+        secret_objectives=_LITE_1_SECRETS,
+        agendas=_LITE_1_AGENDAS,
+        technologies=_LITE_1_TECHS,
+        promissory_notes=_LITE_1_PROMISSORY,
+        flags=RulesetFlags(
+            war_sun=True,
+            faction_techs=True,
+            faction_promissory_notes=True,
+            exploration=True,
+            leaders=True,
+            mechs=True,
+            relics=True,
+        ),
+    ),
+}
+
+
+def all_ruleset_names() -> tuple[str, ...]:
+    """All registered ruleset names (implemented and roadmap)."""
+    return tuple(RULESETS.keys())
+
+
+def implemented_ruleset_names() -> tuple[str, ...]:
+    """Ruleset names playable by the engine right now."""
+    return tuple(name for name, rs in RULESETS.items() if rs.implemented)
+
+
+def get_ruleset(name: str, *, require_implemented: bool = True) -> RulesetDef:
+    """Resolve a ruleset name to its immutable RulesetDef."""
+    norm = (name or "").strip().lower()
+    if norm not in RULESETS:
+        raise ValueError(
+            f"Unknown ruleset {name!r}. Valid rulesets: {', '.join(all_ruleset_names())}."
+        )
+    rs = RULESETS[norm]
+    if require_implemented and not rs.implemented:
+        raise ValueError(
+            f"Ruleset {rs.name!r} ({rs.label}) is not yet implemented. "
+            f"Playable rulesets: {', '.join(implemented_ruleset_names())}."
+        )
+    return rs
+
+
+def validate_ruleset_catalog(rs: RulesetDef, *, min_seats: int = 6) -> list[str]:
+    """Validate internal consistency of a RulesetDef against the rules catalog.
+
+    Returns a list of error strings (empty means valid).
+    """
+    errors: list[str] = []
+    if len(rs.factions) < min_seats:
+        errors.append(f"{rs.name}: needs at least {min_seats} factions, got {len(rs.factions)}")
+    if len(set(rs.factions)) != len(rs.factions):
+        errors.append(f"{rs.name}: duplicate factions in pool")
+    for fid in rs.factions:
+        if fid not in FACTIONS:
+            errors.append(f"{rs.name}: unknown faction {fid!r}")
+
+    seen_ac: set[str] = set()
+    for cid, copies in rs.action_cards:
+        if cid in seen_ac:
+            errors.append(f"{rs.name}: duplicate action card {cid!r}")
+        seen_ac.add(cid)
+        if cid not in ACTION_CARDS:
+            errors.append(f"{rs.name}: unknown action card {cid!r}")
+        if copies < 1:
+            errors.append(f"{rs.name}: action card {cid!r} must have copies >= 1, got {copies}")
+    if not rs.action_cards:
+        errors.append(f"{rs.name}: empty action_cards deck")
+
+    for label, oids, allowed_stages in (
+        ("stage_i_objectives", rs.stage_i_objectives, (ObjectiveStage.STAGE_I,)),
+        ("stage_ii_objectives", rs.stage_ii_objectives, (ObjectiveStage.STAGE_II,)),
+        (
+            "secret_objectives",
+            rs.secret_objectives,
+            (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS),
+        ),
+    ):
+        if len(set(oids)) != len(oids):
+            errors.append(f"{rs.name}: duplicate entries in {label}")
+        for oid in oids:
+            obj = OBJECTIVES.get(oid)
+            if obj is None:
+                errors.append(f"{rs.name}: unknown objective {oid!r} in {label}")
+            elif obj.stage not in allowed_stages:
+                errors.append(f"{rs.name}: objective {oid!r} has wrong stage {obj.stage} for {label}")
+    if len(rs.stage_i_objectives) < 5:
+        errors.append(f"{rs.name}: stage_i_objectives needs >= 5 cards, got {len(rs.stage_i_objectives)}")
+    if len(rs.stage_ii_objectives) < 5:
+        errors.append(f"{rs.name}: stage_ii_objectives needs >= 5 cards, got {len(rs.stage_ii_objectives)}")
+    if len(rs.secret_objectives) < min_seats:
+        errors.append(f"{rs.name}: secret_objectives needs >= {min_seats} cards, got {len(rs.secret_objectives)}")
+
+    if len(set(rs.agendas)) != len(rs.agendas):
+        errors.append(f"{rs.name}: duplicate agendas")
+    for aid in rs.agendas:
+        if aid not in AGENDAS:
+            errors.append(f"{rs.name}: unknown agenda {aid!r}")
+    if not rs.agendas:
+        errors.append(f"{rs.name}: empty agendas deck")
+
+    if len(set(rs.technologies)) != len(rs.technologies):
+        errors.append(f"{rs.name}: duplicate technologies")
+    for tid in rs.technologies:
+        if tid not in TECHNOLOGIES:
+            errors.append(f"{rs.name}: unknown technology {tid!r}")
+    if not rs.technologies:
+        errors.append(f"{rs.name}: empty technologies catalog")
+
+    if len(set(rs.promissory_notes)) != len(rs.promissory_notes):
+        errors.append(f"{rs.name}: duplicate promissory_notes")
+    for pn in rs.promissory_notes:
+        if pn not in PROMISSORY_NOTES:
+            errors.append(f"{rs.name}: unknown promissory note {pn!r}")
+
+    return errors

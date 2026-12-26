@@ -19,6 +19,16 @@ from tibench.rules.factions import (
     FactionDef,
     PlanetDef,
 )
+from tibench.rules.rulesets import (
+    DEFAULT_RULESET,
+    RULESETS,
+    RulesetDef,
+    RulesetFlags,
+    all_ruleset_names,
+    get_ruleset,
+    implemented_ruleset_names,
+    validate_ruleset_catalog,
+)
 from tibench.rules.techs import TECHNOLOGIES, TechDef, can_research_tech
 from tibench.rules.tiles import BLUE_TILES, MECATOL_TILE, RED_TILES, TileDef
 from tibench.rules.types import (
@@ -53,6 +63,7 @@ __all__ = [
     "AGENDAS",
     "BASE_UNIT_SPECS",
     "BLUE_TILES",
+    "DEFAULT_RULESET",
     "FACTION_FLAGSHIP_SPECS",
     "FACTION_ORDER_4P",
     "FACTION_ORDER_6P",
@@ -63,6 +74,7 @@ __all__ = [
     "OBJECTIVES",
     "PROMISSORY_NOTES",
     "RED_TILES",
+    "RULESETS",
     "SHIP_TYPES",
     "STRATEGY_CARDS",
     "STRUCTURE_TYPES",
@@ -80,6 +92,8 @@ __all__ = [
     "PlanetDef",
     "PlanetTrait",
     "PromissoryNoteType",
+    "RulesetDef",
+    "RulesetFlags",
     "StrategyCardDef",
     "StrategyCardId",
     "TechColor",
@@ -89,8 +103,12 @@ __all__ = [
     "UnitSpec",
     "UnitType",
     "WormholeType",
+    "all_ruleset_names",
     "build_action_card_deck",
     "can_research_tech",
+    "get_ruleset",
     "get_unit_spec",
+    "implemented_ruleset_names",
     "production_cost",
+    "validate_ruleset_catalog",
 ]
