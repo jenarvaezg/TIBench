@@ -158,3 +158,26 @@ uv run python -m tibench.cli eval-diplomacy --judge heuristic logs/mcp_s42_4p_an
 | 42 (6P) | 6 asientos MCP (Neon, Carbon, Hydrogen, 3× Helium, todos *Low*) | — | Parcial: cortada en ronda 4 (agenda) por cuota | OK (`--allow-partial`, 1856 eventos) |
 
 Son dos muestras: no hay significancia estadística, y las victorias en ronda 3–4 conviene auditarlas antes de sacar conclusiones frente al LLM pelado de #10.
+
+## Partida 6P con seis modelos Claude (2026-12-26)
+
+Seed 42, seis asientos MCP por HTTP y un proceso headless de Claude Code 2.1.358 (`claude -p`) por asiento. Todos con el mismo prompt, `--effort low`, `--max-aux-calls 4`, *scaffolding* `neutral`, compactación de contexto a 100k tokens y sin más herramientas que las del servidor MCP (sin `start_match`). Facciones asignadas por sorteo. Gana `jol_nar` en ronda 6 (`vp_threshold_reached`) tras 69 minutos.
+
+| # | Modelo | Facción | VP | Rule Comp. | Rechazos | Tokens | Salida | Coste |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | Sonnet 5.6 | `jol_nar` | 10 | 95.4% | 7 | 6.7M | 102k | $4.25 |
+| 2 | Opus 5.6 | `hacan` | 9 | 95.8% | 7 | 6.3M | 103k | $8.53 |
+| 3 | Opus 5.5 | `sol` | 8 | 100% | 0 | 5.2M | 27k | $5.29 |
+| 4 | Sonnet 5.5 | `xxcha` | 7 | 99.2% | 1 | 5.0M | 32k | $2.57 |
+| 5 | Haiku 5.5 | `barony` | 6 | 100% | 0 | 5.0M | 37k | $0.16 |
+| 6 | Haiku 4.5 | `sardakk` | 2 | 94.3% | 6 | 4.6M | 138k | $2.02 |
+| | **Total** | | | | **21** | **32.8M** | **438k** | **$22.82** |
+
+- **Verificación:** `verify-replay --resimulate` OK (2341 eventos, 766 acciones).
+- **Log:** [`viewer/demos/demo_6p_claude_mcp_s42.jsonl`](../viewer/demos/demo_6p_claude_mcp_s42.jsonl), también como demo en el visualizador.
+- **Coste:** equivalente a precio de API según Claude Code. El 89% de los tokens son lecturas de caché.
+- **Rechazos:** 0 de formato y 21 de reglas; el más repetido es `WRONG_PHASE` (9).
+- **Diplomacia:** 63 tratos propuestos y 16 aceptados. `hacan` propuso 44 y le aceptaron 9.
+- **Momento clave:** en la ronda 5 `hacan` activó un sistema con unidades de `sardakk` y perdió su *Support for the Throne*. Con ese punto habría llegado a 10 VP al puntuar en esa misma ronda.
+
+Es una sola partida, sin rotar facciones ni asientos: no sirve para ordenar los modelos.
