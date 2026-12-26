@@ -658,3 +658,70 @@ async def test_mcp_multi_seat_concurrent_full_match(tmp_path: Path) -> None:
 
     rep = verify_log(log_path, verify_hashes=True, resimulate=True)
     assert rep.complete is True and rep.resimulated is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_resume_partial_log_completes_and_verifies(tmp_path: Path) -> None:
+    """Stop a match mid-way, resume it in a fresh McpMatchSession, finish it, and verify full replay."""
+    log_path = tmp_path / "resume_4p.jsonl"
+    session1 = McpMatchSession(
+        McpMatchConfig(
+            players=4,
+            seed=42,
+            seat="sol",
+            default_opponent="heuristic",
+            max_rounds=3,
+            scaffolding="neutral",
+            agent_label="mcp:resume-test",
+            out_path=str(log_path),
+        )
+    )
+    server1 = McpStdioServer(session1)
+    driver = create_adapter("mock:heuristic", seed=77)
+    try:
+        _, err = await _call_tool(server1, 1, "start_match")
+        assert err is False
+        # Play 8 decisions then simulate a server crash/restart
+        for step_idx in range(8):
+            assert session1.engine is not None and session1.prompt_builder is not None
+            if session1.is_game_over:
+                break
+            dec = session1.engine.get_pending_decision()
+            assert dec is not None and dec.player_id == session1.seat
+            blocks = session1.prompt_builder.build_blocks(session1.engine.state, dec, aux_budget_remaining=4)
+            resp = await driver.complete(blocks, state=session1.engine.state, decision=dec)
+            assert resp.tool_name is not None
+            _, step_err = await _call_tool(server1, step_idx + 2, resp.tool_name, resp.tool_args)
+            assert step_err is False
+    finally:
+        session1.close()
+
+    # Fresh session resumes from disk and plays to GAME_OVER
+    session2 = McpMatchSession()
+    server2 = McpStdioServer(session2)
+    try:
+        res_out = await session2.resume_match(log_path)
+        assert res_out.is_error is False, res_out.text
+        assert "MATCH RESUMED:" in res_out.text
+        req_id = 1
+        while not session2.is_game_over:
+            assert req_id < 300
+            assert session2.engine is not None and session2.prompt_builder is not None
+            dec = session2.engine.get_pending_decision()
+            assert dec is not None and dec.player_id == session2.seat
+            blocks = session2.prompt_builder.build_blocks(session2.engine.state, dec, aux_budget_remaining=4)
+            resp = await driver.complete(blocks, state=session2.engine.state, decision=dec)
+            assert resp.tool_name is not None
+            _, step_err = await _call_tool(server2, req_id, resp.tool_name, resp.tool_args)
+            assert step_err is False
+            req_id += 1
+        assert session2.is_game_over
+    finally:
+        session2.close()
+
+    # The combined log (pre-restart + post-resume) verifies & re-simulates end-to-end!
+    rep = verify_log(log_path, verify_hashes=True, resimulate=True)
+    assert rep.complete is True
+    assert rep.chain_verified is True
+    assert rep.resimulated is True
+
