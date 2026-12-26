@@ -549,5 +549,29 @@ def test_lookup_rule_and_objective_progress_in_prompt() -> None:
     assert '"table_live":' in b.dynamic_prompt
 
 
+def test_lookup_rule_allowed_in_all_decisions() -> None:
+    from tibench.harness.tools import ALLOWED_TOOLS_BY_DECISION
+
+    for decision_kind in ALLOWED_TOOLS_BY_DECISION:
+        assert "lookup_rule" in ALLOWED_TOOLS_BY_DECISION[decision_kind], decision_kind
+        kind, payload, err = parse_tool_call(
+            "lookup_rule",
+            {"query": "trade"},
+            decision_kind,
+            aux_budget_remaining=1,
+        )
+        assert err is None, (decision_kind, err)
+        assert kind == "lookup_rule" and payload == {"query": "trade"}
+
+        _, _, err_exhausted = parse_tool_call(
+            "lookup_rule",
+            {"query": "trade"},
+            decision_kind,
+            aux_budget_remaining=0,
+        )
+        assert err_exhausted is not None and err_exhausted.error == "TURN_BUDGET_EXHAUSTED"
+
+
+
 
 
