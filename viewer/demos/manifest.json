@@ -18,5 +18,11 @@
     "size": 1352261,
     "schema_version": "1.0",
     "legacy": true
+  },
+  {
+    "name": "LLM 6J — Seis modelos Claude vía MCP (Sonnet 5.6 gana)",
+    "url": "./demos/demo_6p_claude_mcp_s42.jsonl",
+    "size": 2032824,
+    "schema_version": "2.0"
   }
 ]
