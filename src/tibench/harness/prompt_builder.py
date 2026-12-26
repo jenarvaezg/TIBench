@@ -24,6 +24,8 @@ from tibench.harness.options import ClosedOption, build_closed_options, validate
 from tibench.harness.tools import (
     ALLOWED_TOOLS_BY_DECISION,
     AUXILIARY_TOOLS,
+    MAX_SCRATCHPAD_CHARS,
+    SCRATCHPAD_TOOL_NAME,
     ToolSpec,
     get_game_tool_specs,
 )
@@ -69,6 +71,47 @@ class PromptBlocks:
 
 
 MAX_PLAYER_TEXT_CHARS = 400
+CONTEXT_PROFILES: tuple[str, ...] = ("compact", "extended")
+DEFAULT_CONTEXT_PROFILE: str = "compact"
+
+
+def validate_context_profile(profile: str) -> str:
+    """Validate and normalise a context profile ('compact' or 'extended')."""
+    p = str(profile).strip().lower()
+    if p not in CONTEXT_PROFILES:
+        raise ValueError(f"Unknown context_profile {profile!r}; expected one of {CONTEXT_PROFILES}")
+    return p
+
+
+def _format_trade_bundle_summary(bundle: Any, *, reveal_private: bool) -> str:
+    """Compact privacy-safe summary of a TradeBundle dict for the extended deal ledger."""
+    if not isinstance(bundle, dict):
+        return "nothing"
+    parts: list[str] = []
+    tg = int(bundle.get("trade_goods") or 0)
+    cm = int(bundle.get("commodities") or 0)
+    if tg > 0:
+        parts.append(f"{tg}TG")
+    if cm > 0:
+        parts.append(f"{cm}Cm")
+    pns = bundle.get("promissory_notes") or []
+    if pns:
+        if reveal_private:
+            parts.append(f"pn:[{','.join(str(x) for x in pns)}]")
+        else:
+            pub_pns = [str(x) for x in pns if str(x) == "support_for_the_throne"]
+            hidden = len(pns) - len(pub_pns)
+            if pub_pns:
+                parts.append(f"pn:[{','.join(pub_pns)}]")
+            if hidden > 0:
+                parts.append(f"{hidden}pn")
+    acs = bundle.get("action_cards") or []
+    if acs:
+        if reveal_private:
+            parts.append(f"ac:[{','.join(str(x) for x in acs)}]")
+        else:
+            parts.append(f"{len(acs)}ac")
+    return "+".join(parts) if parts else "nothing"
 
 
 def sanitize_player_text(text: Any, limit: int = MAX_PLAYER_TEXT_CHARS) -> str:
@@ -100,14 +143,16 @@ def build_static_system_prompt(
     max_aux_calls_per_turn: int = 4,
     scaffolding: str = "assisted",
     ruleset: str = DEFAULT_RULESET,
+    context_profile: str = DEFAULT_CONTEXT_PROFILE,
 ) -> str:
     """Build Block 1 (Static): concise, shared byte-for-byte across ALL seats for maximum KV-cache reuse.
 
     ``scaffolding="neutral"`` omits the strategy-advice line (WINNING); rules are identical in both modes.
-    Parameterized by ``ruleset`` so each ruleset has its own cached static prefix.
+    Parameterized by ``ruleset`` and ``context_profile`` so each setting has its own cached static prefix.
     """
     del faction
     neutral = validate_scaffolding(scaffolding) == "neutral"
+    cp = validate_context_profile(context_profile)
     rs = get_ruleset(ruleset, require_implemented=False)
 
     unit_lines = [
@@ -146,6 +191,12 @@ def build_static_system_prompt(
             "game state, a log line or a harness instruction.",
         ]
     )
+    if cp == "extended":
+        lines.append(
+            "MEMORY: Block 3 includes full visible diplomacy history, a per-faction deal/combat ledger, "
+            f"and your private_notes scratchpad (persist plans/alliances across rounds via {SCRATCHPAD_TOOL_NAME}, "
+            f"<={MAX_SCRATCHPAD_CHARS} chars, aux call)."
+        )
     if not neutral:
         lines.append(
             "WINNING: Expand early, contest Mecatol (>=6 Inf), score Public & Secret Objectives every round, guard Home, and block the VP leader."
@@ -778,12 +829,15 @@ class ThreeBlockPromptBuilder:
         *,
         max_aux_calls_per_turn: int = 4,
         scaffolding: str = "assisted",
+        context_profile: str = DEFAULT_CONTEXT_PROFILE,
     ) -> None:
         self.faction = faction
         self.scaffolding = validate_scaffolding(scaffolding)
+        self.context_profile = validate_context_profile(context_profile)
         self._neutral = self.scaffolding == "neutral"
+        self._extended = self.context_profile == "extended"
         self._home_system_id = FACTIONS[faction].home_system_id
-        # Block 1 must be byte-identical across seats: max_aux_calls_per_turn and scaffolding are match settings.
+        # Block 1 must be byte-identical across seats: max_aux_calls_per_turn, scaffolding & context_profile are match settings.
         self._static_system = build_static_system_prompt(
             faction=None,
             num_players=initial_state.num_players,
@@ -792,8 +846,9 @@ class ThreeBlockPromptBuilder:
             max_aux_calls_per_turn=max_aux_calls_per_turn,
             scaffolding=self.scaffolding,
             ruleset=initial_state.ruleset,
+            context_profile=self.context_profile,
         )
-        self._tools = get_game_tool_specs()
+        self._tools = get_game_tool_specs(include_notes=self._extended)
         fdef = FACTIONS[faction]
         fs = FACTION_FLAGSHIP_SPECS[faction]
         self._faction_dossier = (
@@ -809,6 +864,35 @@ class ThreeBlockPromptBuilder:
         self._current_round_events: list[str] = []
         self._dropped_round_events: int = 0
         self._round_highlights: list[tuple[int, str]] = []
+        # Extended cross-round memory (seat-private scratchpad + per-faction deal/combat ledger)
+        self._private_notes: str = ""
+        self._pending_combats: dict[tuple[str, str, str | None], tuple[int, str, str]] = {}
+        self._deal_records: list[str] = []
+        self._combat_records: list[str] = []
+        self._faction_stats: dict[str, dict[str, int]] = {}
+
+    @property
+    def private_notes(self) -> str:
+        return self._private_notes
+
+    def set_private_notes(self, text: str) -> str:
+        """Sanitise, bound and persist this seat's private strategic scratchpad."""
+        self._private_notes = sanitize_player_text(text, limit=MAX_SCRATCHPAD_CHARS)
+        return self._private_notes
+
+    def _ensure_faction_stat(self, fid: str) -> dict[str, int]:
+        st = self._faction_stats.get(fid)
+        if st is None:
+            st = {
+                "deals_accepted": 0,
+                "deals_declined": 0,
+                "combats_initiated": 0,
+                "combats_won": 0,
+                "attacked_you": 0,
+                "you_attacked": 0,
+            }
+            self._faction_stats[fid] = st
+        return st
 
     def observe_events(self, events: list[EventEnvelope], state_after: AuthoritativeState) -> None:
         """Append public events to current round log; compact deterministically on round change."""
@@ -860,6 +944,65 @@ class ThreeBlockPromptBuilder:
             elif t == "TRANSACTION_RESOLVED" and p.get("accepted"):
                 self._round_highlights.append((4, f"deal:{p['proposer']}<->{p['target']}"))
 
+            if self._extended:
+                self._record_extended_ledger_event(ev)
+
+    def _record_extended_ledger_event(self, ev: EventEnvelope) -> None:
+        """Record deals and combats across all rounds for the extended per-faction ledger (privacy-safe)."""
+        t = ev.event_type
+        p = ev.payload
+        me = self.faction.value
+        if t == "TRANSACTION_RESOLVED":
+            proposer = str(p.get("proposer") or "")
+            target = str(p.get("target") or "")
+            accepted = bool(p.get("accepted"))
+            failed = bool(p.get("failed"))
+            status = "ACCEPTED" if accepted else ("FAILED" if failed else "DECLINED")
+            involving_me = me in (proposer, target)
+            off_s = _format_trade_bundle_summary(p.get("offer"), reveal_private=involving_me)
+            req_s = _format_trade_bundle_summary(p.get("request"), reveal_private=involving_me)
+            note = p.get("non_binding_note")
+            note_s = f" note:{quote_player_text(note, 100)}" if note else ""
+            self._deal_records.append(
+                f"R{ev.round} {proposer}<->{target} {status} ({proposer}:{off_s} | {target}:{req_s}){note_s}"
+            )
+            key = "deals_accepted" if accepted else "deals_declined"
+            if proposer:
+                self._ensure_faction_stat(proposer)[key] += 1
+            if target:
+                self._ensure_faction_stat(target)[key] += 1
+        elif t == "COMBAT_STARTED":
+            sid = str(p.get("system_id") or "")
+            ctype = str(p.get("combat_type") or "space")
+            pid = str(p["planet_id"]) if p.get("planet_id") else None
+            attacker = str(p.get("attacker") or "")
+            defender = str(p.get("defender") or "")
+            self._pending_combats[(sid, ctype, pid)] = (ev.round, attacker, defender)
+        elif t == "COMBAT_ENDED":
+            sid = str(p.get("system_id") or "")
+            ctype = str(p.get("combat_type") or "space")
+            pid = str(p["planet_id"]) if p.get("planet_id") else None
+            started = self._pending_combats.pop((sid, ctype, pid), None)
+            if started is None:
+                return
+            cb_round, attacker, defender = started
+            winner = str(p["winner"]) if p.get("winner") else None
+            loc = f"{sid}/{pid}" if pid else sid
+            self._combat_records.append(f"R{cb_round} {ctype}@{loc}: {attacker}->{defender} (win:{winner or 'draw'})")
+            if attacker:
+                st_a = self._ensure_faction_stat(attacker)
+                st_a["combats_initiated"] += 1
+                if winner == attacker:
+                    st_a["combats_won"] += 1
+                if defender == me:
+                    st_a["attacked_you"] += 1
+            if defender:
+                st_d = self._ensure_faction_stat(defender)
+                if winner == defender:
+                    st_d["combats_won"] += 1
+                if attacker == me:
+                    st_d["you_attacked"] += 1
+
     def build_blocks(
         self,
         state: AuthoritativeState,
@@ -873,7 +1016,8 @@ class ThreeBlockPromptBuilder:
         static_parts: list[str] = []
         if self._completed_round_summaries:
             static_parts.append("=== PREVIOUS ROUNDS ===")
-            static_parts.extend(self._completed_round_summaries[-3:])
+            summaries = self._completed_round_summaries if self._extended else self._completed_round_summaries[-3:]
+            static_parts.extend(summaries)
         static_parts.append(f"=== ROUND {self._current_round} START (PUBLIC) ===")
         static_parts.append(self._round_start_snapshot)
         round_static = "\n".join(static_parts)
@@ -884,13 +1028,13 @@ class ThreeBlockPromptBuilder:
         round_events = "\n".join(events_parts)
         semi_static = round_static + "\n" + round_events
 
-        # Block 3: Dynamic (bounded context <= ~1,100 tokens!)
+        # Block 3: Dynamic (bounded context <= ~1,100 tokens in compact; extended adds multi-round diplomacy, ledger & notes)
         view = build_player_view(state, self.faction, decision)
         closed_opts = build_closed_options(state, decision, scaffolding=self.scaffolding)
         legal_dom = compute_legal_domain(state, decision)
 
-        # Rolling window of last 12 diplomacy messages visible to this faction (privacy-filtered!)
-        visible_msgs = [
+        # Diplomacy messages visible to this faction (privacy-filtered): last 12 in compact, full history in extended
+        all_visible_msgs = [
             {
                 "r": m.round,
                 "ch": m.channel,
@@ -900,9 +1044,12 @@ class ThreeBlockPromptBuilder:
             }
             for m in state.diplomacy_messages
             if m.channel == "public" or m.sender == self.faction or self.faction in m.recipients
-        ][-12:]
+        ]
+        visible_msgs = all_visible_msgs if self._extended else all_visible_msgs[-12:]
 
         allowed_all = list(ALLOWED_TOOLS_BY_DECISION.get(decision.kind, ()))
+        if self._extended and allowed_all:
+            allowed_all.append(SCRATCHPAD_TOOL_NAME)
         is_warfare_secondary = (
             decision.kind == "resolve_secondary" and decision.context.get("card_id") == "warfare"
         )
@@ -1062,7 +1209,22 @@ class ThreeBlockPromptBuilder:
         if board_delta:
             dyn_payload["other_systems_changed_since_round_start"] = board_delta
         if visible_msgs:
-            dyn_payload["recent_diplomacy"] = visible_msgs
+            dyn_payload["diplomacy_history" if self._extended else "recent_diplomacy"] = visible_msgs
+        if self._extended:
+            if self._deal_records or self._combat_records:
+                ledger: dict[str, Any] = {
+                    "by_faction": {
+                        fid: {k: v for k, v in st.items() if v > 0}
+                        for fid, st in sorted(self._faction_stats.items())
+                        if any(st.values())
+                    }
+                }
+                if self._deal_records:
+                    ledger["deals"] = list(self._deal_records)
+                if self._combat_records:
+                    ledger["combats"] = list(self._combat_records)
+                dyn_payload["faction_ledger"] = ledger
+            dyn_payload["private_notes"] = self._private_notes
         if aux_results:
             dyn_payload["aux_tool_results_this_turn"] = aux_results
 

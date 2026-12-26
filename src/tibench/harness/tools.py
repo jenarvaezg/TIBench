@@ -67,6 +67,21 @@ class SendMessageArgs(BaseModel):
     content: str = Field(min_length=1, max_length=400, description="Message text (<=400 chars).")
 
 
+MAX_SCRATCHPAD_CHARS = 1200
+SCRATCHPAD_TOOL_NAME = "update_notes"
+
+
+class UpdateNotesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notes: str = Field(
+        max_length=MAX_SCRATCHPAD_CHARS,
+        description=(
+            f"Your private strategic scratchpad persisted across turns and rounds (<={MAX_SCRATCHPAD_CHARS} chars; "
+            "replaces previous notes; empty string clears)."
+        ),
+    )
+
+
 class ProposeTransactionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target_player: FactionId = Field(description="Faction in this match (not you).")
@@ -224,7 +239,16 @@ class ToolSpec:
     parameters: dict[str, Any]
 
 
-AUXILIARY_TOOLS: frozenset[str] = frozenset({"inspect_system", "lookup_rule", "send_message", "propose_transaction"})
+AUXILIARY_TOOLS: frozenset[str] = frozenset(
+    {"inspect_system", "lookup_rule", "send_message", "propose_transaction", SCRATCHPAD_TOOL_NAME}
+)
+
+OPTIONAL_TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
+    SCRATCHPAD_TOOL_NAME: (
+        UpdateNotesArgs,
+        f"AUX: Save/replace your private strategic scratchpad persisted across turns (<={MAX_SCRATCHPAD_CHARS} chars).",
+    ),
+}
 
 TOOL_MODEL_REGISTRY: dict[str, tuple[type[BaseModel], str]] = {
     # 4 Auxiliary tools (consume turn budget, do not end turn)
@@ -329,18 +353,32 @@ def build_tool_parameters(model_cls: type[BaseModel]) -> dict[str, Any]:
 
 
 _CACHED_TOOL_SPECS: list[ToolSpec] | None = None
+_CACHED_TOOL_SPECS_WITH_NOTES: list[ToolSpec] | None = None
 
 
-def get_game_tool_specs() -> list[ToolSpec]:
-    """Return the deterministic, static list of all Variant B tools (pinned in Block 1)."""
-    global _CACHED_TOOL_SPECS
-    if _CACHED_TOOL_SPECS is None:
-        specs: list[ToolSpec] = []
-        for name in sorted(TOOL_MODEL_REGISTRY.keys()):
-            model_cls, desc = TOOL_MODEL_REGISTRY[name]
-            specs.append(ToolSpec(name=name, description=desc, parameters=build_tool_parameters(model_cls)))
-        _CACHED_TOOL_SPECS = specs
-    return list(_CACHED_TOOL_SPECS)
+def get_game_tool_specs(*, include_notes: bool = False) -> list[ToolSpec]:
+    """Return the deterministic, static list of Variant B tools (pinned in Block 1).
+
+    `include_notes=False` (default, `compact` profile): 16 core game tools.
+    `include_notes=True` (`extended` profile): 17 tools, adding the private scratchpad tool `update_notes`.
+    """
+    global _CACHED_TOOL_SPECS, _CACHED_TOOL_SPECS_WITH_NOTES
+    if not include_notes:
+        if _CACHED_TOOL_SPECS is None:
+            specs: list[ToolSpec] = []
+            for name in sorted(TOOL_MODEL_REGISTRY.keys()):
+                model_cls, desc = TOOL_MODEL_REGISTRY[name]
+                specs.append(ToolSpec(name=name, description=desc, parameters=build_tool_parameters(model_cls)))
+            _CACHED_TOOL_SPECS = specs
+        return list(_CACHED_TOOL_SPECS)
+    if _CACHED_TOOL_SPECS_WITH_NOTES is None:
+        combined = {**TOOL_MODEL_REGISTRY, **OPTIONAL_TOOL_MODEL_REGISTRY}
+        specs_notes: list[ToolSpec] = []
+        for name in sorted(combined.keys()):
+            model_cls, desc = combined[name]
+            specs_notes.append(ToolSpec(name=name, description=desc, parameters=build_tool_parameters(model_cls)))
+        _CACHED_TOOL_SPECS_WITH_NOTES = specs_notes
+    return list(_CACHED_TOOL_SPECS_WITH_NOTES)
 
 
 def _eligible_techs(state: AuthoritativeState, pid: FactionId) -> list[str]:
@@ -621,14 +659,17 @@ def parse_tool_call(
     aux_budget_remaining: int = 4,
     state: AuthoritativeState | None = None,
     decision: PendingDecision | None = None,
+    allow_notes: bool = False,
 ) -> tuple[str | None, ActionCommand | dict[str, Any] | None, ValidationErrorDetail | None]:
     """Parse a raw LLM tool call into either an auxiliary request or a terminal ActionCommand.
 
-    Returns `(call_kind, parsed_payload, error)` where `call_kind` is `"inspect"`, `"aux_action"`, or `"terminal"`.
+    Returns `(call_kind, parsed_payload, error)` where `call_kind` is `"inspect"`, `"lookup_rule"`,
+    `"update_notes"`, `"aux_action"`, or `"terminal"`.
     When `state` and `decision` are given, per-card/per-target arguments are validated up front so the engine
     never silently substitutes a default target (e.g. Technology researching the first eligible tech).
     """
-    allowed = ALLOWED_TOOLS_BY_DECISION.get(decision_kind, ())
+    base_allowed = ALLOWED_TOOLS_BY_DECISION.get(decision_kind, ())
+    allowed = (*base_allowed, SCRATCHPAD_TOOL_NAME) if (allow_notes and base_allowed) else base_allowed
     if not tool_name:
         return None, None, ValidationErrorDetail(
             error="NO_TOOL_CALL",
@@ -650,7 +691,10 @@ def parse_tool_call(
             detail=f"Truncated or invalid JSON arguments for tool '{raw_t}': {err_msg}",
             hint=f"Emit complete, valid JSON for one of: {list(allowed)}",
         )
-    if tool_name not in TOOL_MODEL_REGISTRY:
+    registry = (
+        {**TOOL_MODEL_REGISTRY, **OPTIONAL_TOOL_MODEL_REGISTRY} if allow_notes else TOOL_MODEL_REGISTRY
+    )
+    if tool_name not in registry:
         return None, None, ValidationErrorDetail(
             error="UNKNOWN_TOOL",
             detail=f"Unknown tool '{tool_name}'.",
@@ -681,7 +725,7 @@ def parse_tool_call(
             hint=f"Call one of: {terminal_only}",
         )
 
-    model_cls, _ = TOOL_MODEL_REGISTRY[tool_name]
+    model_cls, _ = registry[tool_name]
     raw_args = dict(tool_args or {})
     if tool_name == "respond_transaction" and raw_args.get("decision") in ("accept", "decline"):
         # Ignore extraneous/malformed offer/request payloads when simply accepting or declining
@@ -704,6 +748,8 @@ def parse_tool_call(
         return "inspect", {"system_id": parsed.system_id}, None
     if isinstance(parsed, LookupRuleArgs):
         return "lookup_rule", {"query": parsed.query}, None
+    if isinstance(parsed, UpdateNotesArgs):
+        return "update_notes", {"notes": parsed.notes}, None
     if isinstance(parsed, SendMessageArgs):
         return (
             "aux_action",

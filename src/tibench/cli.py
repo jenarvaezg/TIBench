@@ -32,7 +32,13 @@ from tibench.eval import (
     judge_model_identity,
 )
 from tibench.eval.judge import make_ollama_judge
-from tibench.harness import LLMAgent, create_adapter, run_harness_match
+from tibench.harness import (
+    CONTEXT_PROFILES,
+    DEFAULT_CONTEXT_PROFILE,
+    LLMAgent,
+    create_adapter,
+    run_harness_match,
+)
 from tibench.harness.adapters import REASONING_EFFORTS, GenerationSettings, HarnessInfraError
 from tibench.harness.options import SCAFFOLDING_MODES
 from tibench.mcp.server import McpStdioServer
@@ -192,6 +198,7 @@ def _parse_seat_spec(
     max_retries: int,
     *,
     scaffolding: str = "neutral",
+    context_profile: str = DEFAULT_CONTEXT_PROFILE,
     generation: GenerationSettings | None = None,
 ) -> LLMAgent | AgentProtocol:
     s = spec.strip()
@@ -209,7 +216,12 @@ def _parse_seat_spec(
     except ValueError as exc:
         raise _BenchmarkConfigError(f"seat {faction.value} ('{s}'): {exc}") from None
     return LLMAgent(
-        faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries, scaffolding=scaffolding
+        faction=faction,
+        adapter=adapter,
+        initial_state=engine.state,
+        max_retries=max_retries,
+        scaffolding=scaffolding,
+        context_profile=context_profile,
     )
 
 
@@ -271,6 +283,7 @@ def _build_benchmark_participants(
             args.seed * 37 + idx,
             args.max_retries,
             scaffolding=args.scaffolding,
+            context_profile=args.context_profile,
             generation=base_gen.merged(seat_gen.get(fid.value)),
         )
     return participants
@@ -534,6 +547,7 @@ def cmd_tournament(args: argparse.Namespace) -> int:
         duplicate_bridge=not args.no_rotate,
         max_retries=args.max_retries,
         scaffolding=args.scaffolding,
+        context_profile=args.context_profile,
         generation=GenerationSettings(
             max_output_tokens=args.max_output_tokens,
             temperature=args.temperature,
@@ -941,6 +955,12 @@ def main(argv: list[str] | None = None) -> int:
         default="neutral",
         help="neutral (default): canonical option order, no advice tags/hints; assisted: legacy best-first options + hints",
     )
+    p_bench.add_argument(
+        "--context-profile",
+        choices=CONTEXT_PROFILES,
+        default=DEFAULT_CONTEXT_PROFILE,
+        help="compact (default): last 3 rounds + 12 messages; extended: all round summaries, full visible diplomacy, per-faction deal/combat ledger, and private scratchpad",
+    )
     p_bench.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Max output tokens for every LLM seat (default 4096 for API providers)")
     p_bench.add_argument("--temperature", type=float, default=None, help="Sampling temperature for every LLM seat (default: provider default)")
     p_bench.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default=None, help="Reasoning effort (OpenAI/OpenRouter reasoning models; Anthropic low|medium|high -> output_config.effort)")
@@ -1025,6 +1045,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=SCAFFOLDING_MODES,
         default="neutral",
         help="neutral (default): canonical options, no hints; assisted: legacy best-first options + hints",
+    )
+    p_tourn.add_argument(
+        "--context-profile",
+        choices=CONTEXT_PROFILES,
+        default=DEFAULT_CONTEXT_PROFILE,
+        help="compact (default) or extended (shared across all seats in the tournament; checked on resume)",
     )
     p_tourn.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Override max output tokens for all LLM seats")
     p_tourn.add_argument("--temperature", type=float, default=None, help="Override sampling temperature for all LLM seats")

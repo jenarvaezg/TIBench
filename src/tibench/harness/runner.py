@@ -12,16 +12,24 @@ from tibench.rules.types import FactionId, Phase
 
 
 def harness_header_config(participants: dict[FactionId, LLMAgent | AgentProtocol]) -> dict[str, object]:
-    """Match-header metadata: scaffolding mode(s) and per-seat harness/generation settings."""
+    """Match-header metadata: scaffolding/context_profile mode(s) and per-seat harness/generation settings."""
     seats: dict[str, object] = {}
     for fid, p in participants.items():
         if isinstance(p, LLMAgent):
             seats[fid.value] = p.header_config()
         else:
-            seats[fid.value] = {"agent": p.name, "provider": "local_bot", "scaffolding": None, "generation": None}
+            seats[fid.value] = {
+                "agent": p.name,
+                "provider": "local_bot",
+                "scaffolding": None,
+                "context_profile": None,
+                "generation": None,
+            }
     modes = sorted({p.scaffolding for p in participants.values() if isinstance(p, LLMAgent)})
+    profiles = sorted({p.context_profile for p in participants.values() if isinstance(p, LLMAgent)})
     return {
         "scaffolding": modes[0] if len(modes) == 1 else ("mixed" if modes else None),
+        "context_profile": profiles[0] if len(profiles) == 1 else ("mixed" if profiles else None),
         "seats": seats,
     }
 
