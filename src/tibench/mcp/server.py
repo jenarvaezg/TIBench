@@ -72,6 +72,11 @@ _SESSION_TOOL_SPECS: list[dict[str, Any]] = [
                     "type": "integer",
                     "description": "Maximum rounds (default 9).",
                 },
+                "ruleset": {
+                    "type": "string",
+                    "enum": ["lite-1", "lite-2"],
+                    "description": "Closed ruleset preset (default lite-1).",
+                },
                 "scaffolding": {
                     "type": "string",
                     "enum": ["neutral", "assisted"],

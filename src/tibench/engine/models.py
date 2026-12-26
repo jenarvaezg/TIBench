@@ -299,6 +299,7 @@ class AuthoritativeState(BaseModel):
     match_id: str
     seed: int
     num_players: int
+    ruleset: str = "lite-1"
     max_rounds: int = 9
     vp_to_win: int = 10
     round: int = 1
@@ -353,9 +354,14 @@ class AuthoritativeState(BaseModel):
     event_seq: int = 0
 
     def compute_state_hash(self) -> str:
-        """Compute deterministic SHA-256 hash of canonical JSON state."""
+        """Compute deterministic SHA-256 hash of canonical JSON state.
+
+        Excludes ``ruleset`` when set to the default ``"lite-1"`` so existing TI4-Lite v1 logs
+        remain bit-for-bit hash-compatible under ``verify-replay --resimulate``.
+        """
+        exclude = {"ruleset"} if self.ruleset == "lite-1" else None
         raw = json.dumps(
-            self.model_dump(mode="json"),
+            self.model_dump(mode="json", exclude=exclude),
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")

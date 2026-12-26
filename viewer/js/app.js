@@ -1349,7 +1349,7 @@ function processText(text, resetAll = true, { includeTail = true, quiet = false 
 
   document.getElementById("empty-drop").classList.add("hidden");
   document.getElementById("match-title").textContent =
-    `${store.matchHeader.match_id} • Seed ${store.matchHeader.seed} • ${store.matchHeader.num_players}J`;
+    `${store.matchHeader.match_id} • ${store.ruleset || "lite-1"} • Seed ${store.matchHeader.seed} • ${store.matchHeader.num_players}J`;
   document.getElementById("hdr-vp-goal").textContent = `Meta: ${store.matchHeader.vp_to_win || 10} PV`;
 
   rebuildTimelineChrome();

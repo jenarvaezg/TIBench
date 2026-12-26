@@ -17,6 +17,7 @@ from tibench.bots import HeuristicBot, RandomBot, run_match
 from tibench.engine import GameEngine, MatchLogger
 from tibench.engine.events import apply_event
 from tibench.engine.models import AuthoritativeState, EventEnvelope
+from tibench.rules.rulesets import DEFAULT_RULESET, implemented_ruleset_names
 
 VIEWER_JS = Path(__file__).resolve().parents[1] / "viewer" / "js"
 NODE = shutil.which("node")
@@ -44,7 +45,10 @@ const out = [];
 for (const line of fs.readFileSync(process.argv[3], "utf8").split("\\n")) {
   if (!line.trim()) continue;
   const r = JSON.parse(line);
-  if (r.record_type === "match_header") st = structuredClone(r.initial_state);
+  if (r.record_type === "match_header") {
+    st = structuredClone(r.initial_state);
+    if (!st.ruleset) st.ruleset = (r.engine_config && r.engine_config.ruleset) || "lite-1";
+  }
   else if (r.record_type === "event") out.push(JSON.stringify(st ? (applyEvent(st, r), st) : null));
   // `action`, `message`, `llm_trace`, `round_snapshot`: ignored here
 }
@@ -86,13 +90,18 @@ def _node(script: str, *args: str, tmp_path: Path) -> str:
     return res.stdout
 
 
-def _bot_match(tmp_path: Path, players: int, seed: int, bots: str) -> Path:
-    engine = GameEngine.create(match_id=f"jsdiff_{players}p_{seed}", seed=seed, num_players=players)
+def _bot_match(tmp_path: Path, players: int, seed: int, bots: str, ruleset: str = DEFAULT_RULESET) -> Path:
+    engine = GameEngine.create(
+        match_id=f"jsdiff_{ruleset}_{players}p_{seed}",
+        seed=seed,
+        num_players=players,
+        ruleset=ruleset,
+    )
     agents = {}
     for i, fid in enumerate(engine.state.players):
         heuristic = bots == "heuristic" or (bots == "mixed" and i % 2 == 0)
         agents[fid] = HeuristicBot(seed=seed + i) if heuristic else RandomBot(seed=seed + i)
-    log = tmp_path / f"m_{players}p_{seed}_{bots}.jsonl"
+    log = tmp_path / f"m_{ruleset}_{players}p_{seed}_{bots}.jsonl"
     with MatchLogger(log) as logger:
         run_match(engine, agents, logger=logger)
     return log
@@ -136,6 +145,13 @@ def test_js_state_engine_matches_python_after_every_event(tmp_path: Path, player
     log = _bot_match(tmp_path, players, seed, bots)
     events = assert_js_matches_python_per_event(log, tmp_path)
     assert events > 500
+
+
+@pytest.mark.parametrize("ruleset", implemented_ruleset_names())
+def test_js_state_engine_matches_python_per_ruleset(tmp_path: Path, ruleset: str) -> None:
+    log = _bot_match(tmp_path, 4, 11, "mixed", ruleset=ruleset)
+    events = assert_js_matches_python_per_event(log, tmp_path)
+    assert events > 200
 
 
 _STORE_JS = """
