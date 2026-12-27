@@ -105,7 +105,9 @@ class ChooseOptionArgs(BaseModel):
 
 class RespondTransactionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    decision: Literal["accept", "decline", "counter_offer"] = Field(description="Your answer to the pending deal.")
+    decision: Literal["accept", "decline", "counter_offer"] = Field(
+        description="Must be 'accept', 'decline', or 'counter_offer' (NOT an OPT_X id; use choose_option for OPT_X). Do NOT pass target/target_player."
+    )
     offer: TradeBundle | None = Field(
         default=None,
         description="Counter: YOU give (counts >= 0).",
@@ -129,8 +131,8 @@ class MoveShipsArgs(BaseModel):
     moves: list[UnitMove] = Field(
         default_factory=list,
         description=(
-            "One entry per source system. `units` maps ONLY unit types (e.g. carrier, fighter) to integer counts; "
-            "put planet_ids in `pickup_infantry` (NOT in `units`). [] = no move."
+            "One entry per source system. `units` maps ONLY space unit types (e.g. carrier, fighter) to integer counts; "
+            "put planetary infantry in `pickup_infantry` as {planet_id: count} (NEVER inside `units`). [] = no move."
         ),
     )
 
@@ -171,7 +173,7 @@ class PlayStrategyCardArgs(BaseModel):
     extra: str | None = Field(
         None,
         description=(
-            "Optional (omit if unused): technology=2nd eligible tech_id (+6 resources); "
+            "Optional (omit if unused; NOT for leadership tokens — use `tokens` instead): technology=2nd eligible tech_id (+6 resources); "
             "construction='space_dock'|'pds' (default 'space_dock'); "
             "diplomacy (Xxcha only)=unowned adjacent planet_id for Peace Accords."
         ),
@@ -630,20 +632,48 @@ def _validate_component_args(
     return None
 
 
-def _schema_error_hint(tool_name: str, model_cls: type[BaseModel], exc: ValidationError) -> str:
+_STRATEGY_CARD_FIELDS_HINT: dict[str, str] = {
+    "leadership": "For leadership, only `card_id` and optional `tokens` ({tactic, fleet, strategy}) are used; omit all other fields.",
+    "diplomacy": "For diplomacy, only `card_id`, optional `target` (system_id), optional `planets` (JSON array of <=2 exhausted planet_ids), and optional `extra` (Xxcha Peace Accords) are used; omit all other fields.",
+    "politics": "For politics, only `card_id`, optional `target` (new speaker faction_id), and optional `agenda_order` (JSON array of <=2 of 'top'|'bottom') are used; omit all other fields.",
+    "construction": "For construction, only `card_id`, optional `target` (planet_id), optional `extra` ('space_dock'|'pds'), and optional `pds_planet` (planet_id) are used; omit all other fields.",
+    "trade": "For trade, only `card_id` and optional `players` (JSON array of rival faction_ids) or `target` (one rival faction_id) are used; omit all other fields.",
+    "warfare": "For warfare, only `card_id` and optional `target` (system_id with your token, omit if none) are used; omit all other fields.",
+    "technology": "For technology, only `card_id`, `target` (eligible tech_id), and optional `extra` (2nd tech_id, +6 res) are used; omit all other fields.",
+    "imperial": "For imperial, only `card_id` and optional `target` (scorable public objective_id, omit if none) are used; omit all other fields.",
+}
+
+
+def _schema_error_hint(
+    tool_name: str,
+    model_cls: type[BaseModel],
+    exc: ValidationError,
+    raw_args: dict[str, Any] | None = None,
+) -> str:
     """Return a factual schema hint tailored to common Pydantic validation errors (#13)."""
     errs = exc.errors()
     hints: list[str] = []
     if any(e.get("type") == "extra_forbidden" for e in errs):
         allowed_keys = sorted(model_cls.model_fields.keys())
-        hints.append(f"Allowed fields for '{tool_name}': {allowed_keys}.")
+        if not allowed_keys:
+            hints.append(f"Allowed fields for '{tool_name}': []. Call {tool_name}({{}}).")
+        else:
+            hints.append(f"Allowed fields for '{tool_name}': {allowed_keys}.")
     if any(e.get("type") == "list_type" for e in errs):
-        hints.append("Pass JSON arrays (e.g. [\"top\", \"bottom\"] or []), not quoted strings.")
+        hints.append('Pass JSON arrays (e.g. ["top", "bottom"] or []), not quoted strings.')
     if tool_name == "move_ships" and any("units" in (e.get("loc") or ()) for e in errs):
         hints.append(
-            "In move_ships, `units` maps ONLY unit types (flagship, dreadnought, carrier, cruiser, destroyer, fighter, infantry) "
-            "to integer counts; put planet_ids in `pickup_infantry`."
+            "In move_ships, `units` maps ONLY space unit types (flagship, dreadnought, carrier, cruiser, destroyer, fighter, infantry) "
+            "to integer counts; put planetary infantry in `pickup_infantry` as {planet_id: count}."
         )
+    if tool_name == "respond_transaction" and any("decision" in (e.get("loc") or ()) for e in errs):
+        hints.append(
+            "`decision` must be 'accept', 'decline', or 'counter_offer' (to select an OPT_X id, call choose_option instead)."
+        )
+    if tool_name == "play_strategy_card" and isinstance(raw_args, dict):
+        cid = str(raw_args.get("card_id") or "")
+        if cid in _STRATEGY_CARD_FIELDS_HINT:
+            hints.append(_STRATEGY_CARD_FIELDS_HINT[cid])
     if not hints:
         return "Check required fields and exact IDs from Block 3."
     return " ".join(hints)
@@ -671,10 +701,15 @@ def parse_tool_call(
     base_allowed = ALLOWED_TOOLS_BY_DECISION.get(decision_kind, ())
     allowed = (*base_allowed, SCRATCHPAD_TOOL_NAME) if (allow_notes and base_allowed) else base_allowed
     if not tool_name:
+        opt_suffix = (
+            f" Valid option_ids for choose_option: {[o.option_id for o in closed_options[:12]]}"
+            if closed_options
+            else ""
+        )
         return None, None, ValidationErrorDetail(
             error="NO_TOOL_CALL",
             detail="You did not invoke any tool. Call exactly one allowed tool.",
-            hint=f"Allowed tool(s) for '{decision_kind}': {list(allowed)}",
+            hint=f"Allowed tool(s) for '{decision_kind}': {list(allowed)}.{opt_suffix}",
         )
     if tool_name == "__AMBIGUOUS__":
         names = (tool_args or {}).get("tools", [])
@@ -740,7 +775,7 @@ def parse_tool_call(
         return None, None, ValidationErrorDetail(
             error="SCHEMA_VALIDATION_ERROR",
             detail=f"Invalid arguments for '{tool_name}': {short_errs}",
-            hint=_schema_error_hint(tool_name, model_cls, exc),
+            hint=_schema_error_hint(tool_name, model_cls, exc, raw_args),
         )
 
     # Auxiliary tools

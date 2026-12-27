@@ -39,6 +39,7 @@ from tibench.engine.combat import (
 )
 from tibench.engine.events import apply_event
 from tibench.engine.legal_domain import (
+    compute_activatable_systems,
     compute_legal_domain,
     compute_production_domain,
     compute_reachable_sources,
@@ -2064,14 +2065,34 @@ class GameEngine:
         st = self.state
         pl = st.players[player_id]
         if pl.tactic_tokens < 1:
-            return self._fail("INSUFFICIENT_TOKENS", "No tactic tokens available to activate a system.")
+            unex = [c.value for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards]
+            hint = (
+                f"You have 0 tactic tokens; unexhausted strategy cards: {unex}."
+                if unex
+                else "You have 0 tactic tokens and all strategy cards exhausted; call play_component or pass_turn."
+            )
+            return self._fail("INSUFFICIENT_TOKENS", "No tactic tokens available to activate a system.", hint=hint)
         if action.target_system not in st.systems:
-            return self._fail("INVALID_SYSTEM", f"Unknown system '{action.target_system}'.")
+            act_ids = [s["system_id"] for s in compute_activatable_systems(st, player_id)]
+            short_act = str(act_ids[:12]) + (f" (+{len(act_ids) - 12} more)" if len(act_ids) > 12 else "")
+            return self._fail(
+                "INVALID_SYSTEM",
+                f"Unknown system '{action.target_system}'.",
+                hint=f"Use a system_id (not a planet_id). Activatable: {short_act}",
+            )
         target_sys = st.systems[action.target_system]
         if player_id in target_sys.command_tokens:
+            act_ids = [s["system_id"] for s in compute_activatable_systems(st, player_id)]
+            short_act = str(act_ids[:12]) + (f" (+{len(act_ids) - 12} more)" if len(act_ids) > 12 else "")
+            hint = (
+                f"Activatable systems without your token: {short_act}"
+                if act_ids
+                else "No other activatable systems; call play_strategy_card, play_component, or pass_turn."
+            )
             return self._fail(
                 "SYSTEM_ALREADY_ACTIVATED",
                 f"You already have a command token in system '{action.target_system}'.",
+                hint=hint,
             )
 
         self._emit(
@@ -2116,7 +2137,17 @@ class GameEngine:
 
         for mv in moves:
             if mv.from_system not in st.systems:
-                return False, ValidationErrorDetail(error="INVALID_SYSTEM", detail=f"Unknown origin system '{mv.from_system}'."), [], [], 0
+                reach_sids = [
+                    s["from_system"]
+                    for s in compute_reachable_sources(st, player_id, target_system, flank_speed=flank_speed_active)[
+                        "reachable_sources"
+                    ]
+                ]
+                return False, ValidationErrorDetail(
+                    error="INVALID_SYSTEM",
+                    detail=f"Unknown origin system '{mv.from_system}'.",
+                    hint=f"Reachable source system_ids: {reach_sids}",
+                ), [], [], 0
             if mv.from_system == target_system:
                 return False, ValidationErrorDetail(error="INVALID_MOVEMENT_PATH", detail="Cannot move ships from target_system to itself."), [], [], 0
             src_sys = st.systems[mv.from_system]
@@ -2134,7 +2165,29 @@ class GameEngine:
                 avail = src_fleet.count(utype) if src_fleet else 0
                 already = used_from_space.get((mv.from_system, utype), 0)
                 if already + cnt > avail:
-                    return False, ValidationErrorDetail(error="INSUFFICIENT_UNITS", detail=f"Only {avail - already} {utype.value}(s) available in '{mv.from_system}'."), [], [], 0
+                    if utype == UnitType.INFANTRY:
+                        pickable = {
+                            p.planet_id: p.unit_count(UnitType.INFANTRY)
+                            for p in src_sys.planets
+                            if p.owner == player_id and p.unit_count(UnitType.INFANTRY) > 0
+                        }
+                        inf_hint = (
+                            f"`units.infantry` is only for infantry already in space ({avail - already} here); "
+                            f"put planetary infantry in `pickup_infantry` instead (available: {pickable})."
+                            if pickable
+                            else f"`units.infantry` is only for infantry already in space ({avail - already} here); omit `infantry` from `units`."
+                        )
+                        return False, ValidationErrorDetail(
+                            error="INSUFFICIENT_UNITS",
+                            detail=f"Only {avail - already} {utype.value}(s) available in '{mv.from_system}'.",
+                            hint=inf_hint,
+                        ), [], [], 0
+                    space_avail = {u.value: c for u, c in src_fleet.units.items() if c > 0} if src_fleet else {}
+                    return False, ValidationErrorDetail(
+                        error="INSUFFICIENT_UNITS",
+                        detail=f"Only {avail - already} {utype.value}(s) available in '{mv.from_system}'.",
+                        hint=f"Available in '{mv.from_system}' space: {space_avail}",
+                    ), [], [], 0
                 used_from_space[(mv.from_system, utype)] = already + cnt
 
                 spec = get_unit_spec(utype, player_id, techs)
@@ -2290,14 +2343,34 @@ class GameEngine:
         pl = st.players[player_id]
 
         if pl.tactic_tokens < 1:
-            return self._fail("INSUFFICIENT_TOKENS", "No tactic tokens available to activate a system.")
+            unex = [c.value for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards]
+            hint = (
+                f"You have 0 tactic tokens; unexhausted strategy cards: {unex}."
+                if unex
+                else "You have 0 tactic tokens and all strategy cards exhausted; call play_component or pass_turn."
+            )
+            return self._fail("INSUFFICIENT_TOKENS", "No tactic tokens available to activate a system.", hint=hint)
         if action.target_system not in st.systems:
-            return self._fail("INVALID_SYSTEM", f"Unknown system '{action.target_system}'.")
+            act_ids = [s["system_id"] for s in compute_activatable_systems(st, player_id)]
+            short_act = str(act_ids[:12]) + (f" (+{len(act_ids) - 12} more)" if len(act_ids) > 12 else "")
+            return self._fail(
+                "INVALID_SYSTEM",
+                f"Unknown system '{action.target_system}'.",
+                hint=f"Use a system_id (not a planet_id). Activatable: {short_act}",
+            )
         target_sys = st.systems[action.target_system]
         if player_id in target_sys.command_tokens:
+            act_ids = [s["system_id"] for s in compute_activatable_systems(st, player_id)]
+            short_act = str(act_ids[:12]) + (f" (+{len(act_ids) - 12} more)" if len(act_ids) > 12 else "")
+            hint = (
+                f"Activatable systems without your token: {short_act}"
+                if act_ids
+                else "No other activatable systems; call play_strategy_card, play_component, or pass_turn."
+            )
             return self._fail(
                 "SYSTEM_ALREADY_ACTIVATED",
                 f"You already have a command token in system '{action.target_system}'.",
+                hint=hint,
             )
         if action.use_flank_speed and "flank_speed" not in pl.action_cards:
             return self._fail("CARD_NOT_IN_HAND", "You do not have 'flank_speed' in hand.")
@@ -3594,9 +3667,21 @@ class GameEngine:
         pl = self.state.players[player_id]
         card = action.card_id
         if card not in pl.strategy_cards:
-            return self._fail("CARD_NOT_OWNED", f"You do not hold strategy card '{card.value}'.")
+            unex = [c.value for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards]
+            hint = (
+                f"Your unexhausted strategy cards: {unex}"
+                if unex
+                else "You have no unexhausted strategy cards; call activate_system, play_component, or pass_turn."
+            )
+            return self._fail("CARD_NOT_OWNED", f"You do not hold strategy card '{card.value}'.", hint=hint)
         if card in pl.exhausted_strategy_cards:
-            return self._fail("CARD_ALREADY_EXHAUSTED", f"Strategy card '{card.value}' is already exhausted.")
+            unex = [c.value for c in pl.strategy_cards if c not in pl.exhausted_strategy_cards]
+            hint = (
+                f"Your unexhausted strategy cards: {unex}"
+                if unex
+                else "All your strategy cards are exhausted; call activate_system, play_component, or pass_turn."
+            )
+            return self._fail("CARD_ALREADY_EXHAUSTED", f"Strategy card '{card.value}' is already exhausted.", hint=hint)
 
         params = action.params
         # Validate every provided param BEFORE any state change. Omitted params fall back to a documented
@@ -3809,10 +3894,19 @@ class GameEngine:
             utype = UnitType.PDS if req_struct == UnitType.PDS.value else UnitType.SPACE_DOCK
             if req_pid is not None and not self._can_place_structure(player_id, req_pid, utype):
                 legal_p = [pid_c for pid_c in mine_ids if self._can_place_structure(player_id, pid_c, utype)]
+                other_utype = UnitType.PDS if utype == UnitType.SPACE_DOCK else UnitType.SPACE_DOCK
+                other_legal = [pid_c for pid_c in mine_ids if self._can_place_structure(player_id, pid_c, other_utype)]
                 extra_msg = f" Legal planets for {utype.value}: {legal_p}." if legal_p else " Try the other structure type."
+                if legal_p:
+                    struct_hint = f"Legal planets for {utype.value}: {legal_p}; for {other_utype.value}: {other_legal}."
+                elif other_legal:
+                    struct_hint = f"No planets can take {utype.value}; use extra='{other_utype.value}' with target from {other_legal}."
+                else:
+                    struct_hint = "Structure limits reached on all your planets; omit target/extra to exhaust Construction."
                 raise ParamError(
                     "INVALID_STRUCTURE_PLACEMENT",
                     f"Cannot place {utype.value} on '{req_pid}' (one Space Dock / two PDS per planet, plastic limits).{extra_msg}",
+                    hint=struct_hint,
                 )
             target_pid = req_pid if req_pid is not None else (mine_ids[0] if mine_ids else None)
             pds_pid = req_pds if req_pds is not None else target_pid
@@ -3826,7 +3920,21 @@ class GameEngine:
                     count_player_plastic(self.state, player_id, UnitType.PDS) + (1 if utype == UnitType.PDS else 0) < spec.plastic_limit
                 )
                 if found[1].unit_count(UnitType.PDS) + extra_pds >= 2 or not plastic_ok:
-                    raise ParamError("INVALID_STRUCTURE_PLACEMENT", f"Cannot place the extra PDS on '{req_pds}'.")
+                    legal_pds = (
+                        [
+                            pid_c
+                            for pid_c in mine_ids
+                            if (self.state.find_planet(pid_c)[1].unit_count(UnitType.PDS) + (1 if (utype == UnitType.PDS and pid_c == target_pid) else 0)) < 2  # type: ignore[index]
+                        ]
+                        if plastic_ok
+                        else []
+                    )
+                    pds_hint = f"Legal planets for pds_planet: {legal_pds}" if legal_pds else "Omit pds_planet."
+                    raise ParamError(
+                        "INVALID_STRUCTURE_PLACEMENT",
+                        f"Cannot place the extra PDS on '{req_pds}'.",
+                        hint=pds_hint,
+                    )
             plan.update(planet_id=target_pid, structure=utype, pds_planet_id=pds_pid)
 
         elif card == StrategyCardId.TRADE:
