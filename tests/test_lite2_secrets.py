@@ -28,7 +28,13 @@ NEW_SECRETS = (
 
 
 def _fresh_state(ruleset: str = "lite-2"):
-    eng = GameEngine.create(match_id="t_sec", seed=42, num_players=4, ruleset=ruleset)
+    eng = GameEngine.create(
+        match_id="t_sec",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset=ruleset,
+    )
     return eng.state
 
 

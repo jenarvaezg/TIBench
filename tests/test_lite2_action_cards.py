@@ -35,7 +35,13 @@ NEW_ACTION_CARDS = (
 
 
 def _enter_action_turn(card_id: str, *, give_sabotage_to: FactionId | None = None) -> GameEngine:
-    eng = GameEngine.create("t_ac", seed=42, num_players=4, ruleset="lite-2")
+    eng = GameEngine.create(
+        "t_ac",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset="lite-2",
+    )
     st = eng.state
     st.phase = Phase.ACTION
     st.turn_order = [FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA]
@@ -177,7 +183,13 @@ def test_emergency_repairs_repairs_all_damaged_ships_at_start_of_combat_round() 
 
 
 def test_bunker_and_disable_in_start_of_invasion() -> None:
-    eng = GameEngine.create("t_inv", seed=42, num_players=4, ruleset="lite-2")
+    eng = GameEngine.create(
+        "t_inv",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset="lite-2",
+    )
     st = eng.state
     st.phase = Phase.ACTION
     st.turn_order = [FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA]
@@ -231,7 +243,13 @@ def test_bunker_and_disable_in_start_of_invasion() -> None:
 
 
 def test_fire_team_rerolls_ground_combat_misses() -> None:
-    eng = GameEngine.create("t_ft", seed=42, num_players=4, ruleset="lite-2")
+    eng = GameEngine.create(
+        "t_ft",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset="lite-2",
+    )
     st = eng.state
     st.phase = Phase.ACTION
     st.turn_order = [FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA]
@@ -311,7 +329,13 @@ def test_maneuvering_jets_cancels_one_space_cannon_hit_and_sabotageable() -> Non
 
 
 def test_distinguished_councilor_adds_5_votes_in_agenda_phase() -> None:
-    eng = GameEngine.create("t_dc", seed=42, num_players=4, ruleset="lite-2")
+    eng = GameEngine.create(
+        "t_dc",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset="lite-2",
+    )
     st = eng.state
     st.custodians_claimed = True
     st.custodians_claimed_by = FactionId.SOL

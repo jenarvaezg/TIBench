@@ -38,7 +38,13 @@ def _setup_agenda(
     second_agenda_id: str | None = None,
     ruleset: str = "lite-2",
 ) -> GameEngine:
-    eng = GameEngine.create("t_ag", seed=42, num_players=4, ruleset=ruleset)
+    eng = GameEngine.create(
+        "t_ag",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset=ruleset,
+    )
     st = eng.state
     st.custodians_claimed = True
     st.custodians_claimed_by = FactionId.SOL

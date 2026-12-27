@@ -352,6 +352,19 @@ class GameEngine:
             payload=payload,
             state_hash="",
         )
+        if (
+            event_type == "TACTICAL_STATE_UPDATED"
+            and self.state.ruleset == "lite-1"
+            and isinstance(payload.get("tactical"), dict)
+        ):
+            t_dict = dict(payload["tactical"])
+            for k in ("pds_disabled", "bunker_factions", "fire_team_factions", "winnu_reclamation_pending"):
+                t_dict.pop(k, None)
+            if isinstance(t_dict.get("combat"), dict):
+                c_dict = dict(t_dict["combat"])
+                c_dict.pop("ambush_done", None)
+                t_dict["combat"] = c_dict
+            payload = {**payload, "tactical": t_dict}
         prev_tg: int | None = None
         if event_type == "TRADE_GOODS_CHANGED" and payload.get("reason") != "mentak_pillage":
             tf = FactionId(payload["faction"])
@@ -2999,35 +3012,34 @@ class GameEngine:
                     return
 
                 # 3a0. Mentak Ambush once at the start of Space Combat (before AFB / Round 1)
-                if not cb.ambush_done:
+                if not cb.ambush_done and FactionId.MENTAK in (cb.attacker, cb.defender):
                     cb.ambush_done = True
-                    if FactionId.MENTAK in (cb.attacker, cb.defender):
-                        opp = cb.defender if cb.attacker == FactionId.MENTAK else cb.attacker
-                        amb_rolls, amb_hits = roll_mentak_ambush(self._rng, self.state, cb.system_id)
-                        if amb_rolls:
-                            self._emit(
-                                "AMBUSH_RESOLVED",
-                                FactionId.MENTAK,
-                                {
-                                    "attacker": FactionId.MENTAK.value,
-                                    "target": opp.value,
-                                    "system_id": cb.system_id,
-                                    "rolls": amb_rolls,
-                                    "hits": amb_hits,
-                                },
-                            )
-                            if amb_hits > 0:
-                                opp_fl = self.state.systems[cb.system_id].space_units.get(opp)
-                                if opp_fl is not None and opp_fl.total_ships() > 0:
-                                    opp_techs = set(self.state.players[opp].technologies)
-                                    amb_sb = is_sustain_blocked(self.state, opp, cb.system_id)
-                                    if is_hit_assignment_trivial(opp_fl, opp, opp_techs, amb_hits, sustain_blocked=amb_sb) and "shields_holding" not in self.state.players[opp].action_cards:
-                                        auto_a = auto_assign_hits(opp_fl, opp, opp_techs, amb_hits, sustain_blocked=amb_sb)
-                                        self._apply_hit_assignments_events(
-                                            opp, cb.system_id, auto_a, direct_hit_opponent=FactionId.MENTAK, in_combat=True
-                                        )
-                                    else:
-                                        cb.pending_hits[opp] = amb_hits
+                    opp = cb.defender if cb.attacker == FactionId.MENTAK else cb.attacker
+                    amb_rolls, amb_hits = roll_mentak_ambush(self._rng, self.state, cb.system_id)
+                    if amb_rolls:
+                        self._emit(
+                            "AMBUSH_RESOLVED",
+                            FactionId.MENTAK,
+                            {
+                                "attacker": FactionId.MENTAK.value,
+                                "target": opp.value,
+                                "system_id": cb.system_id,
+                                "rolls": amb_rolls,
+                                "hits": amb_hits,
+                            },
+                        )
+                        if amb_hits > 0:
+                            opp_fl = self.state.systems[cb.system_id].space_units.get(opp)
+                            if opp_fl is not None and opp_fl.total_ships() > 0:
+                                opp_techs = set(self.state.players[opp].technologies)
+                                amb_sb = is_sustain_blocked(self.state, opp, cb.system_id)
+                                if is_hit_assignment_trivial(opp_fl, opp, opp_techs, amb_hits, sustain_blocked=amb_sb) and "shields_holding" not in self.state.players[opp].action_cards:
+                                    auto_a = auto_assign_hits(opp_fl, opp, opp_techs, amb_hits, sustain_blocked=amb_sb)
+                                    self._apply_hit_assignments_events(
+                                        opp, cb.system_id, auto_a, direct_hit_opponent=FactionId.MENTAK, in_combat=True
+                                    )
+                                else:
+                                    cb.pending_hits[opp] = amb_hits
                     self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                     if cb.pending_hits or self.state.reactive_stack:
                         return

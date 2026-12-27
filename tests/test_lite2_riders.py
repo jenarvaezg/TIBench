@@ -38,7 +38,13 @@ def _setup_agenda_with_rider(
     give_sabotage_to: FactionId | None = None,
     agenda_id: str = "economic_equality",
 ) -> GameEngine:
-    eng = GameEngine.create("t_rider", seed=42, num_players=4, ruleset="lite-2")
+    eng = GameEngine.create(
+        "t_rider",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset="lite-2",
+    )
     st = eng.state
     st.custodians_claimed = True
     st.custodians_claimed_by = FactionId.SOL
