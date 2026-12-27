@@ -9,6 +9,7 @@ from tibench.harness.pricing import TokenUsage, compute_cost_usd, lookup_pricing
 
 
 def test_deepseek_adapter_creation_and_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("openai")
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
         create_adapter("deepseek:deepseek-chat")
