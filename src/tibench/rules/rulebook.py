@@ -16,6 +16,11 @@ CORE_RULES_ENTRIES: dict[str, str] = {
         "and 1 Status Phase Secret Objective. Max 3 total Secret Objectives (scored + in hand). First to 10 VP wins immediately; "
         "otherwise the game ends immediately when a 6th Stage II Public Objective would be revealed (LRR 81.2)."
     ),
+    "status_phase": (
+        "Status Phase steps: (1) Score Objectives in initiative order (up to 1 Public if you control all Home planets + 1 Status Secret), "
+        "(2) Reveal 1 new Public Objective (Stage I R1-R5, Stage II after), (3) Draw Action Cards (1, or 2 w/ Neural Motivator; hand limit 7), "
+        "(4) Remove Command Tokens, (5) Gain & Redistribute Tokens (+2, +3 w/ Hyper Metabolism or Sol Versatile), (6) Ready planets, (7) Repair, (8) Return Strategy Cards."
+    ),
     "mecatol_custodians": (
         "Mecatol Rex (system 18_mecatol, 1R/6I): before Custodians is claimed, landing infantry on Mecatol costs 6 ready "
         "Influence (or Trade Goods), grants +1 VP immediately, and unlocks the Agenda Phase at the end of every Status Phase."

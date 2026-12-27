@@ -29,7 +29,7 @@ from tibench.harness.tools import (
     ToolSpec,
     get_game_tool_specs,
 )
-from tibench.rules.cards import STRATEGY_CARDS
+from tibench.rules.cards import AGENDAS, STRATEGY_CARDS
 from tibench.rules.factions import FACTIONS
 from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
 from tibench.rules.techs import TECHNOLOGIES
@@ -1064,10 +1064,14 @@ class ThreeBlockPromptBuilder:
         compact_domain: dict[str, Any]
         if decision.kind == "play_reactive":
             # Preserve full reactive window context so LLM knows WHAT it is Sabotaging / Direct Hitting / Vetoing!
+            wctx = dict(decision.context.get("window_context") or {})
+            aid = wctx.get("agenda_id")
+            if isinstance(aid, str) and aid in AGENDAS and "agenda_description" not in wctx:
+                wctx["agenda_description"] = AGENDAS[aid].description
             compact_domain = {
                 "kind": decision.kind,
                 "window_type": decision.context.get("window_type"),
-                "window_context": decision.context.get("window_context", {}),
+                "window_context": wctx,
             }
         elif decision.kind == "combat_retreat":
             cb_sid = decision.context.get("system_id")
@@ -1127,7 +1131,7 @@ class ThreeBlockPromptBuilder:
         if compact_you.get("action_cards"):
             if decision.kind in ("action_turn", "play_reactive", "vote_agenda", "combat_assign_hits"):
                 compact_you["action_cards"] = [
-                    {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:36]}
+                    {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:120]}
                     for ac in compact_you["action_cards"]
                 ]
             else:
@@ -1159,7 +1163,7 @@ class ThreeBlockPromptBuilder:
                 "prog": o.get("progress", ""),
             }
             if not omit_pub_desc:
-                entry["desc"] = (o.get("description") or "")[:68]
+                entry["desc"] = (o.get("description") or "")[:140]
             if scored_by:
                 entry["scored_by"] = scored_by
             compact_pub_objs.append(entry)

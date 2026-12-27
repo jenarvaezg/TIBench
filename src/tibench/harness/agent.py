@@ -5,15 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 from tibench.bots.base import safe_fallback_action
+from tibench.engine.legal_domain import compute_legal_domain
 from tibench.engine.models import (
+    ActionCommand,
     AuthoritativeState,
     EventEnvelope,
+    PassTurnAction,
     PendingDecision,
     ProposeTransactionAction,
     RespondTransactionAction,
     SendMessageAction,
     StepResult,
     ValidationErrorDetail,
+    VoteAgendaAction,
 )
 from tibench.engine.replay import MatchLogger
 from tibench.engine.state_machine import GameEngine
@@ -53,6 +57,46 @@ def _safe_step(engine: GameEngine, player: FactionId, action: Any) -> StepResult
         )
 
 
+# Closed-option decisions with no open custom alternative where a single legal option is strictly forced.
+_FORCED_CLOSED_DECISIONS: frozenset[str] = frozenset(
+    {
+        "select_strategy_card",
+        "play_reactive",
+        "discard_action_cards",
+        "resolve_secondary",
+        "score_objective",
+        "combat_retreat",
+        "combat_assign_hits",
+    }
+)
+
+
+def _forced_single_action(
+    state: AuthoritativeState,
+    decision: PendingDecision,
+    closed_opts: list[Any] | None,
+) -> ActionCommand | None:
+    """Return the unique legal terminal action if `decision` is strictly forced (0 meaningful choices), else None."""
+    k = decision.kind
+    if k in _FORCED_CLOSED_DECISIONS and closed_opts is not None and len(closed_opts) == 1:
+        # Warfare secondary allows custom produce_units in addition to closed options; never auto-skip it.
+        if k == "resolve_secondary" and decision.context.get("card_id") == "warfare":
+            return None
+        return closed_opts[0].action
+    if k == "vote_agenda" and int(decision.context.get("available_influence", 0)) <= 0:
+        return VoteAgendaAction(outcome=None)
+    if k == "action_turn":
+        dom = compute_legal_domain(state, decision)
+        if (
+            dom.get("can_pass")
+            and not dom.get("unexhausted_strategy_cards")
+            and not dom.get("activatable_systems")
+            and not dom.get("component_actions")
+        ):
+            return PassTurnAction()
+    return None
+
+
 class LLMAgent:
     """Autonomous Variant B LLM player with Turn Budget, 3-block Prompt Caching, and telemetry.
 
@@ -76,6 +120,7 @@ class LLMAgent:
         max_infra_retries: int = 3,
         scaffolding: str = "neutral",
         context_profile: str = DEFAULT_CONTEXT_PROFILE,
+        auto_resolve_forced: bool = True,
     ) -> None:
         """`raise_on_infra_error=False` restores the legacy behaviour (infra failure -> safe fallback move).
 
@@ -94,6 +139,7 @@ class LLMAgent:
         self.max_infra_retries = max_infra_retries
         self.max_aux_calls_per_turn = max_aux_calls_per_turn
         self.raise_on_infra_error = raise_on_infra_error
+        self.auto_resolve_forced = auto_resolve_forced
         self.scaffolding = validate_scaffolding(scaffolding)
         self.context_profile = validate_context_profile(context_profile)
         self.name = name or f"{adapter.provider}:{adapter.model_id}"
@@ -130,6 +176,7 @@ class LLMAgent:
             "max_retries": self.max_retries,
             "max_infra_retries": self.max_infra_retries,
             "max_aux_calls_per_turn": self.max_aux_calls_per_turn,
+            "auto_resolve_forced": self.auto_resolve_forced,
             "generation": gen.to_dict() if hasattr(gen, "to_dict") else None,
         }
         if self.adapter.provider == "ollama":
@@ -177,6 +224,33 @@ class LLMAgent:
             if engine.state.pending_transaction is not None
             else None
         )
+
+        # Deterministic zero-token short-circuit for strictly forced 1-choice decisions (SPEC §4 / #15).
+        if self.auto_resolve_forced:
+            initial_closed = build_closed_options(engine.state, decision, scaffolding=self.scaffolding)
+            forced_act = _forced_single_action(engine.state, decision, initial_closed)
+            if forced_act is not None:
+                step_res = _safe_step(engine, self.faction, forced_act)
+                if step_res.ok:
+                    self.metrics.auto_resolved_decisions += 1
+                    emitted_events.extend(step_res.events)
+                    act_dump = forced_act.model_dump(mode="json")
+                    self._write_trace(
+                        logger,
+                        engine,
+                        decision,
+                        attempt=0,
+                        provider=self.adapter.provider,
+                        model_id=self.adapter.model_id,
+                        err=None,
+                        error_class=None,
+                        compliance=None,
+                        tool_name=act_dump.pop("action_type"),
+                        tool_args=act_dump,
+                        fallback_used=False,
+                        auto_resolved=True,
+                    )
+                    return StepResult(ok=True, events=emitted_events, next_decision=engine.get_pending_decision()), budget
 
         aux_only_failures = True
         aux_rescued = False
@@ -320,7 +394,19 @@ class LLMAgent:
                 from tibench.rules.rulebook import lookup_rule
 
                 assert isinstance(payload, dict)
-                info = lookup_rule(payload["query"])
+                q_text = str(payload["query"])
+                q_norm = q_text.strip().lower()
+                prior_same = any(
+                    r.get("tool") == "lookup_rule" and str((r.get("result") or {}).get("query", "")).strip().lower() == q_norm
+                    for r in aux_results
+                )
+                if prior_same:
+                    info = {
+                        "query": q_text,
+                        "note": "Already looked up this turn (see earlier aux_tool_results_this_turn). Now call a terminal action.",
+                    }
+                else:
+                    info = lookup_rule(q_text)
                 budget -= 1
                 self.metrics.aux_calls_used += 1
                 aux_results.append({"tool": "lookup_rule", "result": info})
@@ -466,8 +552,9 @@ class LLMAgent:
         tool_name: str | None = None,
         tool_args: dict[str, Any] | None = None,
         fallback_used: bool = False,
+        auto_resolved: bool = False,
     ) -> None:
-        """Trace for a call WITHOUT a model response (adapter exception) or for the safe fallback move."""
+        """Trace for a call WITHOUT a model response (adapter exception, safe fallback, or forced auto-resolve)."""
         if logger is None:
             return
         logger.write_llm_trace(
@@ -494,6 +581,7 @@ class LLMAgent:
                 "compliance": compliance,
                 "finish_reason": None,
                 "fallback_used": fallback_used,
+                "auto_resolved": auto_resolved,
             }
         )
 
