@@ -198,26 +198,21 @@ class PlayStrategyCardArgs(BaseModel):
 
 class PlayComponentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    component_id: str = Field(
-        description="Component action id (e.g. orbital_drop, star_forge, transit_diodes, x89_bacterial_weapon, action card, or promissory note). Omit unused fields."
-    )
+    component_id: str = Field(description="Component id from component_actions. Omit unused fields.")
     target: str | None = Field(
         None,
-        description=(
-            "orbital_drop/x89_bacterial_weapon=planet_id; focused_research=eligible tech_id; "
-            "unexpected_action/uprising/signal_jamming/lucky_shot/star_forge=system_id; repeal_law=active law agenda_id."
-        ),
+        description="Target id from component_targets (planet_id, system_id, tech_id, or agenda_id).",
     )
     target_faction: FactionId | None = Field(
-        None, description="signal_jamming, lucky_shot, or production_biomes ONLY: rival faction_id."
+        None, description="Rival faction_id (signal_jamming/lucky_shot/production_biomes)."
     )
     unit_type: str | None = Field(
         None,
-        description="lucky_shot ('dreadnought'|'cruiser'|'destroyer') or star_forge ('fighters'|'destroyer').",
+        description="lucky_shot ship or star_forge ('fighters'|'destroyer').",
     )
     moves: list[dict[str, Any]] | None = Field(
         None,
-        description="transit_diodes ONLY: list of {from_planet, to_planet, count} moving up to 4 infantry.",
+        description="transit_diodes: [{from_planet, to_planet, count}].",
     )
 
 
