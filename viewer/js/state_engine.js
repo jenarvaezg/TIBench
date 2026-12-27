@@ -746,6 +746,7 @@ export function formatEventText(ev) {
     case "SPACE_CANNON_DEFENSE_FIRED": return `✦ Space Cannon Defense (${p.shooter} en ${p.planet_id}): ${p.hits} hit(s)`;
     case "BOMBARDMENT_RESOLVED": return `✦ Bombardment en ${p.planet_id}: ${p.hits} hit(s)`;
     case "AFB_RESOLVED": return `✦ Anti-Fighter Barrage: Atq ${p.attacker_hits} | Def ${p.defender_hits}`;
+    case "AMBUSH_RESOLVED": return `✦ Mentak Ambush en ${p.system_id}: ${p.hits || 0} impacto(s) contra ${p.target || "?"}`;
     case "TECH_RESEARCHED": return `🔬 ${actor} investiga: ${p.tech_id}`;
     case "ACTION_CARD_PLAYED": return `🃏 ${actor} juega Carta de Acción: ${p.card_id}`;
     case "ACTION_CARD_CANCELLED": return `⚡ SABOTAGE cancela ${p.cancelled_card || p.card_id || ""}`;
@@ -888,7 +889,7 @@ export class MatchStore {
   }
 
   _classify(evType) {
-    if (["COMBAT_STARTED", "COMBAT_ROUND_RESOLVED", "COMBAT_ENDED", "SPACE_CANNON_FIRED", "SPACE_CANNON_DEFENSE_FIRED", "BOMBARDMENT_RESOLVED", "AFB_RESOLVED"].includes(evType)) {
+    if (["COMBAT_STARTED", "COMBAT_ROUND_RESOLVED", "COMBAT_ENDED", "SPACE_CANNON_FIRED", "SPACE_CANNON_DEFENSE_FIRED", "BOMBARDMENT_RESOLVED", "AFB_RESOLVED", "AMBUSH_RESOLVED"].includes(evType)) {
       return "combat";
     }
     if (["OBJECTIVE_SCORED", "VP_CHANGED", "CUSTODIANS_CLAIMED", "GAME_ENDED", "OBJECTIVE_REVEALED"].includes(evType)) {

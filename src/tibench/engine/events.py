@@ -686,6 +686,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         "SPACE_CANNON_FIRED",
         "SPACE_CANNON_DEFENSE_FIRED",
         "AFB_RESOLVED",
+        "AMBUSH_RESOLVED",
         "BOMBARDMENT_RESOLVED",
         "COMBAT_STARTED",
         "COMBAT_ROUND_RESOLVED",

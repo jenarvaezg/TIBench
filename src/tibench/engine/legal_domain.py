@@ -336,7 +336,9 @@ def compute_production_domain(
 
 
 def can_afford_custodians(state: AuthoritativeState, faction: FactionId) -> bool:
-    """Can `faction` pay the 6 influence required to claim the Custodians token right now?"""
+    """Can `faction` pay the 6 influence required to claim the Custodians token right now? (Winnu Blood Ties = free.)"""
+    if faction == FactionId.WINNU:
+        return True
     return select_planets_for_spend(state, faction, 6, "influence") is not None
 
 

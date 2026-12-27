@@ -27,6 +27,8 @@ from tibench.rules.rulesets import (
     all_ruleset_names,
     get_ruleset,
     implemented_ruleset_names,
+    select_factions_for_match,
+    select_factions_for_seeds,
     validate_ruleset_catalog,
 )
 from tibench.rules.techs import TECHNOLOGIES, TechDef, can_research_tech
@@ -110,5 +112,7 @@ __all__ = [
     "get_unit_spec",
     "implemented_ruleset_names",
     "production_cost",
+    "select_factions_for_match",
+    "select_factions_for_seeds",
     "validate_ruleset_catalog",
 ]

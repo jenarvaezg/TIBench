@@ -7,6 +7,8 @@ export const DEFAULT_FACTION_COLORS = {
   jol_nar: "#a855f7",
   sardakk: "#f97316",
   xxcha: "#10b981",
+  winnu: "#ec4899",
+  mentak: "#06b6d4",
 };
 
 export const FACTION_ABBR = {
@@ -16,6 +18,8 @@ export const FACTION_ABBR = {
   jol_nar: "JN",
   sardakk: "SA",
   xxcha: "XX",
+  winnu: "WI",
+  mentak: "MK",
 };
 
 export const FACTIONS = {
@@ -90,6 +94,30 @@ export const FACTIONS = {
     abilities: [
       "Peace Accords: Tras Diplomacy primaria/secundaria, toma 1 planeta neutral adyacente.",
       "Quash: Al revelarse una Agenda, gasta 1 Strategy Token para descartarla y revelar otra.",
+    ],
+  },
+  winnu: {
+    name: "The Winnu",
+    short: "Winnu",
+    color: "#ec4899",
+    commodities: 3,
+    flagship: "Salai Sai Corian",
+    flagshipStats: "Cost 8 • Combat 7(×N naves rivales no-Fighter) • Move 1 • Cap 3 • Sustain",
+    abilities: [
+      "Blood Ties: No gastas Influencia para retirar la ficha Custodians de Mecatol Rex.",
+      "Reclamation: Tras ganar el control de Mecatol Rex en una acción táctica, coloca 1 PDS y 1 Space Dock gratis allí.",
+    ],
+  },
+  mentak: {
+    name: "The Mentak Coalition",
+    short: "Mentak",
+    color: "#06b6d4",
+    commodities: 2,
+    flagship: "Fourth Moon",
+    flagshipStats: "Cost 8 • Combat 7(×2) • Move 1 • Cap 3 • Sustain (rivales sin Sustain)",
+    abilities: [
+      "Ambush: Al inicio del combate espacial, hasta 2 Cruisers/Destroyers tiran 1 dado de combate previo.",
+      "Pillage: Cuando un vecino gana TG o hace una transacción y tiene ≥3 TG, robas 1 TG.",
     ],
   },
 };

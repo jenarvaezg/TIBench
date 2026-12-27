@@ -7,10 +7,12 @@ Logs without ``engine_config.ruleset`` are interpreted as ``lite-1``.
 
 from __future__ import annotations
 
+import hashlib
+import random
 from dataclasses import dataclass
 
 from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES, PROMISSORY_NOTES
-from tibench.rules.factions import FACTION_ORDER_6P, FACTIONS
+from tibench.rules.factions import FACTION_ORDER_4P, FACTION_ORDER_6P, FACTIONS
 from tibench.rules.techs import TECHNOLOGIES
 from tibench.rules.types import FactionId, ObjectiveStage, PromissoryNoteType
 
@@ -123,6 +125,11 @@ _LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = tuple(PROMISSORY_NOTES.keys
 # Expanded lite-2 catalog (TI4-Lite v2, issues #24-#28)
 # ---------------------------------------------------------------------------
 
+_LITE_2_FACTIONS: tuple[FactionId, ...] = _LITE_1_FACTIONS + (
+    FactionId.WINNU,
+    FactionId.MENTAK,
+)
+
 _LITE_2_ACTION_CARDS: tuple[tuple[str, int], ...] = (
     ("sabotage", 4),
     ("direct_hit", 4),
@@ -206,9 +213,9 @@ RULESETS: dict[str, RulesetDef] = {
     "lite-2": RulesetDef(
         name="lite-2",
         label="TI4-Lite v2",
-        description="TI4-Lite v2: lite-1 + expanded secrets, riders, action cards, agendas, and faction pool (#14, #24-#28).",
+        description="TI4-Lite v2: lite-1 + expanded secrets, riders, action cards, agendas, and 8-faction pool with Winnu & Mentak (#14, #24-#28).",
         implemented=True,
-        factions=_LITE_1_FACTIONS,
+        factions=_LITE_2_FACTIONS,
         action_cards=_LITE_2_ACTION_CARDS,
         stage_i_objectives=_LITE_1_STAGE_I,
         stage_ii_objectives=_LITE_1_STAGE_II,
@@ -344,6 +351,64 @@ def get_ruleset(name: str, *, require_implemented: bool = True) -> RulesetDef:
             f"Playable rulesets: {', '.join(implemented_ruleset_names())}."
         )
     return rs
+
+
+def select_factions_for_match(ruleset: str, num_players: int, seed: int) -> list[FactionId]:
+    """Deterministically select `num_players` factions from `ruleset`'s pool for a single match.
+
+    For `lite-1`, returns the exact frozen `FACTION_ORDER_4P` / `FACTION_ORDER_6P` for bit-for-bit
+    replay compatibility. For rulesets with a faction pool larger than `num_players` (e.g. `lite-2`),
+    draws `num_players` distinct factions deterministically from `rs.factions` using `(ruleset, num_players, seed)`.
+    """
+    if num_players not in (4, 6):
+        raise ValueError(f"Expected 4 or 6 players, got {num_players}")
+    rs = get_ruleset(ruleset, require_implemented=False)
+    if rs.name == "lite-1":
+        return list(FACTION_ORDER_6P if num_players == 6 else FACTION_ORDER_4P)
+    pool = list(rs.factions)
+    if len(pool) == num_players:
+        return pool
+    digest = hashlib.sha256(f"tibench-factions:{rs.name}:{num_players}:{seed}".encode()).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    rng.shuffle(pool)
+    return pool[:num_players]
+
+
+def select_factions_for_seeds(ruleset: str, num_players: int, seeds: list[int]) -> dict[int, list[FactionId]]:
+    """Deterministically select `num_players` factions per seed block, balancing pool exposure across seeds.
+
+    For `lite-1`, every seed uses `FACTION_ORDER_4P` / `FACTION_ORDER_6P`.
+    For rulesets with a larger faction pool (e.g. `lite-2`), each seed draws `num_players` distinct
+    factions prioritizing those with the fewest appearances so far (ties broken deterministically by seed),
+    so multi-seed tournaments cover the whole faction pool as evenly as mathematically possible while
+    preserving exact duplicate-bridge rotation inside each seed block.
+    """
+    if num_players not in (4, 6):
+        raise ValueError(f"Expected 4 or 6 players, got {num_players}")
+    rs = get_ruleset(ruleset, require_implemented=False)
+    unique_seeds = list(dict.fromkeys(seeds))
+    if rs.name == "lite-1":
+        fixed = list(FACTION_ORDER_6P if num_players == 6 else FACTION_ORDER_4P)
+        return {s: list(fixed) for s in unique_seeds}
+    pool = list(rs.factions)
+    if len(pool) == num_players:
+        return {s: list(pool) for s in unique_seeds}
+    counts: dict[FactionId, int] = {fid: 0 for fid in pool}
+    out: dict[int, list[FactionId]] = {}
+    for s in unique_seeds:
+        digest = hashlib.sha256(f"tibench-seed-factions:{rs.name}:{num_players}:{s}".encode()).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "big"))
+        # Shuffle tie-breaker order deterministically for this seed, then sort by least appearances so far.
+        shuffled = list(pool)
+        rng.shuffle(shuffled)
+        shuffled.sort(key=lambda fid: counts[fid])
+        chosen = shuffled[:num_players]
+        # Randomize seat order of the chosen factions deterministically for this seed
+        rng.shuffle(chosen)
+        for fid in chosen:
+            counts[fid] += 1
+        out[s] = chosen
+    return out
 
 
 def validate_ruleset_catalog(rs: RulesetDef, *, min_seats: int = 6) -> list[str]:

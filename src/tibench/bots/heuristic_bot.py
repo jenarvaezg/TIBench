@@ -201,8 +201,9 @@ class HeuristicBot:
             fl = sys.space_units.get(pid)
             if fl is None:
                 return CombatDecisionAction(assign_hits=[])
+            sb = bool(decision.context.get("sustain_blocked", False))
             assign = auto_assign_hits(
-                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False)
+                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb
             )
             use_shields = (
                 decision.context.get("can_shields_holding", False)
@@ -216,11 +217,11 @@ class HeuristicBot:
             if use_shields:
                 rem_hits = max(0, decision.context["hits"] - 2)
                 nf_only = decision.context.get("non_fighter_only", False)
-                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only) if rem_hits > 0 else []
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb) if rem_hits > 0 else []
             elif use_jets:
                 rem_hits = max(0, decision.context["hits"] - 1)
                 nf_only = decision.context.get("non_fighter_only", False)
-                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only) if rem_hits > 0 else []
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb) if rem_hits > 0 else []
             return CombatDecisionAction(
                 assign_hits=assign, use_shields_holding=use_shields, use_maneuvering_jets=use_jets
             )
@@ -462,7 +463,7 @@ class HeuristicBot:
         pl = state.players[pid]
         techs = set(pl.technologies)
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
-        can_pay_custodians = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        can_pay_custodians = pid == FactionId.WINNU or (ready_influence(state, pid) + pl.trade_goods) >= 6
 
         best_score = 0.0
         best_action: TacticalAction | None = None
@@ -715,7 +716,7 @@ class HeuristicBot:
     ) -> CommitGroundForcesAction:
         sys = state.systems[system_id]
         pl = state.players[pid]
-        can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        can_pay_cust = pid == FactionId.WINNU or (ready_influence(state, pid) + pl.trade_goods) >= 6
         landable = [
             p
             for p in sys.planets

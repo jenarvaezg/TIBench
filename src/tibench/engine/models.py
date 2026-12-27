@@ -213,6 +213,7 @@ class CombatContext(BaseModel):
     planet_id: str | None = None
     round_num: int = 1
     afb_done: bool = False
+    ambush_done: bool = False
     start_of_round_checked: int = 0
     round_rolled: bool = False
     retreat_checked_round: int = 0
@@ -272,6 +273,7 @@ class TacticalContext(BaseModel):
     pds_disabled: bool = False
     bunker_factions: list[FactionId] = Field(default_factory=list)
     fire_team_factions: list[FactionId] = Field(default_factory=list)
+    winnu_reclamation_pending: bool = False
     combat: CombatContext | None = None
 
 
@@ -369,7 +371,13 @@ class AuthoritativeState(BaseModel):
                 "ruleset": True,
                 "agenda_rider_cards": True,
                 "agenda_public_execution_blocked": True,
-                "tactical": {"pds_disabled": True, "bunker_factions": True, "fire_team_factions": True},
+                "tactical": {
+                    "pds_disabled": True,
+                    "bunker_factions": True,
+                    "fire_team_factions": True,
+                    "winnu_reclamation_pending": True,
+                    "combat": {"ambush_done": True},
+                },
             }
             if self.ruleset == "lite-1"
             else None

@@ -155,8 +155,9 @@ class RandomBot:
             fl = sys.space_units.get(pid)
             if fl is None:
                 return CombatDecisionAction(assign_hits=[])
+            sb = bool(decision.context.get("sustain_blocked", False))
             assign = auto_assign_hits(
-                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False)
+                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb
             )
             return CombatDecisionAction(assign_hits=assign)
 

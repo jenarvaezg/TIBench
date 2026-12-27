@@ -188,6 +188,26 @@ FACTION_FLAGSHIP_SPECS: dict[FactionId, UnitSpec] = {
         space_cannon_dice=3,
         space_cannon_range=1,
     ),
+    FactionId.WINNU: UnitSpec(
+        unit_type=UnitType.FLAGSHIP,
+        cost=8.0,
+        combat=7,
+        combat_dice=1,  # Dynamic in combat: rolls dice equal to opponent's non-fighter ships in the system
+        move=1,
+        capacity=3,
+        plastic_limit=1,
+        sustain_damage=True,
+    ),
+    FactionId.MENTAK: UnitSpec(
+        unit_type=UnitType.FLAGSHIP,
+        cost=8.0,
+        combat=7,
+        combat_dice=2,
+        move=1,
+        capacity=3,
+        plastic_limit=1,
+        sustain_damage=True,
+    ),
 }
 
 

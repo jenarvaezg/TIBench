@@ -107,13 +107,15 @@ def _enumerate_hit_assignments(
     hits: int,
     non_fighter_only: bool,
     limit: int = 8,
+    *,
+    sustain_blocked: bool = False,
 ) -> list[list[HitAssignment]]:
     sys = state.systems[system_id]
     fl = sys.space_units.get(pid)
     if fl is None:
         return [[]]
     techs = set(state.players[pid].technologies)
-    required = min(hits, fleet_total_hp(fl, pid, techs, non_fighter_only))
+    required = min(hits, fleet_total_hp(fl, pid, techs, non_fighter_only, sustain_blocked=sustain_blocked))
     if required <= 0:
         return [[]]
 
@@ -124,7 +126,7 @@ def _enumerate_hit_assignments(
     def try_add(assigns: list[HitAssignment]) -> None:
         if len(results) >= limit:
             return
-        ok, _ = validate_hit_assignments(fl, pid, techs, hits, assigns, non_fighter_only)
+        ok, _ = validate_hit_assignments(fl, pid, techs, hits, assigns, non_fighter_only, sustain_blocked=sustain_blocked)
         if not ok:
             return
         # Canonicalize order for deduplication
@@ -136,7 +138,7 @@ def _enumerate_hit_assignments(
             seen.add(key)
             results.append(assigns)
 
-    try_add(auto_assign_hits(fl, pid, techs, hits, non_fighter_only))
+    try_add(auto_assign_hits(fl, pid, techs, hits, non_fighter_only, sustain_blocked=sustain_blocked))
 
     # Build atomic hit-absorption slots ordered by priority variants:
     # Each slot is (unit_type, action, max_count) where sustain is evaluated before destroy of same ship.
@@ -146,12 +148,13 @@ def _enumerate_hit_assignments(
         if u in SHIP_TYPES and fl.units[u] > 0 and (not non_fighter_only or u in NON_FIGHTER_SHIPS)
     ]
     slots: list[tuple[UnitType, str, int]] = []
-    for u in eligible_types:
-        spec = get_unit_spec(u, pid, techs)
-        if spec.sustain_damage:
-            undam = max(0, fl.units[u] - fl.damaged.get(u, 0))
-            if undam > 0:
-                slots.append((u, "sustain", undam))
+    if not sustain_blocked:
+        for u in eligible_types:
+            spec = get_unit_spec(u, pid, techs)
+            if spec.sustain_damage:
+                undam = max(0, fl.units[u] - fl.damaged.get(u, 0))
+                if undam > 0:
+                    slots.append((u, "sustain", undam))
     for u in eligible_types:
         slots.append((u, "destroy", fl.units[u]))
 
@@ -190,9 +193,10 @@ def _build_combat_assign_hits_options(
     non_fighter_only = bool(decision.context.get("non_fighter_only", False))
     can_shields = bool(decision.context.get("can_shields_holding", False))
     can_jets = bool(decision.context.get("can_maneuvering_jets", False))
+    sb = bool(decision.context.get("sustain_blocked", False))
 
     opts: list[ClosedOption] = []
-    allocs = _enumerate_hit_assignments(state, pid, sid, hits, non_fighter_only, limit=8)
+    allocs = _enumerate_hit_assignments(state, pid, sid, hits, non_fighter_only, limit=8, sustain_blocked=sb)
     for alloc in allocs:
         opts.append(
             ClosedOption(
@@ -204,7 +208,7 @@ def _build_combat_assign_hits_options(
 
     if can_shields and hits >= 1:
         rem_hits = max(0, hits - 2)
-        sh_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2)
+        sh_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2, sustain_blocked=sb)
         for alloc in sh_allocs:
             opts.append(
                 ClosedOption(
@@ -216,7 +220,7 @@ def _build_combat_assign_hits_options(
 
     if can_jets and hits >= 1:
         rem_hits = max(0, hits - 1)
-        mj_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2)
+        mj_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2, sustain_blocked=sb)
         for alloc in mj_allocs:
             opts.append(
                 ClosedOption(
