@@ -393,7 +393,8 @@ class RandomBot:
                 cnt = min(cnt, fighter_room)
                 if cnt <= 0:
                     continue
-            cost = production_cost({u: cnt}, pid, techs)
+            reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+            cost = production_cost({u: cnt}, pid, techs, regulated_conscription=reg_con)
             if cost <= budget and cnt <= prod_cap:
                 return UnitBuild(planet_id=planet_id, units={u: cnt})
         return None

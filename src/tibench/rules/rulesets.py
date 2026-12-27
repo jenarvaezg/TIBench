@@ -173,6 +173,19 @@ _LITE_2_SECRETS: tuple[str, ...] = _LITE_1_SECRETS + (
     "threaten_enemies",
 )
 
+_LITE_2_AGENDAS: tuple[str, ...] = _LITE_1_AGENDAS + (
+    "conventions_of_war",
+    "executive_sanctions",
+    "minister_of_exploration",
+    "minister_of_policy",
+    "regulated_conscription",
+    "archived_secret",
+    "compensated_disarmament",
+    "public_execution",
+    "swords_to_plowshares",
+    "unconventional_measures",
+)
+
 
 RULESETS: dict[str, RulesetDef] = {
     "lite-1": RulesetDef(
@@ -200,7 +213,7 @@ RULESETS: dict[str, RulesetDef] = {
         stage_i_objectives=_LITE_1_STAGE_I,
         stage_ii_objectives=_LITE_1_STAGE_II,
         secret_objectives=_LITE_2_SECRETS,
-        agendas=_LITE_1_AGENDAS,
+        agendas=_LITE_2_AGENDAS,
         technologies=_LITE_1_TECHS,
         promissory_notes=_LITE_1_PROMISSORY,
         flags=RulesetFlags(),

@@ -291,6 +291,16 @@ export const AGENDAS = {
   arms_reduction: { name: "Arms Reduction", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Destruye Dreadnoughts por encima de 2. AGAINST: Todos ganan 1 Cruiser en Home." },
   core_mining: { name: "Core Mining", kind: "DIRECTIVA", outcome: "PLANETA", desc: "Destruye mitad de Infantry en el planeta elegido; su dueño gana 4 TG." },
   colonial_redistribution: { name: "Colonial Redistribution", kind: "DIRECTIVA", outcome: "PLANETA", desc: "Destruye Infantry en el planeta; el jugador con menos PV lo conquista con 1 Infantry." },
+  conventions_of_war: { name: "Conventions of War", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: No se puede usar Bombardment en planetas culturales. AGAINST: Quienes votaron AGAINST descartan sus cartas." },
+  executive_sanctions: { name: "Executive Sanctions", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Límite de mano de 3 Cartas de Acción. AGAINST: Todos descartan 1 carta al azar." },
+  minister_of_exploration: { name: "Minister of Exploration", kind: "LEY", outcome: "JUGADOR", desc: "Cuando el elegido gana control de un planeta, recibe +1 Trade Good." },
+  minister_of_policy: { name: "Minister of Policy", kind: "LEY", outcome: "JUGADOR", desc: "Al final de Status Phase, el elegido roba 1 Carta de Acción adicional." },
+  regulated_conscription: { name: "Regulated Conscription", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Fighters e Infantry cuestan 1 recurso por unidad en vez de 2 por 1. AGAINST: Sin efecto." },
+  archived_secret: { name: "Archived Secret", kind: "DIRECTIVA", outcome: "JUGADOR", desc: "El jugador elegido roba 1 Objetivo Secreto." },
+  compensated_disarmament: { name: "Compensated Disarmament", kind: "DIRECTIVA", outcome: "PLANETA", desc: "Destruye todas las fuerzas terrestres en el planeta; su dueño gana 1 TG por unidad destruida." },
+  public_execution: { name: "Public Execution", kind: "DIRECTIVA", outcome: "JUGADOR", desc: "El elegido descarta sus cartas, cede el Speaker a su izquierda y no puede votar el resto de esta Fase de Agenda." },
+  swords_to_plowshares: { name: "Swords to Plowshares", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Todos destruyen la mitad de su Infantry (redondeo arriba) y ganan tantos TG. AGAINST: +1 Infantry en cada planeta." },
+  unconventional_measures: { name: "Unconventional Measures", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Quienes votaron FOR roban 2 cartas. AGAINST: Quienes votaron FOR descartan todas sus cartas." },
 };
 
 export const PROMISSORY_NOTES = {

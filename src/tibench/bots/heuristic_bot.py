@@ -772,7 +772,8 @@ class HeuristicBot:
                 return False
             trial = dict(builds)
             trial[u] = trial.get(u, 0) + cnt
-            if production_cost(trial, pid, techs) > budget:
+            reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+            if production_cost(trial, pid, techs, regulated_conscription=reg_con) > budget:
                 return False
             builds[u] = trial[u]
             units_built += cnt

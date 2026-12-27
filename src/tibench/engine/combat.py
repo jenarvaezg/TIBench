@@ -7,7 +7,14 @@ from typing import Any
 
 from tibench.engine.map_gen import get_adjacent_systems
 from tibench.engine.models import AuthoritativeState, HitAssignment, SpaceFleet
-from tibench.rules.types import NON_FIGHTER_SHIPS, SHIP_TYPES, AnomalyType, FactionId, UnitType
+from tibench.rules.types import (
+    NON_FIGHTER_SHIPS,
+    SHIP_TYPES,
+    AnomalyType,
+    FactionId,
+    PlanetTrait,
+    UnitType,
+)
 from tibench.rules.units import get_unit_spec
 
 
@@ -251,6 +258,11 @@ def roll_bombardment(
     sys = state.systems[system_id]
     planet = sys.get_planet(planet_id)
     if planet is None or planet.unit_count(UnitType.INFANTRY) <= 0:
+        return [], 0
+    # Conventions of War law blocks Bombardment against units on cultural planets
+    if planet.trait == PlanetTrait.CULTURAL and any(
+        law.agenda_id == "conventions_of_war" for law in state.active_laws
+    ):
         return [], 0
     # Planetary Shield (PDS) blocks Bombardment in v1 (unless disabled by Disable action card)
     if not ignore_planetary_shield and planet.unit_count(UnitType.PDS) > 0:

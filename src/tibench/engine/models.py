@@ -341,6 +341,7 @@ class AuthoritativeState(BaseModel):
     agenda_player_votes: dict[FactionId, tuple[str, int]] = Field(default_factory=dict)
     agenda_riders: dict[FactionId, str] = Field(default_factory=dict)
     agenda_rider_cards: list[dict[str, Any]] = Field(default_factory=list)
+    agenda_public_execution_blocked: list[FactionId] = Field(default_factory=list)
     tactical: TacticalContext | None = None
     # Reactive timing stack (LIFO: Sabotage, Direct Hit, Ceasefire, Parley, Veto, Quash, etc.)
     reactive_stack: list[ReactiveWindow] = Field(default_factory=list)
@@ -367,6 +368,7 @@ class AuthoritativeState(BaseModel):
             {
                 "ruleset": True,
                 "agenda_rider_cards": True,
+                "agenda_public_execution_blocked": True,
                 "tactical": {"pds_disabled": True, "bunker_factions": True, "fire_team_factions": True},
             }
             if self.ruleset == "lite-1"

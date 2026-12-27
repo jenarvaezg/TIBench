@@ -502,6 +502,47 @@ AGENDAS: dict[str, AgendaDef] = {
         "colonial_redistribution", "Colonial Redistribution", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLANET,
         "Destroy all infantry on the elected planet; the player with fewest VP gains control of it with 1 infantry.",
     ),
+    # 10 additional TI4 base Agendas (5 Laws + 5 Directives, lite-2, #27)
+    "conventions_of_war": AgendaDef(
+        "conventions_of_war", "Conventions of War", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Players cannot use BOMBARDMENT against units that are on cultural planets. AGAINST: Each player that voted 'Against' discards all of their action cards.",
+    ),
+    "executive_sanctions": AgendaDef(
+        "executive_sanctions", "Executive Sanctions", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Each player can have a maximum of 3 action cards in their hand. AGAINST: Each player discards 1 random action card from their hand.",
+    ),
+    "minister_of_exploration": AgendaDef(
+        "minister_of_exploration", "Minister of Exploration", AgendaKind.LAW, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player gains this card. When the owner of this card gains control of a planet, they gain 1 trade good.",
+    ),
+    "minister_of_policy": AgendaDef(
+        "minister_of_policy", "Minister of Policy", AgendaKind.LAW, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player gains this card. At the end of the status phase, the owner of this card draws 1 action card.",
+    ),
+    "regulated_conscription": AgendaDef(
+        "regulated_conscription", "Regulated Conscription", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: When a player produces units, they produce only 1 fighter and infantry for its cost instead of 2. AGAINST: No effect.",
+    ),
+    "archived_secret": AgendaDef(
+        "archived_secret", "Archived Secret", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player draws 1 secret objective.",
+    ),
+    "compensated_disarmament": AgendaDef(
+        "compensated_disarmament", "Compensated Disarmament", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLANET,
+        "Destroy each ground force on the elected planet; for each unit that was destroyed, the player who controls that planet gains 1 trade good.",
+    ),
+    "public_execution": AgendaDef(
+        "public_execution", "Public Execution", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player discards all of their action cards. If they have the speaker token, they give it to the player on their left. The elected player cannot vote on any agendas during this agenda phase.",
+    ),
+    "swords_to_plowshares": AgendaDef(
+        "swords_to_plowshares", "Swords to Plowshares", AgendaKind.DIRECTIVE, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Each player destroys half of their infantry on each planet they control, rounded up, and gains trade goods equal to the number destroyed. AGAINST: Each player places 1 infantry from their reinforcements on each planet they control.",
+    ),
+    "unconventional_measures": AgendaDef(
+        "unconventional_measures", "Unconventional Measures", AgendaKind.DIRECTIVE, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Each player that voted 'For' draws 2 action cards. AGAINST: Each player that voted 'For' discards all of their action cards.",
+    ),
 }
 
 

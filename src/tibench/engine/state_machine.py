@@ -450,16 +450,17 @@ class GameEngine:
         if st.phase == Phase.GAME_OVER:
             return None
 
-        # 0. Hand limit (LRR 2.6): a player holding more than 7 action cards must discard down to 7 first —
-        #    after ANY draw or transfer, and the owner chooses which cards.
+        # 0. Hand limit (LRR 2.6): a player holding more than the active hand limit (7, or 3 under Executive Sanctions)
+        #    must discard down first — after ANY draw or transfer, and the owner chooses which cards.
+        hand_limit = self._action_card_hand_limit()
         for f in self._factions_by_seat():
             hand = st.players[f].action_cards
-            if len(hand) > ACTION_CARD_HAND_LIMIT:
+            if len(hand) > hand_limit:
                 return PendingDecision(
                     decision_id=f"d_{st.event_seq}_discard_action_cards_{f.value}",
                     kind="discard_action_cards",
                     player_id=f,
-                    context={"hand": list(hand), "excess": len(hand) - ACTION_CARD_HAND_LIMIT},
+                    context={"hand": list(hand), "excess": len(hand) - hand_limit},
                 )
 
         # 1. Pending transaction response takes top priority
@@ -778,11 +779,12 @@ class GameEngine:
 
         kind = dec.kind
         if kind == "discard_action_cards":
+            hand_limit = self._action_card_hand_limit()
             if not isinstance(action, DiscardActionCardsAction):
-                return self._fail("WRONG_PHASE", "Expected discard_action_cards (hand limit is 7 action cards).")
-            excess = len(self.state.players[player_id].action_cards) - ACTION_CARD_HAND_LIMIT
+                return self._fail("WRONG_PHASE", f"Expected discard_action_cards (hand limit is {hand_limit} action cards).")
+            excess = len(self.state.players[player_id].action_cards) - hand_limit
             if len(action.card_ids) > excess:
-                return self._fail("TOO_MANY_CARDS", f"Discard at most {excess} card(s) (down to {ACTION_CARD_HAND_LIMIT}).")
+                return self._fail("TOO_MANY_CARDS", f"Discard at most {excess} card(s) (down to {hand_limit}).")
             hand_copy = list(self.state.players[player_id].action_cards)
             for cid in action.card_ids:
                 if cid not in hand_copy:
@@ -3626,11 +3628,7 @@ class GameEngine:
                     {"faction": attacker.value, "system_id": system_id, "landings": [{"planet_id": pid, "infantry": actual_cnt}]},
                 )
                 if defender != attacker:
-                    self._emit(
-                        "PLANET_CLAIMED",
-                        attacker,
-                        {"faction": attacker.value, "planet_id": pid, "previous_owner": defender.value if defender else None},
-                    )
+                    self._claim_planet(attacker, pid, previous_owner=defender)
                     if self._check_victory():
                         return
                 continue
@@ -3735,11 +3733,7 @@ class GameEngine:
                         self._try_score_action_secret(winner, "spark_a_rebellion")
 
             if att_inf > 0 and def_inf == 0:
-                self._emit(
-                    "PLANET_CLAIMED",
-                    attacker,
-                    {"faction": attacker.value, "planet_id": pid, "previous_owner": defender.value, "set_infantry": att_inf},
-                )
+                self._claim_planet(attacker, pid, previous_owner=defender, set_infantry=att_inf)
                 if self._check_victory():
                     return
 
@@ -3853,7 +3847,8 @@ class GameEngine:
                     f"(room for {max(0, room)} incl. capacity of ships built now). Extra fighters would be destroyed.",
                 )
 
-        cost = production_cost(total_units_all, faction, techs)
+        reg_conscription = any(law.agenda_id == "regulated_conscription" for law in self.state.active_laws)
+        cost = production_cost(total_units_all, faction, techs, regulated_conscription=reg_conscription)
         if cost > 0:
             if not spend_planets and spend_tg == 0:
                 auto_pay = select_planets_for_spend(self.state, faction, cost, "resources")
@@ -4837,8 +4832,14 @@ class GameEngine:
             self._end_game("public_objectives_exhausted")
             return
 
+        policy_owner = next(
+            (law.elected_outcome for law in st.active_laws if law.agenda_id == "minister_of_policy"),
+            None,
+        )
         for fid in st.turn_order:
             draw_n = 2 if "neural_motivator" in st.players[fid].technologies else 1
+            if policy_owner == fid.value:
+                draw_n += 1
             self._draw_action_cards(fid, draw_n)
         # Hand limit (7) is enforced after every draw by the top-priority `discard_action_cards` decision.
 
@@ -4931,12 +4932,13 @@ class GameEngine:
         return ["for", "against"]
 
     def _agenda_discard_pile(self, include_current: bool = False) -> list[str]:
-        """Agendas neither in the deck, in play as laws, nor (unless `include_current`) currently being resolved."""
+        """Agendas in this ruleset neither in the deck, in play as laws, nor (unless `include_current`) currently being resolved."""
         in_play = {law.agenda_id for law in self.state.active_laws}
         deck = set(self.state.agenda_deck)
+        rs_agendas = get_ruleset(self.state.ruleset).agendas
         return [
             aid
-            for aid in AGENDAS
+            for aid in rs_agendas
             if aid not in deck and aid not in in_play and (include_current or aid != self.state.current_agenda_id)
         ]
 
@@ -4970,7 +4972,7 @@ class GameEngine:
             filtered_order = [
                 f.value
                 for f in vote_order
-                if ready_influence(self.state, f) > 0
+                if ready_influence(self.state, f) > 0 and f not in self.state.agenda_public_execution_blocked
             ]
             self._emit("AGENDA_REVEALED", None, {"agenda_id": aid, "vote_queue": filtered_order})
 
@@ -5293,14 +5295,101 @@ class GameEngine:
                 min_vp = min(pl.vp for pl in self.state.players.values())
                 recipient = next(f for f in self._factions_by_seat() if self.state.players[f].vp == min_vp)
                 prev_owner = pl_obj.owner
-                self._emit(
-                    "PLANET_CLAIMED",
-                    recipient,
-                    {"faction": recipient.value, "planet_id": pl_obj.planet_id, "previous_owner": prev_owner.value if prev_owner else None, "set_infantry": 1},
-                )
+                self._claim_planet(recipient, pl_obj.planet_id, previous_owner=prev_owner, set_infantry=1)
                 # Losing a Space Dock can strand fighters: re-check capacity for everyone in that system.
                 for fid_c in sorted(_sys.space_units.keys(), key=lambda f: f.value):
                     self._enforce_capacity(_sys.system_id, fid_c)
+
+        elif aid == "archived_secret":
+            elected = FactionId(winner_outcome)
+            if self._total_secrets_count(elected) < 3 and self.state.secret_objective_deck:
+                self._emit(
+                    "SECRET_OBJECTIVE_DRAWN",
+                    elected,
+                    {"faction": elected.value, "objective_id": self.state.secret_objective_deck[0]},
+                )
+
+        elif aid == "compensated_disarmament":
+            found = self.state.find_planet(winner_outcome)
+            if found:
+                sys, pl_obj = found
+                inf = pl_obj.unit_count(UnitType.INFANTRY)
+                if inf > 0 and pl_obj.owner is not None:
+                    self._emit(
+                        "UNITS_DESTROYED",
+                        pl_obj.owner,
+                        {
+                            "faction": pl_obj.owner.value,
+                            "system_id": sys.system_id,
+                            "planet_id": pl_obj.planet_id,
+                            "units": {UnitType.INFANTRY.value: inf},
+                        },
+                    )
+                    self._emit("TRADE_GOODS_CHANGED", pl_obj.owner, {"faction": pl_obj.owner.value, "delta": inf})
+
+        elif aid == "public_execution":
+            elected = FactionId(winner_outcome)
+            hand = list(self.state.players[elected].action_cards)
+            if hand:
+                self._emit("ACTION_CARD_DISCARDED", elected, {"faction": elected.value, "card_ids": hand})
+            if self.state.speaker == elected:
+                cw = self._clockwise_from(self._factions_by_seat(), elected)
+                if len(cw) > 1:
+                    self._emit("SPEAKER_CHANGED", elected, {"new_speaker": cw[1].value})
+            self._emit("AGENDA_STATE_UPDATED", elected, {"public_execution_blocked": elected.value})
+
+        elif aid == "swords_to_plowshares":
+            if winner_outcome == "for":
+                for fid in self._factions_by_seat():
+                    total_killed = 0
+                    for s in self.state.systems.values():
+                        for p in s.planets:
+                            if p.owner == fid:
+                                inf = p.unit_count(UnitType.INFANTRY)
+                                if inf > 0:
+                                    rm = math.ceil(inf / 2)
+                                    self._emit(
+                                        "UNITS_DESTROYED",
+                                        fid,
+                                        {
+                                            "faction": fid.value,
+                                            "system_id": s.system_id,
+                                            "planet_id": p.planet_id,
+                                            "units": {UnitType.INFANTRY.value: rm},
+                                        },
+                                    )
+                                    total_killed += rm
+                    if total_killed > 0:
+                        self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "delta": total_killed})
+            else:
+                for fid in self._factions_by_seat():
+                    for p in controlled_planets(self.state, fid):
+                        self._emit("INFANTRY_PLACED", fid, {"planet_id": p.planet_id, "count": 1})
+
+        elif aid == "unconventional_measures":
+            for fid, (voted_out, _) in sorted(player_votes.items(), key=lambda kv: kv[0].value):
+                if voted_out != "for":
+                    continue
+                if winner_outcome == "for":
+                    self._draw_action_cards(fid, 2)
+                else:
+                    hand = list(self.state.players[fid].action_cards)
+                    if hand:
+                        self._emit("ACTION_CARD_DISCARDED", fid, {"faction": fid.value, "card_ids": hand})
+
+        elif aid == "conventions_of_war" and winner_outcome == "against":
+            for fid, (voted_out, _) in sorted(player_votes.items(), key=lambda kv: kv[0].value):
+                if voted_out == "against":
+                    hand = list(self.state.players[fid].action_cards)
+                    if hand:
+                        self._emit("ACTION_CARD_DISCARDED", fid, {"faction": fid.value, "card_ids": hand})
+
+        elif aid == "executive_sanctions" and winner_outcome == "against":
+            for fid in self._factions_by_seat():
+                hand = list(self.state.players[fid].action_cards)
+                if hand:
+                    idx = self._rng.randrange(len(hand))
+                    self._emit("ACTION_CARD_DISCARDED", fid, {"faction": fid.value, "card_ids": [hand[idx]]})
 
         # LRR 8.22: riders resolve AFTER the outcome's effect (e.g. Seed of an Empire reads VP totals first).
         # All riders resolve simultaneously; if several players reach the threshold at once, LRR 98.7 decides.
@@ -5581,11 +5670,38 @@ class GameEngine:
         req = _param_choice(params, "peace_accords_planet", cands, "Peace Accords planet (unowned, no units, adjacent)")
         return req if req is not None else (cands[0] if cands else None)
 
+    def _action_card_hand_limit(self) -> int:
+        if any(law.agenda_id == "executive_sanctions" for law in self.state.active_laws):
+            return 3
+        return ACTION_CARD_HAND_LIMIT
+
+    def _claim_planet(
+        self,
+        faction: FactionId,
+        planet_id: str,
+        *,
+        previous_owner: FactionId | None,
+        set_infantry: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "faction": faction.value,
+            "planet_id": planet_id,
+            "previous_owner": previous_owner.value if previous_owner is not None else None,
+        }
+        if set_infantry is not None:
+            payload["set_infantry"] = set_infantry
+        self._emit("PLANET_CLAIMED", faction, payload)
+        if previous_owner != faction and any(
+            law.agenda_id == "minister_of_exploration" and law.elected_outcome == faction.value
+            for law in self.state.active_laws
+        ):
+            self._emit("TRADE_GOODS_CHANGED", faction, {"faction": faction.value, "delta": 1, "reason": "minister_of_exploration"})
+
     def _apply_xxcha_peace_accords(self, faction: FactionId, planet_id: str | None = None) -> None:
         cands = self._peace_accords_candidates(faction)
         target = planet_id if planet_id in cands else (cands[0] if cands else None)
         if target is not None:
-            self._emit("PLANET_CLAIMED", faction, {"faction": faction.value, "planet_id": target, "previous_owner": None})
+            self._claim_planet(faction, target, previous_owner=None)
 
     def _try_score_action_secret(self, faction: FactionId, objective_id: str) -> None:
         pl = self.state.players[faction]

@@ -71,6 +71,8 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
 
     if etype == "PHASE_CHANGED":
         state.phase = Phase(p["phase"])
+        if state.phase != Phase.AGENDA:
+            state.agenda_public_execution_blocked.clear()
         if "round" in p:
             state.round = p["round"]
         if "turn_order" in p:
@@ -596,6 +598,11 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             if tf not in state.agenda_political_secrets:
                 state.agenda_political_secrets.append(tf)
             state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != tf]
+        if "public_execution_blocked" in p:
+            pf = FactionId(p["public_execution_blocked"])
+            if pf not in state.agenda_public_execution_blocked:
+                state.agenda_public_execution_blocked.append(pf)
+            state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != pf]
         if "discard_current" in p and p["discard_current"]:
             state.current_agenda_id = None
             state.agenda_vote_queue.clear()

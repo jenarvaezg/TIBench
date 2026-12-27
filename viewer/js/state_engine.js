@@ -107,6 +107,7 @@ export function applyEvent(state, ev) {
   switch (t) {
     case "PHASE_CHANGED":
       state.phase = p.phase;
+      if (state.phase !== "agenda") state.agenda_public_execution_blocked = [];
       if (p.round !== undefined) state.round = p.round;
       if (p.turn_order) state.turn_order = [...p.turn_order];
       if (p.active_player_idx !== undefined) state.active_player_idx = p.active_player_idx;
@@ -599,6 +600,13 @@ export function applyEvent(state, ev) {
           state.agenda_political_secrets.push(p.political_secret_target);
         }
         state.agenda_vote_queue = (state.agenda_vote_queue || []).filter(f => f !== p.political_secret_target);
+      }
+      if (p.public_execution_blocked) {
+        state.agenda_public_execution_blocked = state.agenda_public_execution_blocked || [];
+        if (!state.agenda_public_execution_blocked.includes(p.public_execution_blocked)) {
+          state.agenda_public_execution_blocked.push(p.public_execution_blocked);
+        }
+        state.agenda_vote_queue = (state.agenda_vote_queue || []).filter(f => f !== p.public_execution_blocked);
       }
       if (p.discard_current) {
         state.current_agenda_id = null;

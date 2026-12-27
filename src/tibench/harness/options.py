@@ -608,7 +608,8 @@ def _build_validated_unit_package(
             space_extra = {u: c for u, c in trial.items() if u in SHIP_TYPES}
             if space_capacity_overflow(state, pid, system_id, space_extra) > 0:
                 continue
-        cost = production_cost(trial, pid, techs)
+        reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+        cost = production_cost(trial, pid, techs, regulated_conscription=reg_con)
         if cost > 0 and select_planets_for_spend(state, pid, cost, "resources") is None:
             continue
         builds[utype] = trial[utype]
