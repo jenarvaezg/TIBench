@@ -519,7 +519,19 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                     "exhausted_planets": sorted(p.planet_id for p in controlled_planets(state, pid) if p.exhausted),
                 }
             elif card_str == StrategyCardId.CONSTRUCTION.value:
-                sc_targets[card_str] = {"your_planets": mine_planets}
+                sd_spec = get_unit_spec(UnitType.SPACE_DOCK, pid, owned_techs)
+                pds_spec = get_unit_spec(UnitType.PDS, pid, owned_techs)
+                sd_plastic_ok = sd_spec.plastic_limit is None or count_player_plastic(state, pid, UnitType.SPACE_DOCK) < sd_spec.plastic_limit
+                pds_plastic_ok = pds_spec.plastic_limit is None or count_player_plastic(state, pid, UnitType.PDS) < pds_spec.plastic_limit
+                sc_targets[card_str] = {
+                    "your_planets": mine_planets,
+                    "legal_space_dock_planets": (
+                        sorted(p.planet_id for p in mine if p.unit_count(UnitType.SPACE_DOCK) < 1) if sd_plastic_ok else []
+                    ),
+                    "legal_pds_planets": (
+                        sorted(p.planet_id for p in mine if p.unit_count(UnitType.PDS) < 2) if pds_plastic_ok else []
+                    ),
+                }
             elif card_str == StrategyCardId.TRADE.value:
                 sc_targets[card_str] = {"other_factions": sorted(f.value for f in state.players if f != pid)}
 
@@ -533,6 +545,16 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         if "signal_jamming" in comp_actions:
             comp_targets["signal_jamming"] = {
                 "other_factions": sorted(f.value for f in state.players if f != pid)
+            }
+        if "focused_research" in comp_actions:
+            comp_targets["focused_research"] = {"eligible_techs": elig_techs}
+        if "uprising" in comp_actions:
+            comp_targets["uprising"] = {
+                "valid_systems": sorted(
+                    sid
+                    for sid, s in state.systems.items()
+                    if s.kind != "home" and any(p.owner not in (None, pid) and not p.exhausted for p in s.planets)
+                )
             }
 
         domain: dict[str, Any] = {

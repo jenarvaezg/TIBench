@@ -585,7 +585,8 @@ def _decision_call_guide(
         elif k == "move_ships":
             lines.append(
                 f"Target [{legal_domain['target_system']}], fleet supply room: {legal_domain['remaining_fleet_supply_room']}. "
-                f"{prefer} use custom `move_ships` strictly from `reachable_sources` respecting ship capacity."
+                f"{prefer} use custom `move_ships` strictly from `reachable_sources` respecting ship capacity "
+                "(put ships/fighters in `units`; put planetary infantry in `pickup_infantry={planet_id: count}`)."
             )
         elif k == "commit_ground_forces":
             lines.append(
@@ -674,8 +675,8 @@ def _decision_call_guide(
                 lines.append('  -> activate_system({"system_id": "<id from legal_domain.activatable_systems>"})')
             if unex:
                 lines.append(
-                    '  -> play_strategy_card({"card_id": "<unexhausted card>", ...}) (omit unused fields; '
-                    "use exact IDs from legal_domain.strategy_card_targets / eligible_techs; technology REQUIRES target=tech_id)"
+                    '  -> play_strategy_card({"card_id": "<unexhausted card>", ...}) (omit unused fields or empty target lists; '
+                    "use exact IDs from legal_domain.strategy_card_targets / eligible_techs; technology REQUIRES target=<tech_id>)"
                 )
             if comps:
                 lines.append(
