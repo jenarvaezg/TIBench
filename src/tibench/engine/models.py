@@ -337,6 +337,7 @@ class AuthoritativeState(BaseModel):
     agenda_votes: dict[str, int] = Field(default_factory=dict)
     agenda_player_votes: dict[FactionId, tuple[str, int]] = Field(default_factory=dict)
     agenda_riders: dict[FactionId, str] = Field(default_factory=dict)
+    agenda_rider_cards: list[dict[str, Any]] = Field(default_factory=list)
     tactical: TacticalContext | None = None
     # Reactive timing stack (LIFO: Sabotage, Direct Hit, Ceasefire, Parley, Veto, Quash, etc.)
     reactive_stack: list[ReactiveWindow] = Field(default_factory=list)
@@ -359,7 +360,7 @@ class AuthoritativeState(BaseModel):
         Excludes ``ruleset`` when set to the default ``"lite-1"`` so existing TI4-Lite v1 logs
         remain bit-for-bit hash-compatible under ``verify-replay --resimulate``.
         """
-        exclude = {"ruleset"} if self.ruleset == "lite-1" else None
+        exclude = {"ruleset", "agenda_rider_cards"} if self.ruleset == "lite-1" else None
         raw = json.dumps(
             self.model_dump(mode="json", exclude=exclude),
             sort_keys=True,

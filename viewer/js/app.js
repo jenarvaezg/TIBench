@@ -408,8 +408,14 @@ function renderLiveStage(frame) {
       </div>`;
     }).join("");
 
-    const riders = Object.entries(st.agenda_riders || {})
-      .map(([f, pred]) => `<span class="mini-tag" style="border-color:${fCols[f]}">${U(f)} Rider→${U(pred)}</span>`).join(" ");
+    const riderCards = Array.isArray(st.agenda_rider_cards) && st.agenda_rider_cards.length
+      ? st.agenda_rider_cards
+      : Object.entries(st.agenda_riders || {}).map(([f, pred]) => ({ faction: f, card_id: "imperial_rider", outcome: pred }));
+    const riders = riderCards
+      .map(r => {
+        const rname = ACTION_CARDS[r.card_id]?.name || "Rider";
+        return `<span class="mini-tag" style="border-color:${fCols[r.faction]}">${U(r.faction)} ${esc(rname)}→${U(r.outcome)}</span>`;
+      }).join(" ");
 
     el.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;">

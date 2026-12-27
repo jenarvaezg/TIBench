@@ -90,6 +90,7 @@ class ActionCardDef:
     copies: int
     timing: TimingWindow
     description: str
+    rider_reward: str | None = None
 
 
 ACTION_CARDS: dict[str, ActionCardDef] = {
@@ -123,7 +124,8 @@ ACTION_CARDS: dict[str, ActionCardDef] = {
     ),
     "imperial_rider": ActionCardDef(
         "imperial_rider", "Imperial Rider", 2, TimingWindow.AFTER_AGENDA_REVEALED,
-        "Predict an agenda outcome; you cannot vote. If correct, gain 1 VP.",
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, gain 1 victory point.",
+        rider_reward="vp",
     ),
     "mining_initiative": ActionCardDef(
         "mining_initiative", "Mining Initiative", 1, TimingWindow.COMPONENT_ACTION,
@@ -165,7 +167,48 @@ ACTION_CARDS: dict[str, ActionCardDef] = {
         "bribery", "Bribery", 1, TimingWindow.AFTER_SPEAKER_VOTES,
         "Spend any number of trade goods to cast that many additional votes for the outcome you voted for.",
     ),
+    # 7 additional TI4 base Agenda Riders (lite-2, #25)
+    "leadership_rider": ActionCardDef(
+        "leadership_rider", "Leadership Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, gain 3 command tokens.",
+        rider_reward="command_tokens",
+    ),
+    "diplomacy_rider": ActionCardDef(
+        "diplomacy_rider", "Diplomacy Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, choose 1 system that contains a planet you control. Each other player places a command token from their reinforcements in that system.",
+        rider_reward="diplomacy_lock",
+    ),
+    "politics_rider": ActionCardDef(
+        "politics_rider", "Politics Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, draw 3 action cards and gain the speaker token.",
+        rider_reward="politics",
+    ),
+    "construction_rider": ActionCardDef(
+        "construction_rider", "Construction Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, place 1 space dock from your reinforcements on a planet you control.",
+        rider_reward="space_dock",
+    ),
+    "trade_rider": ActionCardDef(
+        "trade_rider", "Trade Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, gain 5 trade goods.",
+        rider_reward="trade_goods",
+    ),
+    "warfare_rider": ActionCardDef(
+        "warfare_rider", "Warfare Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, place 1 dreadnought from your reinforcements in a system that contains 1 or more of your ships.",
+        rider_reward="dreadnought",
+    ),
+    "technology_rider": ActionCardDef(
+        "technology_rider", "Technology Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, research 1 technology.",
+        rider_reward="technology",
+    ),
 }
+
+RIDER_CARD_ORDER: tuple[str, ...] = tuple(
+    cid for cid, cdef in ACTION_CARDS.items() if cdef.rider_reward is not None
+)
+RIDER_CARD_IDS: frozenset[str] = frozenset(RIDER_CARD_ORDER)
 
 
 @dataclass(frozen=True, slots=True)

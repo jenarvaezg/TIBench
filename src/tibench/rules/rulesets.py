@@ -123,6 +123,34 @@ _LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = tuple(PROMISSORY_NOTES.keys
 # Expanded lite-2 catalog (TI4-Lite v2, issues #24-#28)
 # ---------------------------------------------------------------------------
 
+_LITE_2_ACTION_CARDS: tuple[tuple[str, int], ...] = (
+    ("sabotage", 4),
+    ("direct_hit", 4),
+    ("morale_boost", 2),
+    ("shields_holding", 2),
+    ("skilled_retreat", 2),
+    ("flank_speed", 2),
+    ("unexpected_action", 2),
+    ("imperial_rider", 1),
+    ("leadership_rider", 1),
+    ("diplomacy_rider", 1),
+    ("politics_rider", 1),
+    ("construction_rider", 1),
+    ("trade_rider", 1),
+    ("warfare_rider", 1),
+    ("technology_rider", 1),
+    ("mining_initiative", 1),
+    ("focused_research", 1),
+    ("rise_of_a_messiah", 1),
+    ("uprising", 1),
+    ("signal_jamming", 1),
+    ("cripple_defenses", 1),
+    ("parley", 1),
+    ("public_disgrace", 1),
+    ("veto", 1),
+    ("bribery", 1),
+)
+
 _LITE_2_SECRETS: tuple[str, ...] = _LITE_1_SECRETS + (
     "cut_supply_lines",
     "establish_a_perimeter",
@@ -158,7 +186,7 @@ RULESETS: dict[str, RulesetDef] = {
         description="TI4-Lite v2: lite-1 + expanded secrets, riders, action cards, agendas, and faction pool (#14, #24-#28).",
         implemented=True,
         factions=_LITE_1_FACTIONS,
-        action_cards=_LITE_1_ACTION_CARDS,
+        action_cards=_LITE_2_ACTION_CARDS,
         stage_i_objectives=_LITE_1_STAGE_I,
         stage_ii_objectives=_LITE_1_STAGE_II,
         secret_objectives=_LITE_2_SECRETS,

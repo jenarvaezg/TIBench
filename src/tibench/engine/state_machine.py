@@ -109,6 +109,8 @@ from tibench.rules.cards import (
     ACTION_CARDS,
     AGENDAS,
     OBJECTIVES,
+    RIDER_CARD_IDS,
+    RIDER_CARD_ORDER,
 )
 from tibench.rules.factions import FACTIONS
 from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
@@ -1500,16 +1502,31 @@ class GameEngine:
             target_pid = win.context["planet_id"]
             return self._play_reactive_card(player_id, win, opt, {"planet_id": target_pid}, "parley", {"planet_id": target_pid})
 
-        # 7b. After Agenda Revealed (Imperial Rider: predict an outcome before votes; you cannot vote)
-        if wtype == TimingWindow.AFTER_AGENDA_REVEALED.value and opt == "imperial_rider":
+        # 7b. After Agenda Revealed (Imperial Rider and all lite-2 Riders: predict outcome before votes; cannot vote)
+        if wtype == TimingWindow.AFTER_AGENDA_REVEALED.value and opt in RIDER_CARD_IDS:
             valid_out = list(win.context.get("valid_outcomes") or [])
             outcome = _param_choice(action.params, "outcome", valid_out, "agenda outcome")
             if outcome is None:
                 if not valid_out:
                     return self._fail("INVALID_OUTCOME", "No valid outcome to predict.")
                 outcome = valid_out[0]
+            extra_params: dict[str, Any] = {}
+            for key in ("system_id", "planet_id", "tech_id"):
+                if action.params.get(key) is not None:
+                    extra_params[key] = action.params[key]
+            # Keep exact lite-1 resume_tag/payload for Imperial Rider under lite-1
+            if opt == "imperial_rider" and self.state.ruleset == "lite-1":
+                return self._play_reactive_card(
+                    player_id, win, opt, {"outcome": outcome}, "imperial_rider", {"outcome": outcome}
+                )
+            card_params = {"outcome": outcome, **extra_params}
             return self._play_reactive_card(
-                player_id, win, opt, {"outcome": outcome}, "imperial_rider", {"outcome": outcome}
+                player_id,
+                win,
+                opt,
+                card_params,
+                "agenda_rider",
+                {"card_id": opt, "outcome": outcome, "params": extra_params},
             )
 
         # 8. When Agenda Revealed (Veto, Xxcha Quash, Political Secret)
@@ -1632,7 +1649,7 @@ class GameEngine:
         elif resume_tag in ("shields_holding", "flank_speed_macro"):
             if not self.state.reactive_stack:
                 self._advance_tactical()
-        elif resume_tag == "imperial_rider":
+        elif resume_tag in ("imperial_rider", "agenda_rider"):
             # A Sabotaged rider does not cost the player their vote: they stay in the vote queue.
             if not self.state.reactive_stack:
                 self._continue_agenda_after_reveal()
@@ -1712,6 +1729,20 @@ class GameEngine:
         if resume_tag == "imperial_rider":
             # The rider player cannot vote on this agenda (removed from the vote queue by the event).
             self._emit("AGENDA_RIDER_ADDED", caster, {"faction": caster.value, "outcome": resume_payload["outcome"], "forfeit_vote": True})
+            if not self.state.reactive_stack:
+                self._continue_agenda_after_reveal()
+            return
+
+        if resume_tag == "agenda_rider":
+            payload_r: dict[str, Any] = {
+                "faction": caster.value,
+                "card_id": resume_payload["card_id"],
+                "outcome": resume_payload["outcome"],
+                "forfeit_vote": True,
+            }
+            if resume_payload.get("params"):
+                payload_r["params"] = dict(resume_payload["params"])
+            self._emit("AGENDA_RIDER_ADDED", caster, payload_r)
             if not self.state.reactive_stack:
                 self._continue_agenda_after_reveal()
             return
@@ -4677,11 +4708,14 @@ class GameEngine:
             self._emit("AGENDA_STATE_UPDATED", None, {"riders_checked": True})
             cw = self._clockwise_from(self._factions_by_seat(), st.speaker)
             vote_order = cw[1:] + [cw[0]]
-            cands = [
-                {"player_id": f.value, "options": ["imperial_rider"]}
-                for f in vote_order
-                if "imperial_rider" in st.players[f].action_cards and f not in st.agenda_political_secrets
-            ]
+            cands = []
+            for f in vote_order:
+                if f in st.agenda_political_secrets:
+                    continue
+                hand = st.players[f].action_cards
+                rider_opts = [cid for cid in RIDER_CARD_ORDER if cid in hand]
+                if rider_opts:
+                    cands.append({"player_id": f.value, "options": rider_opts})
             if cands:
                 self._push_reactive_window(
                     TimingWindow.AFTER_AGENDA_REVEALED.value,
@@ -4810,6 +4844,7 @@ class GameEngine:
 
         player_votes = dict(self.state.agenda_player_votes)
         riders = dict(self.state.agenda_riders)
+        rider_cards = [dict(r) for r in self.state.agenda_rider_cards]
 
         enacted_law = None
         if adef.kind == AgendaKind.LAW:
@@ -4957,11 +4992,137 @@ class GameEngine:
 
         # LRR 8.22: riders resolve AFTER the outcome's effect (e.g. Seed of an Empire reads VP totals first).
         # All riders resolve simultaneously; if several players reach the threshold at once, LRR 98.7 decides.
-        for fid in sorted(riders, key=lambda f: f.value):
-            if riders[fid] == winner_outcome:
-                self._emit("VP_CHANGED", fid, {"faction": fid.value, "delta": 1, "reason": "imperial_rider"})
+        if rider_cards:
+            for entry in sorted(rider_cards, key=lambda r: (r["faction"], r["card_id"])):
+                if entry["outcome"] == winner_outcome:
+                    self._resolve_rider_reward(
+                        FactionId(entry["faction"]),
+                        entry["card_id"],
+                        entry.get("params") or {},
+                    )
+        else:
+            for fid in sorted(riders, key=lambda f: f.value):
+                if riders[fid] == winner_outcome:
+                    self._resolve_rider_reward(fid, "imperial_rider", {})
 
         self._check_victory()
+
+    def _resolve_rider_reward(self, fid: FactionId, card_id: str, params: dict[str, Any]) -> None:
+        """Grant the official TI4 base reward for a winning Agenda Rider."""
+        cdef = ACTION_CARDS.get(card_id)
+        reward = cdef.rider_reward if cdef is not None else "vp"
+        pl = self.state.players[fid]
+
+        if reward == "vp":
+            self._emit("VP_CHANGED", fid, {"faction": fid.value, "delta": 1, "reason": "imperial_rider"})
+            return
+
+        if reward == "command_tokens":
+            gain = min(3, self._command_token_room(fid))
+            if gain > 0:
+                self._emit(
+                    "TOKENS_UPDATED",
+                    fid,
+                    {
+                        "faction": fid.value,
+                        "tactic": pl.tactic_tokens + gain,
+                        "fleet": pl.fleet_tokens,
+                        "strategy": pl.strategy_tokens,
+                    },
+                )
+            return
+
+        if reward == "diplomacy_lock":
+            controlled_sids = sorted(
+                sid for sid, s in self.state.systems.items() if any(p.owner == fid for p in s.planets)
+            )
+            if not controlled_sids:
+                return
+            req_sid = params.get("system_id")
+            if req_sid in controlled_sids:
+                target_sid = str(req_sid)
+            else:
+                # Deterministic fallback: highest-value controlled system (Mecatol first if controlled)
+                target_sid = max(
+                    controlled_sids,
+                    key=lambda sid: (
+                        1 if sid == "18_mecatol" else 0,
+                        sum(p.resources + p.influence for p in self.state.systems[sid].planets if p.owner == fid),
+                        sid,
+                    ),
+                )
+            for other in self._factions_by_seat():
+                if other != fid and self._source_command_token(other, target_sid):
+                    self._emit("COMMAND_TOKEN_PLACED", other, {"faction": other.value, "system_id": target_sid})
+            return
+
+        if reward == "politics":
+            self._draw_action_cards(fid, 3)
+            self._emit("SPEAKER_CHANGED", fid, {"new_speaker": fid.value})
+            return
+
+        if reward == "space_dock":
+            if count_player_plastic(self.state, fid, UnitType.SPACE_DOCK) >= 3:
+                return
+            cands = [
+                p
+                for p in controlled_planets(self.state, fid)
+                if self._can_place_structure(fid, p.planet_id, UnitType.SPACE_DOCK)
+            ]
+            if not cands:
+                return
+            req_pid = params.get("planet_id")
+            chosen_p = next((p for p in cands if p.planet_id == req_pid), None)
+            if chosen_p is None:
+                chosen_p = max(cands, key=lambda p: (p.resources, p.influence, p.planet_id))
+            self._place_structure_if_legal(fid, chosen_p.planet_id, UnitType.SPACE_DOCK, place_token=False)
+            return
+
+        if reward == "trade_goods":
+            self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "delta": 5})
+            return
+
+        if reward == "dreadnought":
+            if count_player_plastic(self.state, fid, UnitType.DREADNOUGHT) >= 5:
+                return
+            fleet_lim = self._fleet_supply_limit(fid)
+            valid_sids: list[str] = []
+            for sid in sorted(self.state.systems.keys()):
+                s = self.state.systems[sid]
+                fl = s.space_units.get(fid)
+                if not fl or fl.total_ships() <= 0:
+                    continue
+                enemy_present = any(o != fid and ofl.total_ships() > 0 for o, ofl in s.space_units.items())
+                if not enemy_present and fl.total_non_fighter_ships() < fleet_lim:
+                    valid_sids.append(sid)
+            if not valid_sids:
+                return
+            req_sid = params.get("system_id")
+            target_sid = str(req_sid) if req_sid in valid_sids else valid_sids[0]
+            sys_obj = self.state.systems[target_sid]
+            pid_ref = sys_obj.planets[0].planet_id if sys_obj.planets else ""
+            self._emit(
+                "UNITS_PRODUCED",
+                fid,
+                {
+                    "faction": fid.value,
+                    "system_id": target_sid,
+                    "planet_id": pid_ref,
+                    "units": {UnitType.DREADNOUGHT.value: 1},
+                    "spent_planets": [],
+                    "spent_tg": 0,
+                },
+            )
+            return
+
+        if reward == "technology":
+            elig = self._eligible_techs(fid)
+            if not elig:
+                return
+            req_tid = params.get("tech_id")
+            chosen_tid = str(req_tid) if req_tid in elig else elig[0]
+            self._research_tech_with_laws(fid, chosen_tid, [], 0)
+            return
 
     # ------------------------------------------------------------------
     # Shared Helpers & Victory Checks

@@ -588,6 +588,7 @@ export function applyEvent(state, ev) {
       state.agenda_votes = {};
       state.agenda_player_votes = {};
       state.agenda_riders = {};
+      state.agenda_rider_cards = [];
       state.agenda_political_secrets = [...(p.political_secrets || [])];
       break;
 
@@ -605,6 +606,7 @@ export function applyEvent(state, ev) {
         state.agenda_votes = {};
         state.agenda_player_votes = {};
         state.agenda_riders = {};
+        state.agenda_rider_cards = [];
         state.agenda_political_secrets = [];
       }
       break;
@@ -629,10 +631,16 @@ export function applyEvent(state, ev) {
     }
 
     case "AGENDA_RIDER_ADDED":
-      // Imperial Rider resolved through the reactive stack (engine: events.py AGENDA_RIDER_ADDED).
+      // Agenda Rider resolved through the reactive stack (engine: events.py AGENDA_RIDER_ADDED).
       if (p.faction) {
         state.agenda_riders = state.agenda_riders || {};
         state.agenda_riders[p.faction] = p.outcome;
+        if (p.card_id) {
+          state.agenda_rider_cards = state.agenda_rider_cards || [];
+          const entry = { faction: p.faction, card_id: p.card_id, outcome: p.outcome };
+          if (p.params) entry.params = cloneObj(p.params);
+          state.agenda_rider_cards.push(entry);
+        }
         if (p.forfeit_vote && Array.isArray(state.agenda_vote_queue)) {
           state.agenda_vote_queue = state.agenda_vote_queue.filter(f => f !== p.faction);
         }
@@ -659,6 +667,7 @@ export function applyEvent(state, ev) {
       state.agenda_votes = {};
       state.agenda_player_votes = {};
       state.agenda_riders = {};
+      state.agenda_rider_cards = [];
       state.agenda_political_secrets = [];
       if (p.enacted_law) {
         state.active_laws = state.active_laws || [];

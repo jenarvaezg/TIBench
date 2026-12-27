@@ -962,14 +962,37 @@ def _build_closed_options_assisted(
                             ),
                         )
                     )
-            elif opt_name == "imperial_rider":
+            elif opt_name in (
+                "imperial_rider",
+                "leadership_rider",
+                "diplomacy_rider",
+                "politics_rider",
+                "construction_rider",
+                "trade_rider",
+                "warfare_rider",
+                "technology_rider",
+            ):
                 # LRR 8.22: played after the agenda is revealed; one option per predicted outcome
+                from tibench.rules.cards import ACTION_CARDS as _AC
+
+                cdef = _AC.get(opt_name)
+                cname = cdef.name if cdef else opt_name
+                _rider_hint = {
+                    "imperial_rider": "+1 VP if it wins",
+                    "leadership_rider": "+3 command tokens if it wins",
+                    "diplomacy_rider": "lock 1 controlled system if it wins",
+                    "politics_rider": "+3 action cards & Speaker if it wins",
+                    "construction_rider": "place 1 Space Dock if it wins",
+                    "trade_rider": "+5 TG if it wins",
+                    "warfare_rider": "place 1 Dreadnought if it wins",
+                    "technology_rider": "research 1 tech if it wins",
+                }.get(opt_name, "reward if it wins")
                 for outc in wctx.get("valid_outcomes") or []:
                     opts.append(
                         ClosedOption(
                             option_id=f"OPT_{len(opts)}",
-                            label=f"Play Imperial Rider predicting '{outc}' (+1 VP if it wins)",
-                            action=PlayReactiveAction(play=True, option_id="imperial_rider", params={"outcome": outc}),
+                            label=f"Play {cname} predicting '{outc}' ({_rider_hint})",
+                            action=PlayReactiveAction(play=True, option_id=opt_name, params={"outcome": outc}),
                         )
                     )
             elif opt_name in ("veto", "quash"):

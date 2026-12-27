@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from tibench.engine.models import (
     ActiveLaw,
     AuthoritativeState,
@@ -576,6 +578,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.agenda_votes = {}
         state.agenda_player_votes = {}
         state.agenda_riders = {}
+        state.agenda_rider_cards = []
         state.transactions_this_turn.clear()
         state.diplomacy_window_id = f"r{state.round}_agenda_{aid}_{event.seq}"
         state.message_counts_window.clear()
@@ -599,6 +602,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             state.agenda_votes.clear()
             state.agenda_player_votes.clear()
             state.agenda_riders.clear()
+            state.agenda_rider_cards.clear()
             state.agenda_political_secrets.clear()
             state.agenda_when_revealed_checked = False
             state.agenda_bribery_checked = False
@@ -622,6 +626,15 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
     elif etype == "AGENDA_RIDER_ADDED":
         rider_f = FactionId(p["faction"])
         state.agenda_riders[rider_f] = p["outcome"]
+        if p.get("card_id"):
+            entry: dict[str, Any] = {
+                "faction": rider_f.value,
+                "card_id": str(p["card_id"]),
+                "outcome": str(p["outcome"]),
+            }
+            if p.get("params"):
+                entry["params"] = dict(p["params"])
+            state.agenda_rider_cards.append(entry)
         if p.get("forfeit_vote"):
             state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != rider_f]
 
@@ -640,6 +653,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.agenda_votes.clear()
         state.agenda_player_votes.clear()
         state.agenda_riders.clear()
+        state.agenda_rider_cards.clear()
         state.agenda_political_secrets.clear()
         state.agenda_when_revealed_checked = False
         state.agenda_bribery_checked = False
