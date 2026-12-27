@@ -33,11 +33,13 @@ from tibench.eval import (
     judge_model_identity,
 )
 from tibench.harness import (
+    DEFAULT_CONTEXT_PROFILE,
     LLMAgent,
     create_adapter,
     estimate_tournament_cost,
     lookup_pricing,
     run_harness_match,
+    validate_context_profile,
 )
 from tibench.harness.adapters import GenerationSettings
 from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
@@ -177,6 +179,8 @@ class TournamentConfig:
     match_cost_estimate_usd: float | None = None
     # Harness scaffolding for every LLM seat ("neutral" default | "assisted"; recorded in each match header)
     scaffolding: str = "neutral"
+    # Harness context profile for every LLM seat ("compact" default | "extended"; equal across all seats)
+    context_profile: str = DEFAULT_CONTEXT_PROFILE
     # Explicit generation settings for every LLM seat (None -> equal adapter defaults); recorded in the header
     generation: GenerationSettings | None = None
     # LLM-judge spend reserved per match under max_budget_usd (None -> max judge spend seen per match so far)
@@ -403,6 +407,7 @@ class TournamentReport:
     end_reasons: dict[str, int] = field(default_factory=dict)  # GAME_ENDED reason counts over completed matches
     aa_sanity: dict[str, Any] | None = None
     scaffolding: str | None = None  # harness scaffolding mode(s) of the matches ("neutral" / "assisted")
+    context_profile: str | None = None  # harness context profile ("compact" / "extended")
     ruleset: str = DEFAULT_RULESET  # closed ruleset preset (never mixed within one Plackett-Luce fit)
 
     @property
@@ -436,6 +441,7 @@ class TournamentReport:
             "seeds": self.seeds,
             "duplicate_bridge": self.duplicate_bridge,
             "scaffolding": self.scaffolding,
+            "context_profile": self.context_profile,
             "matches_played": self.matches_played,
             "resumed_matches": self.resumed_matches,
             "failed_matches": self.failed_matches,
@@ -481,6 +487,7 @@ class TournamentReport:
             f"- **Seeds:** {self.seeds}",
             f"- **Duplicate Bridge Rotation:** {self.duplicate_bridge}",
             f"- **Harness scaffolding:** `{self.scaffolding or 'neutral'}`",
+            f"- **Context profile:** `{self.context_profile or DEFAULT_CONTEXT_PROFILE}`",
             f"- **Matches Completed:** {self.matches_played} (resumed: {self.resumed_matches}, failed: {self.failed_matches}, "
             f"budget-skipped: {self.budget_skipped_matches}, budget-aborted: {self.budget_aborted_matches})",
             f"- **Rated Matches:** {self.rated_matches} (every completed match with >= 2 distinct models)"
@@ -947,6 +954,7 @@ def _build_participant(
     max_retries: int,
     scaffolding: str = "neutral",
     generation: GenerationSettings | None = None,
+    context_profile: str = DEFAULT_CONTEXT_PROFILE,
 ) -> LLMAgent | AgentProtocol:
     s = spec_base(spec)
     if s == "heuristic":
@@ -955,7 +963,12 @@ def _build_participant(
         return RandomBot(seed=seed, name="RandomBot")
     adapter = create_adapter(s, seed=seed, generation=generation)
     return LLMAgent(
-        faction=faction, adapter=adapter, initial_state=engine.state, max_retries=max_retries, scaffolding=scaffolding
+        faction=faction,
+        adapter=adapter,
+        initial_state=engine.state,
+        max_retries=max_retries,
+        scaffolding=scaffolding,
+        context_profile=context_profile,
     )
 
 
@@ -1027,10 +1040,11 @@ def _verify_resume_header(
     *,
     ruleset: str = DEFAULT_RULESET,
     scaffolding: str | None = None,
+    context_profile: str | None = None,
     generation: GenerationSettings | None = None,
 ) -> bool:
     """Ensure a cached log file actually matches this exact match_id, seed, player count, max_rounds,
-    ruleset, scaffolding mode, and explicit generation settings."""
+    ruleset, scaffolding mode, context profile, and explicit generation settings."""
     with log_path.open("r", encoding="utf-8") as fh:
         first_line = fh.readline().strip()
     if not first_line:
@@ -1052,6 +1066,10 @@ def _verify_resume_header(
     hc = rec.get("harness_config") if isinstance(rec.get("harness_config"), dict) else {}
     if scaffolding is not None and has_llm:
         if hc.get("scaffolding") != scaffolding:
+            return False
+    if context_profile is not None and has_llm:
+        log_cp = hc.get("context_profile") or DEFAULT_CONTEXT_PROFILE
+        if log_cp != context_profile:
             return False
     if generation is not None and has_llm:
         req_gen = {k: v for k, v in generation.to_dict().items() if v is not None}
@@ -1079,6 +1097,7 @@ async def _try_load_resumed_match(
     *,
     ruleset: str = DEFAULT_RULESET,
     scaffolding: str | None = None,
+    context_profile: str | None = None,
     generation: GenerationSettings | None = None,
 ) -> MatchAnalyticsReport | None:
     """Return analytics for a completed, verified cached log, or ``None`` if the match must be (re-)run.
@@ -1097,6 +1116,7 @@ async def _try_load_resumed_match(
             max_rounds,
             ruleset=ruleset,
             scaffolding=scaffolding,
+            context_profile=context_profile,
             generation=generation,
         )
         if not header_ok:
@@ -1259,6 +1279,7 @@ class TournamentRunner:
 
     def __init__(self, config: TournamentConfig) -> None:
         get_ruleset(config.ruleset, require_implemented=True)
+        config.context_profile = validate_context_profile(config.context_profile)
         self.config = config
         self.rating_model = PlackettLuceModel()
         self._cost_hooks: dict[str, Any] = {}
@@ -1291,6 +1312,7 @@ class TournamentRunner:
                 max_retries=cfg.max_retries,
                 scaffolding=cfg.scaffolding,
                 generation=cfg.generation,
+                context_profile=cfg.context_profile,
             )
         with self._open_match_logger(entry, log_path) as match_logger:
             report = await run_harness_match(engine, participants, logger=match_logger)
@@ -1505,6 +1527,7 @@ class TournamentRunner:
                 cfg.verify_resumed_hashes,
                 ruleset=cfg.ruleset,
                 scaffolding=cfg.scaffolding,
+                context_profile=cfg.context_profile,
                 generation=cfg.generation,
             )
 
@@ -1719,6 +1742,7 @@ class TournamentRunner:
         vp_discrepancies: dict[str, list[str]] = {}
         end_reasons: Counter[str] = Counter()
         scaffolding_modes: set[str] = set()
+        seen_context_profiles: set[str] = set()
         seen_rulesets: set[str] = set()
         # seed -> spec -> [match_wins, matches, vp_sum, seats] (for the seed-block bootstrap)
         per_seed_stats: dict[int, dict[str, list[float]]] = {}
@@ -1734,10 +1758,17 @@ class TournamentRunner:
             mode = hcfg.get("scaffolding") if isinstance(hcfg, dict) else _header_field(rec.log_path, "scaffolding")
             if isinstance(mode, str) and mode:
                 scaffolding_modes.add(mode)
+            cp = hcfg.get("context_profile") if isinstance(hcfg, dict) else None
+            if isinstance(cp, str) and cp:
+                seen_context_profiles.add(cp)
 
         if len(seen_rulesets) > 1:
             raise ValueError(
                 f"Cannot fit Plackett-Luce ratings across mixed rulesets: {sorted(seen_rulesets)}"
+            )
+        if len(seen_context_profiles) > 1 or "mixed" in seen_context_profiles:
+            raise ValueError(
+                f"Cannot fit Plackett-Luce ratings across mixed context profiles: {sorted(seen_context_profiles)}"
             )
 
         for rec in rated_records:
@@ -1900,6 +1931,7 @@ class TournamentRunner:
             p.cost_unknown_calls == 0 for r in completed_records for p in r.analytics.per_player.values()
         )
         scaffolding = ",".join(sorted(scaffolding_modes)) or getattr(cfg, "scaffolding", None)
+        context_profile = next(iter(seen_context_profiles)) if seen_context_profiles else cfg.context_profile
         t_report = TournamentReport(
             num_players=cfg.num_players,
             seeds=seeds,
@@ -1929,6 +1961,7 @@ class TournamentRunner:
             end_reasons=dict(end_reasons),
             aa_sanity=aa_report,
             scaffolding=scaffolding if isinstance(scaffolding, str) else None,
+            context_profile=context_profile,
             ruleset=next(iter(seen_rulesets)) if seen_rulesets else cfg.ruleset,
         )
         if cfg.verbose:
