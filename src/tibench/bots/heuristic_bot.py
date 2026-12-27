@@ -552,12 +552,19 @@ class HeuristicBot:
 
                 chosen_units: dict[UnitType, int] = {}
                 cap = 0
-                # Order: carriers/dreadnoughts/flagships first so we bring capacity + firepower
-                for utype in (UnitType.CARRIER, UnitType.DREADNOUGHT, UnitType.FLAGSHIP, UnitType.CRUISER, UnitType.DESTROYER):
+                # Order: war suns/carriers/dreadnoughts/flagships first so we bring capacity + firepower
+                for utype in (
+                    UnitType.WAR_SUN,
+                    UnitType.CARRIER,
+                    UnitType.DREADNOUGHT,
+                    UnitType.FLAGSHIP,
+                    UnitType.CRUISER,
+                    UnitType.DESTROYER,
+                ):
                     cnt = fl.count(utype)
                     if cnt <= 0 or nf_room <= 0:
                         continue
-                    spec = get_unit_spec(utype, pid, techs)
+                    spec = get_unit_spec(utype, pid, techs, ruleset=state.ruleset)
                     ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
                     if not ok and "gravity_drive" in techs and not gravity_used:
                         ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move, bonus=1)
@@ -700,11 +707,18 @@ class HeuristicBot:
                 continue
             chosen_units: dict[UnitType, int] = {}
             cap = 0
-            for utype in (UnitType.CARRIER, UnitType.DREADNOUGHT, UnitType.FLAGSHIP, UnitType.CRUISER, UnitType.DESTROYER):
+            for utype in (
+                UnitType.WAR_SUN,
+                UnitType.CARRIER,
+                UnitType.DREADNOUGHT,
+                UnitType.FLAGSHIP,
+                UnitType.CRUISER,
+                UnitType.DESTROYER,
+            ):
                 cnt = fl.count(utype)
                 if cnt <= 0 or nf_room <= 0:
                     continue
-                spec = get_unit_spec(utype, pid, techs)
+                spec = get_unit_spec(utype, pid, techs, ruleset=state.ruleset)
                 ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
                 if not ok and "gravity_drive" in techs and not gravity_used:
                     ok_gd, _ = can_ship_reach(state, pid, src_id, target_id, spec.move, bonus=1)
@@ -796,9 +810,10 @@ class HeuristicBot:
             return None
         sys = state.systems[system_id]
         planet = sys.get_planet(planet_id)
-        if planet is None:
+        is_supernova_prod = planet is None and planet_id == system_id and "magmus_reactor" in techs
+        if planet is None and not is_supernova_prod:
             return None
-        prod_cap = planet.resources + space_dock_production_bonus(techs)
+        prod_cap = 5 if is_supernova_prod else (planet.resources + space_dock_production_bonus(techs))
         existing_fl = sys.space_units.get(pid)
         existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
@@ -809,6 +824,8 @@ class HeuristicBot:
 
         def try_add(u: UnitType, cnt: int = 1) -> bool:
             nonlocal units_built, nf_room
+            if is_supernova_prod and u == UnitType.INFANTRY:
+                return False
             if units_built + cnt > prod_cap:
                 return False
             if u == UnitType.WAR_SUN and not can_produce_war_sun(pid, techs, state.ruleset):

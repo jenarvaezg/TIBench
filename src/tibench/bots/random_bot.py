@@ -304,7 +304,7 @@ class RandomBot:
                 for utype, cnt in fl.units.items():
                     if utype not in NON_FIGHTER_SHIPS or cnt <= 0 or nf_room <= 0:
                         continue
-                    spec = get_unit_spec(utype, pid, techs)
+                    spec = get_unit_spec(utype, pid, techs, ruleset=state.ruleset)
                     ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
                     if ok:
                         take = min(cnt, nf_room)
@@ -370,9 +370,10 @@ class RandomBot:
             return None
         sys = state.systems[system_id]
         planet = sys.get_planet(planet_id)
-        if planet is None:
+        is_supernova_prod = planet is None and planet_id == system_id and "magmus_reactor" in techs
+        if planet is None and not is_supernova_prod:
             return None
-        prod_cap = planet.resources + space_dock_production_bonus(techs)
+        prod_cap = 5 if is_supernova_prod else (planet.resources + space_dock_production_bonus(techs))
         existing_fl = sys.space_units.get(pid)
         existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
@@ -386,9 +387,14 @@ class RandomBot:
         options = (
             [UnitType.INFANTRY]
             if is_blockaded
-            else [UnitType.INFANTRY, UnitType.FIGHTER, UnitType.DESTROYER, UnitType.CRUISER, UnitType.CARRIER, UnitType.DREADNOUGHT]
-            + ([UnitType.WAR_SUN] if can_produce_war_sun(pid, techs, state.ruleset) else [])
+            else (
+                ([] if is_supernova_prod else [UnitType.INFANTRY])
+                + [UnitType.FIGHTER, UnitType.DESTROYER, UnitType.CRUISER, UnitType.CARRIER, UnitType.DREADNOUGHT]
+                + ([UnitType.WAR_SUN] if can_produce_war_sun(pid, techs, state.ruleset) else [])
+            )
         )
+        if is_blockaded and is_supernova_prod:
+            return None
         self._rng.shuffle(options)
         for u in options:
             spec = get_unit_spec(u, pid, techs, ruleset=state.ruleset)

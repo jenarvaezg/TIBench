@@ -95,6 +95,7 @@ from tibench.engine.models import (
     VoteAgendaAction,
     compute_event_chain_hash,
     strip_lite2_tactical_fields,
+    strip_lite3_tactical_fields,
 )
 from tibench.engine.objectives import (
     available_tech_specialties,
@@ -105,6 +106,7 @@ from tibench.engine.objectives import (
     select_planets_for_spend,
     tech_research_payment,
     tech_specialty_planets_to_exhaust,
+    tg_spend_value,
     validate_spend,
 )
 from tibench.engine.player_view import build_player_view
@@ -352,12 +354,27 @@ class GameEngine:
                 payload=payload,
                 state_hash="",
             )
-        if (
-            event_type == "TACTICAL_STATE_UPDATED"
-            and self.state.ruleset == "lite-1"
-            and isinstance(payload.get("tactical"), dict)
-        ):
-            payload = {**payload, "tactical": strip_lite2_tactical_fields(payload["tactical"])}
+        if event_type == "TACTICAL_STATE_UPDATED" and isinstance(payload.get("tactical"), dict):
+            tac_d = payload["tactical"]
+            if self.state.ruleset == "lite-1":
+                payload = {**payload, "tactical": strip_lite2_tactical_fields(tac_d)}
+            elif self.state.ruleset == "lite-2":
+                payload = {**payload, "tactical": strip_lite3_tactical_fields(tac_d)}
+            elif (
+                isinstance(tac_d.get("combat"), dict)
+                and self.state.tactical is not None
+                and self.state.tactical.combat is not None
+                and self.state.tactical.combat.destroyed_ship_types
+            ):
+                # Preserve destroyed ship types accumulated by UNITS_DESTROYED against stale TacticalContext copies
+                merged = sorted(
+                    {str(u) for u in (tac_d["combat"].get("destroyed_ship_types") or [])}
+                    | {u.value for u in self.state.tactical.combat.destroyed_ship_types}
+                )
+                if merged != list(tac_d["combat"].get("destroyed_ship_types") or []):
+                    new_tac = dict(tac_d)
+                    new_tac["combat"] = {**tac_d["combat"], "destroyed_ship_types": merged}
+                    payload = {**payload, "tactical": new_tac}
         draft = EventEnvelope(
             seq=seq,
             match_id=self.state.match_id,
@@ -2117,6 +2134,12 @@ class GameEngine:
         if wtype == TimingWindow.AFTER_PLANET_CLAIMED.value:
             if self.state.tactical is not None and not self.state.reactive_stack:
                 self._advance_tactical()
+            elif (
+                self.state.phase == Phase.AGENDA
+                and self.state.current_agenda_id is None
+                and not self.state.reactive_stack
+            ):
+                self._reveal_next_agenda()
             return
 
         if wtype == TimingWindow.END_OF_STRATEGY_PHASE.value:
@@ -2144,6 +2167,24 @@ class GameEngine:
             return
 
         if wtype == TimingWindow.AFTER_TECH_RESEARCHED.value:
+            # Prune any stacked Research Agreement windows if the holder already spent/lost the note
+            ra_note = f"{FactionId.JOL_NAR.value}:{PromissoryNoteType.RESEARCH_AGREEMENT.value}"
+            while (
+                self.state.reactive_stack
+                and self.state.reactive_stack[-1].window_type == TimingWindow.AFTER_TECH_RESEARCHED.value
+                and self.state.reactive_stack[-1].queue
+            ):
+                next_holder = FactionId(self.state.reactive_stack[-1].queue[0]["player_id"])
+                if ra_note not in self.state.players[next_holder].promissory_notes_held:
+                    self._emit("REACTIVE_WINDOW_POPPED", None, {})
+                else:
+                    break
+            if (
+                self.state.phase == Phase.AGENDA
+                and self.state.current_agenda_id is None
+                and not self.state.reactive_stack
+            ):
+                self._reveal_next_agenda()
             return
 
     def _after_card_cancelled(self, resume_tag: str) -> None:
@@ -2641,7 +2682,7 @@ class GameEngine:
             can_second = (
                 pl.has_unexhausted_strategy_card()
                 or (pl.tactic_tokens > 0 and has_unact)
-                or self._has_playable_component_action(faction)
+                or self._has_playable_component_action(faction, actions_taken_override=1)
             )
             if can_second:
                 self._emit("ACTION_COUNT_UPDATED", faction, {"faction": faction.value, "actions_taken": 1})
@@ -2759,8 +2800,9 @@ class GameEngine:
             },
         )
 
-    def _has_playable_component_action(self, faction: FactionId) -> bool:
+    def _has_playable_component_action(self, faction: FactionId, actions_taken_override: int | None = None) -> bool:
         pl = self.state.players[faction]
+        actions_taken = pl.actions_taken_this_turn if actions_taken_override is None else actions_taken_override
         if faction == FactionId.SOL and pl.strategy_tokens >= 1 and controlled_planets(self.state, faction):
             return True
         if faction == FactionId.MUAAT and pl.strategy_tokens >= 1:
@@ -2781,7 +2823,7 @@ class GameEngine:
         if (
             "transit_diodes" in pl.technologies
             and "transit_diodes" not in pl.exhausted_technologies
-            and pl.actions_taken_this_turn == 0
+            and actions_taken == 0
             and len(controlled_planets(self.state, faction)) >= 2
             and any(p.unit_count(UnitType.INFANTRY) > 0 for p in controlled_planets(self.state, faction))
         ):
@@ -3045,7 +3087,20 @@ class GameEngine:
                         reachable_f, rifts_f = can_ship_reach(
                             st, player_id, mv.from_system, target_system, spec.move, bonus=move_bonus_all
                         )
-                        if not reachable_f:
+                        if not reachable_f and "gravity_drive" in techs and not gravity_drive_used:
+                            reachable_gd, rifts_gd = can_ship_reach(
+                                st, player_id, mv.from_system, target_system, spec.move, bonus=move_bonus_all + 1
+                            )
+                            if reachable_gd:
+                                gravity_drive_used = True
+                                # Gravity Drive applies to 1 fighter; any remaining fighters must be carried
+                                if rifts_gd > 0:
+                                    rift_checks.append((utype, rifts_gd, len(serialized_moves)))
+                                if cnt > 1:
+                                    mv_carried += cnt - 1
+                            else:
+                                mv_carried += cnt
+                        elif not reachable_f:
                             mv_carried += cnt
                         elif rifts_f > 0:
                             for _ in range(cnt):
@@ -3154,6 +3209,9 @@ class GameEngine:
             cap_total = sum(get_unit_spec(u, player_id, techs, ruleset=self.state.ruleset).capacity * c for u, c in units.items() if u in NON_FIGHTER_SHIPS)
             cap_lost = sum(get_unit_spec(u, player_id, techs, ruleset=self.state.ruleset).capacity for u in lost_by_group[group])
             fighters = units.get(UnitType.FIGHTER, 0)
+            if "fighter_ii" in techs:
+                # Fighter II ships that rolled for Gravity Rift move independently and are not transported cargo
+                fighters = 0
             infantry = units.get(UnitType.INFANTRY, 0) + sum(mv.get("pickup_infantry", {}).values())
             excess = fighters + infantry - (cap_total - cap_lost)
             for cargo_type, cargo_cnt in ((UnitType.FIGHTER, fighters), (UnitType.INFANTRY, infantry)):
@@ -3733,7 +3791,6 @@ class GameEngine:
                                 if dmg_rm:
                                     payload_ac["damaged_destroyed"] = dmg_rm
                                 self._emit("UNITS_DESTROYED", victim, payload_ac)
-                                self._enforce_capacity(cb.system_id, victim)
                         self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                         att_alive_ac = self.state.systems[cb.system_id].has_ships(cb.attacker)
                         def_alive_ac = self.state.systems[cb.system_id].has_ships(cb.defender)
@@ -4853,7 +4910,24 @@ class GameEngine:
         existing_fl = sys.space_units.get(faction)
         existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
         existing_nf += sum(c for u, c in arriving.items() if u in NON_FIGHTER_SHIPS)
-        if new_nf_ships > 0 and existing_nf + new_nf_ships > self._fleet_supply_limit(faction):
+        existing_excess_f = 0
+        if "fighter_ii" in techs:
+            # Unsupported Fighter IIs already in space count against Fleet Pool (taking into account new ship capacity)
+            ex_units: dict[UnitType, int] = dict(existing_fl.units) if existing_fl else {}
+            for u, c in arriving.items():
+                ex_units[u] = ex_units.get(u, 0) + c
+            for u, c in total_units_all.items():
+                if u in SHIP_TYPES:
+                    ex_units[u] = ex_units.get(u, 0) + c
+            cap_after = sum(
+                get_unit_spec(u, faction, techs, ruleset=self.state.ruleset).capacity * c
+                for u, c in ex_units.items()
+                if u in SHIP_TYPES and c > 0
+            )
+            dock_sup = sum(3 for p in sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0)
+            cap_for_f = max(0, cap_after - ex_units.get(UnitType.INFANTRY, 0))
+            existing_excess_f = max(0, ex_units.get(UnitType.FIGHTER, 0) - dock_sup - cap_for_f)
+        if new_nf_ships > 0 and existing_nf + new_nf_ships + existing_excess_f > self._fleet_supply_limit(faction):
             return False, (
                 "EXCEEDS_FLEET_SUPPLY",
                 f"Producing {new_nf_ships} non-fighter ships exceeds fleet supply {self._fleet_supply_limit(faction)}.",
@@ -5861,7 +5935,7 @@ class GameEngine:
             if not has_bomb:
                 continue
             for p in s.planets:
-                if p.unit_count(UnitType.INFANTRY) > 0:
+                if p.owner != faction and p.unit_count(UnitType.INFANTRY) > 0:
                     cands.append(p.planet_id)
         return cands
 
@@ -6637,11 +6711,13 @@ class GameEngine:
                 sys, pl_obj = found
                 inf = pl_obj.unit_count(UnitType.INFANTRY)
                 if inf > 0 and pl_obj.owner is not None:
+                    rm_cm = math.ceil(inf / 2)
                     self._emit(
                         "UNITS_DESTROYED",
                         pl_obj.owner,
-                        {"faction": pl_obj.owner.value, "system_id": sys.system_id, "planet_id": pl_obj.planet_id, "units": {UnitType.INFANTRY.value: math.ceil(inf / 2)}},
+                        {"faction": pl_obj.owner.value, "system_id": sys.system_id, "planet_id": pl_obj.planet_id, "units": {UnitType.INFANTRY.value: rm_cm}},
                     )
+                    self._maybe_roll_infantry_respawn(pl_obj.owner, rm_cm)
                 if pl_obj.owner is not None:
                     self._emit("TRADE_GOODS_CHANGED", pl_obj.owner, {"faction": pl_obj.owner.value, "delta": 4})
 
@@ -6682,6 +6758,7 @@ class GameEngine:
                             "units": {UnitType.INFANTRY.value: inf},
                         },
                     )
+                    self._maybe_roll_infantry_respawn(pl_obj.owner, inf)
                     self._emit("TRADE_GOODS_CHANGED", pl_obj.owner, {"faction": pl_obj.owner.value, "delta": inf})
 
         elif aid == "public_execution":
@@ -6717,6 +6794,7 @@ class GameEngine:
                                     )
                                     total_killed += rm
                     if total_killed > 0:
+                        self._maybe_roll_infantry_respawn(fid, total_killed)
                         self._emit("TRADE_GOODS_CHANGED", fid, {"faction": fid.value, "delta": total_killed})
             else:
                 for fid in self._factions_by_seat():
@@ -6974,20 +7052,29 @@ class GameEngine:
         # Jol-Nar Research Agreement: non-faction tech researched by Jol-Nar may be copied by holder
         if faction == FactionId.JOL_NAR and TECHNOLOGIES[tech_id].faction is None:
             ra_note = f"{FactionId.JOL_NAR.value}:{PromissoryNoteType.RESEARCH_AGREEMENT.value}"
-            ra_holder = next(
-                (
-                    f
-                    for f in self._clockwise_from(self._factions_by_seat(), faction)[1:]
-                    if ra_note in self.state.players[f].promissory_notes_held
-                    and tech_id not in self.state.players[f].technologies
-                ),
-                None,
-            )
+            ra_holder = None
+            ra_granted_tid = tech_id
+            for f in self._clockwise_from(self._factions_by_seat(), faction)[1:]:
+                if ra_note not in self.state.players[f].promissory_notes_held:
+                    continue
+                # Map generic unit upgrade to the holder's faction replacement if one exists (LRR 90)
+                resolved_tid = next(
+                    (
+                        ftid
+                        for ftid, ftdef in TECHNOLOGIES.items()
+                        if ftdef.faction == f and ftdef.replaces_tech == tech_id
+                    ),
+                    tech_id,
+                )
+                if resolved_tid not in self.state.players[f].technologies:
+                    ra_holder = f
+                    ra_granted_tid = resolved_tid
+                break
             if ra_holder is not None:
                 self._push_reactive_window(
                     TimingWindow.AFTER_TECH_RESEARCHED.value,
                     [{"player_id": ra_holder.value, "options": ["research_agreement"]}],
-                    {"tech_id": tech_id, "issuer": FactionId.JOL_NAR.value},
+                    {"tech_id": ra_granted_tid, "issuer": FactionId.JOL_NAR.value},
                 )
 
     def _total_secrets_count(self, faction: FactionId) -> int:
@@ -7166,11 +7253,13 @@ class GameEngine:
                 planet = self.state.find_planet(pid)[1]  # type: ignore[index]
                 return planet.resources if kind == "resources" else planet.influence
 
+            tg_val = tg_spend_value(self.state, faction)
             planet_total = sum(_val(pid) for pid in sp)
-            if stg > max(0, cost - planet_total):
-                return f"Overpayment: at most {max(0, cost - planet_total)} trade goods are needed with those planets."
+            max_tg = math.ceil(max(0, cost - planet_total) / tg_val)
+            if stg > max_tg:
+                return f"Overpayment: at most {max_tg} trade goods are needed with those planets."
             for pid in sp:
-                if planet_total - _val(pid) + stg >= cost:
+                if planet_total - _val(pid) + stg * tg_val >= cost:
                     return f"Overpayment: planet '{pid}' is not needed to pay {cost} {kind}."
             return None
         if obj.spend_trade_goods > 0:

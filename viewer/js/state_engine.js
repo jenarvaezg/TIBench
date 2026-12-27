@@ -336,7 +336,7 @@ export function applyEvent(state, ev) {
         // otherwise an undamaged survivor would be drawn as damaged (events.py UNITS_DESTROYED).
         const dmgRm = p.damaged_destroyed || {};
         const shipTypes = new Set(["war_sun", "flagship", "dreadnought", "carrier", "cruiser", "destroyer", "fighter"]);
-        for (const [u, cnt] of Object.entries(p.units || {}).sort(([a], [b]) => a.localeCompare(b))) {
+        for (const [u, cnt] of Object.entries(p.units || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
           fl.units[u] = Math.max(0, (fl.units[u] || 0) - cnt);
           if (Object.hasOwn(dmgRm, u) && Object.hasOwn(fl.damaged, u)) {
             fl.damaged[u] = Math.max(0, fl.damaged[u] - Number(dmgRm[u]));
@@ -879,6 +879,14 @@ export function formatEventText(ev) {
     case "AFB_RESOLVED": return `✦ Anti-Fighter Barrage: Atq ${p.attacker_hits} | Def ${p.defender_hits}`;
     case "AMBUSH_RESOLVED": return `✦ Mentak Ambush en ${p.system_id}: ${p.hits || 0} impacto(s) contra ${p.target || "?"}`;
     case "TECH_RESEARCHED": return `🔬 ${actor} investiga: ${p.tech_id}`;
+    case "TECH_EXHAUSTED": return `🔬 ${actor} agota tecnología: ${p.tech_id}`;
+    case "TECHS_READIED": return p.all_players ? "🔬 Todas las tecnologías listas" : `🔬 ${actor} prepara tecnologías`;
+    case "SHIPS_PLACED": return `${actor} coloca naves en [${p.system_id}]: ${Object.entries(p.units || {}).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}`).join(", ")}`;
+    case "INFANTRY_MOVED": return `${actor} reubica infantería (Transit Diodes)`;
+    case "INFANTRY_RESPAWN_ROLLED": return `${actor} tira regeneración de infantería (${p.successes || 0} éxitos)`;
+    case "INFANTRY_RESPAWNED": return `${actor} regenera ${p.count || 0}×INF en ${p.planet_id || "casa"}`;
+    case "STRATEGY_CARDS_SWAPPED": return `🔄 ${(p.faction_a || "").toUpperCase()} (${p.card_a}) ⇄ ${(p.faction_b || "").toUpperCase()} (${p.card_b})`;
+    case "PROMISSORY_NOTE_PLAYED_FACEUP": return `📜 ${actor} coloca boca arriba ${p.note}`;
     case "ACTION_CARD_PLAYED": return `🃏 ${actor} juega Carta de Acción: ${p.card_id}`;
     case "ACTION_CARD_CANCELLED": return `⚡ SABOTAGE cancela ${p.cancelled_card || p.card_id || ""}`;
     case "OBJECTIVE_REVEALED": return `★ Nuevo Objetivo Público (${p.stage}): ${p.objective_id}`;

@@ -16,9 +16,11 @@ from tibench.engine.objectives import (
     available_tech_specialties,
     can_score_objective,
     controlled_planets,
+    ignore_war_sun_prereqs,
     ready_resources,
     select_planets_for_spend,
     tech_research_payment,
+    tg_spend_value,
 )
 from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
@@ -339,7 +341,16 @@ def compute_production_domain(
         docks.append({"planet_id": system_id, "production_limit": 5})
     existing_fl = sys.space_units.get(faction)
     existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
-    fleet_room = max(0, _fleet_supply_limit(state, faction) - existing_nf)
+    existing_excess_f = 0
+    if existing_fl is not None and "fighter_ii" in techs:
+        cap_here = sum(
+            get_unit_spec(u, faction, techs, ruleset=state.ruleset).capacity * c
+            for u, c in existing_fl.units.items()
+            if u in SHIP_TYPES and c > 0
+        )
+        dock_here = sum(3 for p in sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0)
+        existing_excess_f = max(0, existing_fl.count(UnitType.FIGHTER) - dock_here - max(0, cap_here - existing_fl.count(UnitType.INFANTRY)))
+    fleet_room = max(0, _fleet_supply_limit(state, faction) - existing_nf - existing_excess_f)
     # LRR 14: a blockaded Space Dock (enemy ships in its system, none of yours) cannot produce ships.
     blockaded = any(f != faction and fl.total_ships() > 0 for f, fl in sys.space_units.items())
 
@@ -354,7 +365,7 @@ def compute_production_domain(
         else:
             remaining_plastic[utype.value] = max(0, spec.plastic_limit - count_player_plastic(state, faction, utype))
 
-    tg_val = 2 if "mirror_computing" in techs else 1
+    tg_val = tg_spend_value(state, faction)
     return {
         "system_id": system_id,
         "space_docks": docks,
@@ -496,32 +507,53 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         if pid == FactionId.SOL and pl.strategy_tokens >= 1 and mine:
             comp_actions.append("orbital_drop")
         if pid == FactionId.MUAAT and pl.strategy_tokens >= 1:
-            if any(
-                fl.count(UnitType.WAR_SUN) > 0
-                for s in state.systems.values()
-                for f_s, fl in s.space_units.items()
-                if f_s == pid
-            ):
+            star_forge_systems = [
+                sid
+                for sid, s in sorted(state.systems.items())
+                if (fl := s.space_units.get(pid)) is not None and fl.count(UnitType.WAR_SUN) > 0
+            ]
+            if star_forge_systems:
                 comp_actions.append("star_forge")
-            if any(
-                fl.count(UnitType.FLAGSHIP) > 0
-                for s in state.systems.values()
-                for f_s, fl in s.space_units.items()
-                if f_s == pid
-            ):
+            cruiser_limit = get_unit_spec(UnitType.CRUISER, pid, set(pl.technologies), ruleset=state.ruleset).plastic_limit or 8
+            inferno_systems = [
+                sid
+                for sid, s in sorted(state.systems.items())
+                if (fl := s.space_units.get(pid)) is not None
+                and fl.count(UnitType.FLAGSHIP) > 0
+                and fl.total_non_fighter_ships() < _fleet_supply_limit(state, pid)
+            ]
+            if inferno_systems and count_player_plastic(state, pid, UnitType.CRUISER) < cruiser_limit:
                 comp_actions.append("the_inferno")
+        else:
+            star_forge_systems = []
+            inferno_systems = []
         owned_techs = set(pl.technologies)
         exhausted_techs = set(pl.exhausted_technologies)
+        x89_targets: list[str] = []
         if "x89_bacterial_weapon" in owned_techs and "x89_bacterial_weapon" not in exhausted_techs:
-            if any(
-                s.has_ships(pid)
-                and any(p.owner not in (None, pid) and p.unit_count(UnitType.INFANTRY) > 0 for p in s.planets)
-                for s in state.systems.values()
-            ):
+            for _sid_x, s_x in sorted(state.systems.items()):
+                fl_x = s_x.space_units.get(pid)
+                if fl_x is None:
+                    continue
+                has_bomb_x = any(
+                    cnt > 0 and get_unit_spec(u, pid, owned_techs, ruleset=state.ruleset).bombardment_value is not None
+                    for u, cnt in fl_x.units.items()
+                )
+                if not has_bomb_x:
+                    continue
+                for p_x in s_x.planets:
+                    if p_x.owner != pid and p_x.unit_count(UnitType.INFANTRY) > 0:
+                        x89_targets.append(p_x.planet_id)
+            if x89_targets:
                 comp_actions.append("x89_bacterial_weapon")
-        if "transit_diodes" in owned_techs and "transit_diodes" not in exhausted_techs:
-            if len(mine) >= 2 and any(p.unit_count(UnitType.INFANTRY) > 0 for p in mine):
-                comp_actions.append("transit_diodes")
+        if (
+            "transit_diodes" in owned_techs
+            and "transit_diodes" not in exhausted_techs
+            and pl.actions_taken_this_turn == 0
+            and len(mine) >= 2
+            and any(p.unit_count(UnitType.INFANTRY) > 0 for p in mine)
+        ):
+            comp_actions.append("transit_diodes")
         if (
             "production_biomes" in owned_techs
             and "production_biomes" not in exhausted_techs
@@ -547,9 +579,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                     comp_actions.append("fires_of_the_gashlai")
         specs = available_tech_specialties(state, pid)
         rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
-        ignore_ws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
-            "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies for p in state.players.values()
-        )
+        ignore_ws = ignore_war_sun_prereqs(state)
         elig_techs = [
             tid
             for tid in rs_techs
@@ -667,6 +697,21 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         comp_targets: dict[str, Any] = {}
         if "orbital_drop" in comp_actions:
             comp_targets["orbital_drop"] = {"your_planets": mine_planets}
+        if "star_forge" in comp_actions:
+            comp_targets["star_forge"] = {"war_sun_systems": star_forge_systems, "choices": ["fighters", "destroyer"]}
+        if "the_inferno" in comp_actions:
+            comp_targets["the_inferno"] = {"flagship_systems": inferno_systems}
+        if "x89_bacterial_weapon" in comp_actions:
+            comp_targets["x89_bacterial_weapon"] = {"valid_planets": x89_targets}
+        if "transit_diodes" in comp_actions:
+            comp_targets["transit_diodes"] = {
+                "planets_with_infantry": {p.planet_id: p.unit_count(UnitType.INFANTRY) for p in mine if p.unit_count(UnitType.INFANTRY) > 0},
+                "your_planets": mine_planets,
+            }
+        if "production_biomes" in comp_actions:
+            comp_targets["production_biomes"] = {"other_factions": sorted(f.value for f in state.players if f != pid)}
+        if "lazax_gate_folding" in comp_actions:
+            comp_targets["lazax_gate_folding"] = {"planet_id": "mecatol_rex"}
         if "unexpected_action" in comp_actions:
             comp_targets["unexpected_action"] = {
                 "systems_with_your_tokens": sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
@@ -703,7 +748,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
 
         domain: dict[str, Any] = {
             "kind": kind,
-            "can_pass": not unex,
+            "can_pass": (not unex) or (pl.actions_taken_this_turn >= 1),
             "unexhausted_strategy_cards": unex,
             "eligible_techs": elig_techs,
             "tactic_tokens": pl.tactic_tokens,
@@ -717,6 +762,8 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             domain["strategy_card_targets"] = sc_targets
         if comp_targets:
             domain["component_targets"] = comp_targets
+        if pl.actions_taken_this_turn >= 1:
+            domain["fleet_logistics_second_action"] = True
         return domain
 
     if kind == "move_ships":
@@ -788,9 +835,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             specs = available_tech_specialties(state, pid)
             sec_cost = 0 if pid == FactionId.JOL_NAR else 4
             rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
-            ignore_ws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
-                "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies for p in state.players.values()
-            )
+            ignore_ws = ignore_war_sun_prereqs(state)
             # Eligible AND payable (specialty planets exhausted for prerequisites cannot also pay the cost).
             extra["eligible_techs"] = [
                 tid

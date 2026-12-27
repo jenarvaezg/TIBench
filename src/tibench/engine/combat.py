@@ -180,12 +180,12 @@ def roll_space_combat_side(
             r = rng.randint(1, 10)
             hit = (r + unit_mod) >= spec.combat
             rerolled = False
-            if not hit and (barony_reroll or war_funding_self):
+            if war_funding_opponent:
+                # Opponent played War Funding (Codex Omega): reroll all of this side's dice
                 r = rng.randint(1, 10)
                 hit = (r + unit_mod) >= spec.combat
                 rerolled = True
-            elif hit and war_funding_opponent:
-                # Opponent played War Funding -> rerolls all of this side's dice (when it hurts them, i.e. hits)
+            if not hit and (barony_reroll or war_funding_self):
                 r = rng.randint(1, 10)
                 hit = (r + unit_mod) >= spec.combat
                 rerolled = True

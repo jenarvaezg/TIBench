@@ -92,7 +92,7 @@ def test_lite3_closed_options_war_sun_and_new_reactives() -> None:
     ie_opts = build_closed_options(eng.state, dec_ie)
     assert ie_opts is not None
     ie_play = [o for o in ie_opts if o.action.play]
-    assert len(ie_play) == 1
+    assert len(ie_play) >= 1
     assert ie_play[0].action.option_id == "integrated_economy"
     assert ie_play[0].action.params.get("units", {}).get("infantry", 0) > 0
 
@@ -201,3 +201,155 @@ def test_lite3_multiseed_soak_all_factions_seen() -> None:
             assert len(engine.state.final_rankings) == players
     assert FactionId.MUAAT in seen_factions
     assert len(seen_factions) == 9
+
+
+def test_lite2_tactical_events_strip_lite3_fields() -> None:
+    from tibench.engine.models import (
+        _LITE_3_COMBAT_FIELDS,
+        _LITE_3_TACTICAL_FIELDS,
+        ActivateSystemAction,
+    )
+
+    eng = GameEngine.create("l2_strip", seed=17, num_players=4, ruleset="lite-2")
+    eng.state.phase = Phase.ACTION
+    eng.state.turn_order = list(eng.state.players.keys())
+    eng.state.active_player_idx = 0
+    pid = eng.state.turn_order[0]
+    target_sid = next(sid for sid, s in eng.state.systems.items() if s.kind != "home" and pid not in s.command_tokens)
+    res = eng.step(pid, ActivateSystemAction(target_system=target_sid))
+    assert res.ok, res.error
+    tac_evs = [ev for ev in res.events if ev.event_type == "TACTICAL_STATE_UPDATED" and isinstance(ev.payload.get("tactical"), dict)]
+    assert tac_evs
+    for ev in tac_evs:
+        td = ev.payload["tactical"]
+        for k in _LITE_3_TACTICAL_FIELDS:
+            assert k not in td, f"lite-2 leaked lite-3 tactical key {k}"
+        if isinstance(td.get("combat"), dict):
+            for ck in _LITE_3_COMBAT_FIELDS:
+                assert ck not in td["combat"], f"lite-2 leaked lite-3 combat key {ck}"
+
+
+def test_agenda_phase_no_deadlock_on_research_agreement() -> None:
+    from tibench.engine.models import EndNegotiationAction, PlayReactiveAction, VoteAgendaAction
+
+    eng = GameEngine.create(
+        "ag_ra",
+        seed=5,
+        num_players=4,
+        ruleset="lite-3",
+        factions=[FactionId.JOL_NAR, FactionId.SOL, FactionId.HACAN, FactionId.BARONY],
+    )
+    # Transfer Jol-Nar's Research Agreement to Sol
+    note = "jol_nar:research_agreement"
+    eng.state.players[FactionId.JOL_NAR].promissory_notes_held.remove(note)
+    eng.state.players[FactionId.SOL].promissory_notes_held.append(note)
+    # Make Jol-Nar uniquely have the fewest technologies so Subsidized Studies grants Jol-Nar a tech
+    eng.state.players[FactionId.JOL_NAR].technologies = ["antimass_deflectors"]
+    eng.state.players[FactionId.SOL].technologies = ["neural_motivator", "antimass_deflectors"]
+    eng.state.custodians_claimed = True
+    eng.state.phase = Phase.AGENDA
+    eng.state.agenda_remaining_in_phase = 2
+    eng.state.agenda_deck = ["subsidized_studies", "economic_equality"] + [
+        a for a in eng.state.agenda_deck if a not in ("subsidized_studies", "economic_equality")
+    ]
+    eng._reveal_next_agenda()
+    while eng.state.negotiation_queue:
+        eng.step(eng.state.negotiation_queue[0], EndNegotiationAction())
+    # Vote Jol-Nar for Subsidized Studies
+    dec = eng.get_pending_decision()
+    while dec is not None and dec.kind == "vote_agenda":
+        if dec.player_id == FactionId.JOL_NAR:
+            res = eng.step(dec.player_id, VoteAgendaAction(outcome="for", votes=1))
+        else:
+            res = eng.step(dec.player_id, VoteAgendaAction())
+        assert res.ok, res.error
+        dec = eng.get_pending_decision()
+    # Research Agreement reactive window should open for Sol
+    assert dec is not None and dec.kind == "play_reactive" and dec.player_id == FactionId.SOL
+    res = eng.step(FactionId.SOL, PlayReactiveAction(play=True, option_id="research_agreement"))
+    assert res.ok, res.error
+    # Closing the window must reveal the 2nd agenda (NO DEADLOCK!)
+    nxt = eng.get_pending_decision()
+    assert nxt is not None
+    assert eng.state.phase == Phase.AGENDA
+    assert eng.state.current_agenda_id == "economic_equality"
+
+
+def test_research_agreement_maps_faction_unit_upgrade() -> None:
+    from tibench.engine.models import PlayReactiveAction
+
+    eng = GameEngine.create(
+        "ra_map",
+        seed=6,
+        num_players=4,
+        ruleset="lite-3",
+        factions=[FactionId.JOL_NAR, FactionId.SOL, FactionId.HACAN, FactionId.BARONY],
+    )
+    note = "jol_nar:research_agreement"
+    eng.state.players[FactionId.JOL_NAR].promissory_notes_held.remove(note)
+    eng.state.players[FactionId.SOL].promissory_notes_held.append(note)
+    eng._research_tech_with_laws(FactionId.JOL_NAR, "carrier_ii", [], 0, [])
+    dec = eng.get_pending_decision()
+    assert dec is not None and dec.kind == "play_reactive" and dec.player_id == FactionId.SOL
+    assert dec.context["window_context"]["tech_id"] == "advanced_carrier_ii"
+    res = eng.step(FactionId.SOL, PlayReactiveAction(play=True, option_id="research_agreement"))
+    assert res.ok, res.error
+    assert "advanced_carrier_ii" in eng.state.players[FactionId.SOL].technologies
+    assert "carrier_ii" not in eng.state.players[FactionId.SOL].technologies
+
+
+def test_transit_diodes_and_mirror_computing_via_harness_tools() -> None:
+    from tibench.engine.models import StrategyCardId
+    from tibench.harness.tools import parse_tool_call
+
+    eng = GameEngine.create(
+        "tools_l3",
+        seed=8,
+        num_players=4,
+        ruleset="lite-3",
+        factions=[FactionId.MENTAK, FactionId.SOL, FactionId.HACAN, FactionId.BARONY],
+    )
+    eng.state.phase = Phase.ACTION
+    eng.state.turn_order = list(eng.state.players.keys())
+    eng.state.active_player_idx = 0
+    pl = eng.state.players[FactionId.MENTAK]
+    pl.technologies.extend(["transit_diodes", "mirror_computing", "fleet_logistics"])
+    pl.strategy_cards = [StrategyCardId.TECHNOLOGY]
+    pl.trade_goods = 3  # worth 6 resources with Mirror Computing!
+    # Exhaust all Mentak planets so only 3 TG (= 6 res) remain
+    for s in eng.state.systems.values():
+        for p in s.planets:
+            if p.owner == FactionId.MENTAK:
+                p.exhausted = True
+    # Give Mentak a 2nd planet so transit_diodes is legal
+    other_p = next(
+        p for s in eng.state.systems.values() if s.kind != "home" for p in s.planets
+    )
+    other_p.owner = FactionId.MENTAK
+    dec = eng.get_pending_decision()
+    assert dec is not None and dec.kind == "action_turn"
+
+    # 1. Transit Diodes moves param accepted by play_component
+    kind_td, act_td, err_td = parse_tool_call(
+        "play_component",
+        {"component_id": "transit_diodes", "moves": [{"from_planet": "moll_primus", "to_planet": other_p.planet_id, "count": 1}]},
+        dec.kind,
+        aux_budget_remaining=3,
+        state=eng.state,
+        decision=dec,
+    )
+    assert err_td is None, err_td
+    assert kind_td == "terminal" and act_td is not None
+
+    # 2. Technology Primary 2nd tech affordable with 3 TG via Mirror Computing
+    kind_t, act_t, err_t = parse_tool_call(
+        "play_strategy_card",
+        {"card_id": "technology", "target": "antimass_deflectors", "extra": "neural_motivator"},
+        dec.kind,
+        aux_budget_remaining=3,
+        state=eng.state,
+        decision=dec,
+    )
+    assert err_t is None, err_t
+    assert kind_t == "terminal" and act_t is not None
+

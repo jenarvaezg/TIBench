@@ -344,6 +344,19 @@ def strip_lite2_tactical_fields(tactical_dict: dict[str, Any]) -> dict[str, Any]
     return cleaned
 
 
+def strip_lite3_tactical_fields(tactical_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a serialized TacticalContext without lite-3+ fields for lite-2 parity."""
+    cleaned = dict(tactical_dict)
+    for k in _LITE_3_TACTICAL_FIELDS:
+        cleaned.pop(k, None)
+    if isinstance(cleaned.get("combat"), dict):
+        c_dict = dict(cleaned["combat"])
+        for ck in _LITE_3_COMBAT_FIELDS:
+            c_dict.pop(ck, None)
+        cleaned["combat"] = c_dict
+    return cleaned
+
+
 class PendingDecision(BaseModel):
     decision_id: str
     kind: Literal[

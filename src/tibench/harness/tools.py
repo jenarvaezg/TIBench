@@ -40,6 +40,7 @@ from tibench.engine.objectives import (
     ready_influence,
     ready_resources,
     select_planets_for_spend,
+    tg_spend_value,
 )
 from tibench.harness.options import ClosedOption, peace_accords_candidates
 from tibench.rules.rulesets import get_ruleset
@@ -197,19 +198,26 @@ class PlayStrategyCardArgs(BaseModel):
 
 class PlayComponentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    component_id: str = Field(description="orbital_drop or a COMPONENT action card id in your hand. Omit unused fields.")
+    component_id: str = Field(
+        description="Component action id (e.g. orbital_drop, star_forge, transit_diodes, x89_bacterial_weapon, action card, or promissory note). Omit unused fields."
+    )
     target: str | None = Field(
         None,
         description=(
-            "orbital_drop=your planet_id (NOT system_id); focused_research=eligible tech_id; "
-            "unexpected_action/uprising/signal_jamming/lucky_shot=system_id; repeal_law=active law agenda_id."
+            "orbital_drop/x89_bacterial_weapon=planet_id; focused_research=eligible tech_id; "
+            "unexpected_action/uprising/signal_jamming/lucky_shot/star_forge=system_id; repeal_law=active law agenda_id."
         ),
     )
     target_faction: FactionId | None = Field(
-        None, description="signal_jamming or lucky_shot ONLY: rival faction_id (omit for all other components)."
+        None, description="signal_jamming, lucky_shot, or production_biomes ONLY: rival faction_id."
     )
     unit_type: str | None = Field(
-        None, description="lucky_shot ONLY: target ship type ('dreadnought', 'cruiser', or 'destroyer')."
+        None,
+        description="lucky_shot ('dreadnought'|'cruiser'|'destroyer') or star_forge ('fighters'|'destroyer').",
+    )
+    moves: list[dict[str, Any]] | None = Field(
+        None,
+        description="transit_diodes ONLY: list of {from_planet, to_planet, count} moving up to 4 infantry.",
     )
 
 
@@ -486,7 +494,7 @@ def _validate_strategy_args(
                     f"Second tech '{args.extra}' is invalid.",
                     f"Omit `extra` or pick another tech_id from: {_short_list(elig)}",
                 )
-            if ready_resources(state, pid) + state.players[pid].trade_goods < 6:
+            if ready_resources(state, pid) + state.players[pid].trade_goods * tg_spend_value(state, pid) < 6:
                 return _arg_error("Second tech costs 6 resources; you cannot afford it.", "Omit `extra`.")
     elif c == StrategyCardId.POLITICS:
         valid = sorted(f.value for f in state.players if f != state.speaker)
@@ -565,7 +573,7 @@ def _validate_strategy_args(
         on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
         room = max(0, 16 - (pl_l.tactic_tokens + pl_l.fleet_tokens + pl_l.strategy_tokens) - on_board)
         min_free = min(3, room)
-        afford = (ready_influence(state, pid) + pl_l.trade_goods) // 3
+        afford = (ready_influence(state, pid) + pl_l.trade_goods * tg_spend_value(state, pid)) // 3
         max_total = min(3 + afford, room)
         if total < min_free:
             return _arg_error(
@@ -607,6 +615,8 @@ def _translate_component_params(args: PlayComponentArgs) -> dict[str, Any]:
             params["choice"] = args.unit_type
         else:
             params["unit_type"] = args.unit_type
+    if args.moves is not None:
+        params["moves"] = args.moves
     return params
 
 

@@ -262,6 +262,19 @@ def can_score_objective(
     return False
 
 
+def tg_spend_value(state: AuthoritativeState, faction: FactionId) -> int:
+    """Resource/influence value of 1 Trade Good spent by `faction` (2 with Mentak Mirror Computing)."""
+    return 2 if "mirror_computing" in state.players[faction].technologies else 1
+
+
+def ignore_war_sun_prereqs(state: AuthoritativeState) -> bool:
+    """Whether Publicize Weapon Schematics removes War Sun prerequisites (law active and someone owns War Sun)."""
+    return any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
+        "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies
+        for p in state.players.values()
+    )
+
+
 def objective_progress_str(
     state: AuthoritativeState,
     faction: FactionId,
@@ -281,13 +294,14 @@ def objective_progress_str(
 
     if obj.stage in (ObjectiveStage.STAGE_I, ObjectiveStage.STAGE_II) and not controls_home_system(state, faction):
         return "NEED_HOME"
+    tg_val = tg_spend_value(state, faction)
     if obj.spend_resources > 0:
-        have = ready_resources(state, faction) + player.trade_goods
-        tot = sum(p.resources for p in controlled_planets(state, faction)) + player.trade_goods
+        have = ready_resources(state, faction) + player.trade_goods * tg_val
+        tot = sum(p.resources for p in controlled_planets(state, faction)) + player.trade_goods * tg_val
         return f"{have}/{obj.spend_resources} res(tot:{tot})"
     if obj.spend_influence > 0:
-        have = ready_influence(state, faction) + player.trade_goods
-        tot = sum(p.influence for p in controlled_planets(state, faction)) + player.trade_goods
+        have = ready_influence(state, faction) + player.trade_goods * tg_val
+        tot = sum(p.influence for p in controlled_planets(state, faction)) + player.trade_goods * tg_val
         return f"{have}/{obj.spend_influence} inf(tot:{tot})"
     if obj.spend_trade_goods > 0:
         return f"{player.trade_goods}/{obj.spend_trade_goods} TG"

@@ -46,10 +46,12 @@ from tibench.engine.objectives import (
     available_tech_specialties,
     can_score_objective,
     controlled_planets,
+    ignore_war_sun_prereqs,
     ready_influence,
     ready_resources,
     select_planets_for_spend,
     tech_research_payment,
+    tg_spend_value,
 )
 from tibench.rules.cards import ACTION_CARDS, OBJECTIVES, RIDER_CARD_IDS, STRATEGY_CARDS
 from tibench.rules.rulesets import get_ruleset
@@ -383,7 +385,8 @@ def _build_move_ships_options(
                 )
             )
 
-    if nf_room <= 0 or not sources:
+    has_fighter_ii = "fighter_ii" in state.players[pid].technologies
+    if (nf_room <= 0 and not has_fighter_ii) or not sources:
         opts.append(
             ClosedOption(
                 option_id="OPT_0",
@@ -426,8 +429,8 @@ def _build_move_ships_options(
     )
 
     cap_first = ["war_sun", "carrier", "flagship", "dreadnought", "cruiser", "destroyer"]
-    combat_first = ["war_sun", "flagship", "dreadnought", "cruiser", "carrier", "destroyer"]
-    fast_first = ["cruiser", "destroyer", "war_sun", "dreadnought", "carrier", "flagship"]
+    combat_first = ["war_sun", "flagship", "dreadnought", "cruiser", "carrier", "destroyer"] + (["fighter"] if has_fighter_ii else [])
+    fast_first = ["cruiser", "destroyer", "war_sun", "dreadnought", "carrier", "flagship"] + (["fighter"] if has_fighter_ii else [])
 
     for src in sources:
         is_home = state.systems[src["from_system"]].kind == "home"
@@ -597,16 +600,23 @@ def _build_validated_unit_package(
     """Greedily fill a Space Dock build strictly respecting cost, plastic, prod_cap, fleet supply and
     space capacity (fighters must fit in docks/carriers, counting ships built in the same order)."""
     builds: dict[UnitType, int] = {}
-    system_id = next(
-        (sid for sid, sysm in sorted(state.systems.items()) if any(pl.planet_id == planet_id for pl in sysm.planets)),
-        None,
+    system_id = (
+        planet_id
+        if planet_id in state.systems
+        else next(
+            (sid for sid, sysm in sorted(state.systems.items()) if any(pl.planet_id == planet_id for pl in sysm.planets)),
+            None,
+        )
     )
+    is_supernova_prod = planet_id in state.systems
     units_built = 0
     rem_nf = nf_room
     final_cost = 0
 
     for utype, cnt in wishlist:
         if cnt <= 0 or units_built + cnt > prod_cap:
+            continue
+        if is_supernova_prod and utype == UnitType.INFANTRY:
             continue
         if utype == UnitType.WAR_SUN and not can_produce_war_sun(pid, techs, state.ruleset):
             continue
@@ -654,8 +664,9 @@ def _scoring_spend_warning(
     pl = state.players[pid]
     scored = set(pl.scored_objectives)
     cur_tg = pl.trade_goods
-    cur_res = ready_resources(state, pid) + cur_tg
-    cur_inf = ready_influence(state, pid) + cur_tg
+    tg_val = tg_spend_value(state, pid)
+    cur_res = ready_resources(state, pid) + cur_tg * tg_val
+    cur_inf = ready_influence(state, pid) + cur_tg * tg_val
     cur_tok = pl.tactic_tokens + pl.strategy_tokens
 
     # Simulate exact planet exhaustion + TG consumption so dual-stat planets and TG objectives are caught!
@@ -978,8 +989,7 @@ def _build_closed_options_assisted(
             elif opt_name == "quantum_datahub_node":
                 my_cards = list(wctx.get("hacan_cards") or [])
                 other_cards = dict(wctx.get("other_cards") or {})
-                if my_cards:
-                    give_c = my_cards[0]
+                for give_c in my_cards:
                     for tf, cards_t in sorted(other_cards.items()):
                         for take_c in cards_t:
                             opts.append(
@@ -1008,25 +1018,39 @@ def _build_closed_options_assisted(
                 ie_pid = str(wctx.get("planet_id", "?"))
                 ie_max = int(wctx.get("max_cost", 1))
                 reg_ie = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
-                tg_mult = 2 if "mirror_computing" in pl.technologies else 1
+                tg_mult = tg_spend_value(state, pid)
                 avail_ie = (
                     ready_resources(state, pid)
                     + pl.trade_goods * tg_mult
                     + (1 if "sarween_tools" in pl.technologies else 0)
                 )
-                eff_ie = max(1, min(ie_max, avail_ie))
-                inf_cnt = eff_ie if reg_ie else eff_ie * 2
-                opts.append(
-                    ClosedOption(
-                        option_id=f"OPT_{len(opts)}",
-                        label=f"Play Integrated Economy on {ie_pid}: produce {inf_cnt}x infantry (cost {eff_ie})",
-                        action=PlayReactiveAction(
-                            play=True,
-                            option_id="integrated_economy",
-                            params={"units": {UnitType.INFANTRY.value: inf_cnt}},
-                        ),
+                eff_ie = min(ie_max, avail_ie)
+                if eff_ie >= 1:
+                    inf_cnt = eff_ie if reg_ie else eff_ie * 2
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Integrated Economy on {ie_pid}: produce {inf_cnt}x infantry (cost {eff_ie})",
+                            action=PlayReactiveAction(
+                                play=True,
+                                option_id="integrated_economy",
+                                params={"units": {UnitType.INFANTRY.value: inf_cnt}},
+                            ),
+                        )
                     )
-                )
+                    if eff_ie >= 2:
+                        small_inf = 1 if reg_ie else 2
+                        opts.append(
+                            ClosedOption(
+                                option_id=f"OPT_{len(opts)}",
+                                label=f"Play Integrated Economy on {ie_pid}: produce {small_inf}x infantry (cost 1)",
+                                action=PlayReactiveAction(
+                                    play=True,
+                                    option_id="integrated_economy",
+                                    params={"units": {UnitType.INFANTRY.value: small_inf}},
+                                ),
+                            )
+                        )
             elif opt_name == "exotrireme_sacrifice":
                 opts.append(
                     ClosedOption(
@@ -1071,7 +1095,7 @@ def _build_closed_options_assisted(
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label="Play War Funding: Barony loses 2 TG, you gain 2 TG & reroll space combat dice this round",
+                        label="Play War Funding: reroll all opponent space combat dice and your missed dice this round",
                         action=PlayReactiveAction(play=True, option_id="war_funding"),
                     )
                 )
@@ -1192,7 +1216,7 @@ def _build_closed_options_assisted(
         card = StrategyCardId(decision.context["card_id"])
         opts = []
         if card == StrategyCardId.LEADERSHIP:
-            max_inf = ready_influence(state, pid) + pl.trade_goods
+            max_inf = ready_influence(state, pid) + pl.trade_goods * tg_spend_value(state, pid)
             on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
             token_room = max(0, 16 - (pl.tactic_tokens + pl.fleet_tokens + pl.strategy_tokens) - on_board)
             max_tok = min(max_inf // 3, token_room)  # respect LRR 20 16-token reinforcement limit
@@ -1213,9 +1237,7 @@ def _build_closed_options_assisted(
             specs = available_tech_specialties(state, pid)
             sec_cost = 0 if pid == FactionId.JOL_NAR else 4
             rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
-            ignore_ws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
-                "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies for p in state.players.values()
-            )
+            ignore_ws = ignore_war_sun_prereqs(state)
             # Only techs the engine can actually pay for: specialty planets exhausted to skip prerequisites
             # cannot also pay the cost (LRR 90.14), so prereq-eligible != payable.
             elig = [
@@ -1373,9 +1395,15 @@ def _build_closed_options_assisted(
                     )
                 )
         else:
+            acq_note = f"{FactionId.WINNU.value}:acquiescence"
+            is_free_acq = (
+                pid != FactionId.WINNU
+                and decision.context.get("issuer") == FactionId.WINNU.value
+                and acq_note in pl.promissory_notes_held
+            )
             is_free_trade = card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN)
-            free_note = " (FREE)" if is_free_trade else " (1 strat token)"
-            s_warn = "" if is_free_trade else _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
+            free_note = " (FREE via Acquiescence)" if is_free_acq else (" (FREE)" if is_free_trade else " (1 strat token)")
+            s_warn = "" if (is_free_trade or is_free_acq) else _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
             opts.append(
                 ClosedOption(
                     option_id=f"OPT_{len(opts)}",

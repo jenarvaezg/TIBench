@@ -719,7 +719,10 @@ def _decision_call_guide(
                     f"  -> optional aux: send_message / propose_transaction (partners: {tx_partners})"
                 )
             if can_pass:
-                lines.append("  -> pass_turn({}) ends your Action Phase.")
+                if legal_domain.get("fleet_logistics_second_action"):
+                    lines.append("  -> pass_turn({}) ends your Fleet Logistics turn (without passing the round).")
+                else:
+                    lines.append("  -> pass_turn({}) ends your Action Phase.")
             return "\n".join(lines)
         lines = [
             f"Unexhausted SCs: {unex} | Can pass: {can_pass} | Aux budget: {aux_budget_remaining}",
