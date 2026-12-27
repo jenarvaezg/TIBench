@@ -646,7 +646,7 @@ export function applyEvent(state, ev) {
         if (p.card_id) {
           state.agenda_rider_cards = state.agenda_rider_cards || [];
           const entry = { faction: p.faction, card_id: p.card_id, outcome: p.outcome };
-          if (p.params) entry.params = cloneObj(p.params);
+          if (p.params && Object.keys(p.params).length) entry.params = cloneObj(p.params);
           state.agenda_rider_cards.push(entry);
         }
         if (p.forfeit_vote && Array.isArray(state.agenda_vote_queue)) {
@@ -737,7 +737,7 @@ export function formatEventText(ev) {
     case "UNITS_LANDED": return `${actor} desembarca tropas en [${p.system_id}]`;
     case "PLANET_CLAIMED": return `${actor} conquista ${p.planet_id}${p.previous_owner ? ` (antes ${p.previous_owner})` : ""}`;
     case "CUSTODIANS_CLAIMED": return `★ ${actor} reclama CUSTODIANS en Mecatol Rex (+1 PV)`;
-    case "UNITS_PRODUCED": return `${actor} produce en ${p.planet_id}: ${Object.entries(p.units || {}).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}`).join(", ")}`;
+    case "UNITS_PRODUCED": return `${actor} produce en ${p.planet_id || p.system_id || "?"}: ${Object.entries(p.units || {}).map(([u, c]) => `${c}×${UNIT_ABBR[u] || u}`).join(", ")}`;
     case "STRUCTURE_PLACED": return `${actor} construye ${(p.unit_type || "").toUpperCase()} en ${p.planet_id}`;
     case "COMBAT_STARTED": return `⚔ Combate ${p.combat_type} en [${p.system_id}]${p.planet_id ? ` (${p.planet_id})` : ""}: ${p.attacker} vs ${p.defender}`;
     case "COMBAT_ROUND_RESOLVED": return `⚔ Ronda ${p.round_num} (${p.combat_type}): Atq ${p.attacker_hits} hits | Def ${p.defender_hits} hits`;
@@ -754,9 +754,12 @@ export function formatEventText(ev) {
     case "OBJECTIVE_SCORED": return `🏆 ${actor} anota ${p.objective_id} (+${p.vp_gained} PV)`;
     case "VP_CHANGED": return `🏆 ${actor} ${p.delta >= 0 ? "+" : ""}${p.delta} PV (${p.reason})`;
     case "AGENDA_REVEALED": return `🏛 Agenda revelada: ${p.agenda_id}`;
-    case "AGENDA_VOTED": return `🏛 ${actor} ${p.rider ? `juega Imperial Rider (${p.rider})` : (p.outcome ? `vota ${p.outcome} (${p.votes} votos)` : "se abstiene")}`;
+    case "AGENDA_VOTED": return `🏛 ${actor} ${p.rider ? `juega Rider (${p.rider})` : (p.outcome ? `vota ${p.outcome} (${p.votes} votos)` : "se abstiene")}`;
+    case "AGENDA_RIDER_ADDED": return `🏛 ${actor} juega ${p.card_id || "imperial_rider"} prediciendo ${(p.outcome || "").toUpperCase()}`;
     case "AGENDA_RESOLVED": return `🏛 Agenda ${p.agenda_id} → ${(p.winning_outcome || "").toUpperCase()}`;
     case "AGENDA_BRIBERY_ADDED": return `🏛 ${actor} añade +${p.votes || p.trade_goods || 0} votos (Bribery)`;
+    case "AGENDA_EXTRA_VOTES_ADDED": return `🏛 ${actor} añade +${p.votes || 0} votos (${p.source || "Distinguished Councilor"})`;
+    case "LAW_DISCARDED": return `🏛 Ley descartada: ${p.agenda_id || ""}`;
     case "QUASH_TRIGGERED": return `⚡ ${actor} usa QUASH en agenda ${p.agenda_id || ""}`;
     case "VETO_TRIGGERED": return `⚡ ${actor} usa VETO en agenda`;
     case "CEASEFIRE_TRIGGERED": return `🛡 ${actor} activa CEASEFIRE en [${p.system_id}]`;
@@ -898,7 +901,7 @@ export class MatchStore {
     if (["DIPLOMACY_MESSAGE_SENT", "TRANSACTION_PROPOSED", "TRANSACTION_COUNTERED", "TRANSACTION_RESOLVED"].includes(evType)) {
       return "diplo";
     }
-    if (["AGENDA_REVEALED", "AGENDA_VOTED", "AGENDA_RESOLVED", "AGENDA_BRIBERY_ADDED", "QUASH_TRIGGERED", "VETO_TRIGGERED"].includes(evType)) {
+    if (["AGENDA_REVEALED", "AGENDA_VOTED", "AGENDA_RIDER_ADDED", "AGENDA_RESOLVED", "AGENDA_BRIBERY_ADDED", "AGENDA_EXTRA_VOTES_ADDED", "LAW_DISCARDED", "QUASH_TRIGGERED", "VETO_TRIGGERED"].includes(evType)) {
       return "agenda";
     }
     if (["ACTION_CARD_PLAYED", "ACTION_CARD_CANCELLED", "CEASEFIRE_TRIGGERED", "PARLEY_TRIGGERED", "STRATEGY_CARD_DISGRACED"].includes(evType)) {

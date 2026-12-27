@@ -143,6 +143,18 @@ def test_public_execution_discards_cards_passes_speaker_and_blocks_next_agenda()
     assert eng.state.speaker == FactionId.HACAN
     assert FactionId.SOL not in eng.state.agenda_vote_queue
 
+    # HeuristicBot must NOT vote to publicly execute itself!
+    from tibench.bots import HeuristicBot
+
+    eng_bot = _setup_agenda("public_execution")
+    bot = HeuristicBot(seed=1)
+    vote_act = bot._choose_agenda_vote(
+        eng_bot.state,
+        FactionId.SOL,
+        {"agenda_id": "public_execution", "valid_outcomes": ["sol", "hacan", "barony", "xxcha"]},
+    )
+    assert vote_act.outcome != "sol"
+
 
 def test_swords_to_plowshares_for_and_against() -> None:
     # FOR: destroy ceil(inf/2) on each controlled planet and gain TG equal to destroyed

@@ -952,7 +952,23 @@ class HeuristicBot:
             return VoteAgendaAction(outcome=None, exhausted_planets=[])
 
         if adef.outcome_type == AgendaOutcomeType.ELECT_PLAYER:
-            target = pid.value if pid.value in outcomes else outcomes[0]
+            if aid == "public_execution":
+                rivals = [o for o in outcomes if o != pid.value]
+                if rivals:
+                    # Target rival with highest VP, then most action cards
+                    rivals.sort(
+                        key=lambda f: (
+                            state.players[FactionId(f)].vp,
+                            len(state.players[FactionId(f)].action_cards),
+                            f,
+                        ),
+                        reverse=True,
+                    )
+                    target = rivals[0]
+                else:
+                    target = outcomes[0]
+            else:
+                target = pid.value if pid.value in outcomes else outcomes[0]
         elif adef.outcome_type == AgendaOutcomeType.ELECT_PLANET:
             my_pids = {p.planet_id for p in controlled_planets(state, pid)}
             # Destructive agendas hurt the elected planet's owner -> elect a rival's planet, NEVER our own!

@@ -93,6 +93,7 @@ from tibench.engine.models import (
     ValidationErrorDetail,
     VoteAgendaAction,
     compute_event_chain_hash,
+    strip_lite2_tactical_fields,
 )
 from tibench.engine.objectives import (
     available_tech_specialties,
@@ -342,6 +343,12 @@ class GameEngine:
                 payload=payload,
                 state_hash="",
             )
+        if (
+            event_type == "TACTICAL_STATE_UPDATED"
+            and self.state.ruleset == "lite-1"
+            and isinstance(payload.get("tactical"), dict)
+        ):
+            payload = {**payload, "tactical": strip_lite2_tactical_fields(payload["tactical"])}
         draft = EventEnvelope(
             seq=seq,
             match_id=self.state.match_id,
@@ -352,24 +359,18 @@ class GameEngine:
             payload=payload,
             state_hash="",
         )
-        if (
-            event_type == "TACTICAL_STATE_UPDATED"
-            and self.state.ruleset == "lite-1"
-            and isinstance(payload.get("tactical"), dict)
-        ):
-            t_dict = dict(payload["tactical"])
-            for k in ("pds_disabled", "bunker_factions", "fire_team_factions", "winnu_reclamation_pending"):
-                t_dict.pop(k, None)
-            if isinstance(t_dict.get("combat"), dict):
-                c_dict = dict(t_dict["combat"])
-                c_dict.pop("ambush_done", None)
-                t_dict["combat"] = c_dict
-            payload = {**payload, "tactical": t_dict}
         prev_tg: int | None = None
+        pillage_candidate: FactionId | None = None
         if event_type == "TRADE_GOODS_CHANGED" and payload.get("reason") != "mentak_pillage":
             tf = FactionId(payload["faction"])
             if tf in self.state.players:
                 prev_tg = self.state.players[tf].trade_goods
+                pillage_candidate = tf
+        elif event_type == "STRATEGY_CARD_PICKED" and int(payload.get("trade_goods_gained") or 0) > 0:
+            tf = FactionId(payload["faction"])
+            if tf in self.state.players:
+                prev_tg = self.state.players[tf].trade_goods
+                pillage_candidate = tf
         apply_event(self.state, draft)
         final = EventEnvelope(
             seq=seq,
@@ -385,10 +386,9 @@ class GameEngine:
             self._chain_head = compute_event_chain_hash(self._chain_head, final.model_dump(mode="json"))
             final = final.model_copy(update={"chain_hash": self._chain_head})
         self._pending_events.append(final)
-        if prev_tg is not None and FactionId.MENTAK in self.state.players:
-            tf = FactionId(payload["faction"])
-            if self.state.players[tf].trade_goods > prev_tg:
-                self._maybe_trigger_mentak_pillage(tf)
+        if prev_tg is not None and pillage_candidate is not None and FactionId.MENTAK in self.state.players:
+            if self.state.players[pillage_candidate].trade_goods > prev_tg:
+                self._maybe_trigger_mentak_pillage(pillage_candidate)
         return final
 
     def _maybe_trigger_mentak_pillage(self, victim: FactionId) -> None:
@@ -588,7 +588,7 @@ class GameEngine:
                         "hits": hits,
                         "non_fighter_only": nf_only,
                     }
-                    if "maneuvering_jets" in st.players[target_f].action_cards:
+                    if "maneuvering_jets" in st.players[target_f].action_cards and not tac.maneuvering_jets_used:
                         sc_ctx["can_maneuvering_jets"] = True
                     if is_sustain_blocked(st, target_f, tac.target_system):
                         sc_ctx["sustain_blocked"] = True
@@ -610,7 +610,7 @@ class GameEngine:
                                     "non_fighter_only": False,
                                     "can_shields_holding": "shields_holding" in st.players[side].action_cards,
                                 }
-                                if is_sustain_blocked(st, side, cb.system_id):
+                                if self._combat_sustain_blocked(cb, side):
                                     cb_ctx["sustain_blocked"] = True
                                 return PendingDecision(
                                     decision_id=f"d_{st.event_seq}_combat_assign_hits_{side.value}",
@@ -1833,11 +1833,13 @@ class GameEngine:
                 tac = self.state.tactical.model_copy(deep=True)
                 hits_sc, nf_only_sc = tac.space_cannon_pending[caster]
                 remaining = max(0, hits_sc - 1)
+                tac.maneuvering_jets_used = True
                 if remaining > 0:
                     tac.space_cannon_pending[caster] = (remaining, nf_only_sc)
                 else:
                     del tac.space_cannon_pending[caster]
                     tac.space_cannon_shooter = None
+                    tac.maneuvering_jets_used = False
                 self._emit("TACTICAL_STATE_UPDATED", caster, {"tactical": tac.model_dump(mode="json")})
                 if not self.state.reactive_stack:
                     self._advance_tactical()
@@ -3043,10 +3045,22 @@ class GameEngine:
                     self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                     if cb.pending_hits or self.state.reactive_stack:
                         return
+                    # If Ambush wiped out a fleet, end combat immediately BEFORE rolling AFB!
+                    att_alive_amb = self.state.systems[cb.system_id].has_ships(cb.attacker)
+                    def_alive_amb = self.state.systems[cb.system_id].has_ships(cb.defender)
+                    if not att_alive_amb or not def_alive_amb:
+                        winner_amb = cb.attacker if att_alive_amb and not def_alive_amb else (cb.defender if def_alive_amb and not att_alive_amb else None)
+                        self._finish_space_combat(tac, cb, winner_amb)
                     continue
 
                 # 3a. Anti-Fighter Barrage once before round 1
                 if not cb.afb_done:
+                    att_alive_pre_afb = self.state.systems[cb.system_id].has_ships(cb.attacker)
+                    def_alive_pre_afb = self.state.systems[cb.system_id].has_ships(cb.defender)
+                    if not att_alive_pre_afb or not def_alive_pre_afb:
+                        winner_pre_afb = cb.attacker if att_alive_pre_afb and not def_alive_pre_afb else (cb.defender if def_alive_pre_afb and not att_alive_pre_afb else None)
+                        self._finish_space_combat(tac, cb, winner_pre_afb)
+                        continue
                     att_afb_rolls, att_afb_hits = roll_afb_side(self._rng, self.state, cb.attacker, cb.system_id)
                     def_afb_rolls, def_afb_hits = roll_afb_side(self._rng, self.state, cb.defender, cb.system_id)
                     if att_afb_rolls or def_afb_rolls:
@@ -3150,6 +3164,12 @@ class GameEngine:
 
                 # 3c. Roll combat round
                 if not cb.round_rolled:
+                    # Snapshot Mentak Fourth Moon presence at roll time so simultaneous hit assignment
+                    # cannot illegally sustain if Fourth Moon is destroyed earlier in the same round.
+                    cb.mentak_fourth_moon_active = (
+                        is_sustain_blocked(self.state, cb.attacker, cb.system_id)
+                        or is_sustain_blocked(self.state, cb.defender, cb.system_id)
+                    )
                     att_rolls, att_hits = roll_space_combat_side(
                         self._rng,
                         self.state,
@@ -3209,7 +3229,7 @@ class GameEngine:
                         techs = set(self.state.players[target_side].technologies)
                         if fl is None:
                             continue
-                        sb = is_sustain_blocked(self.state, target_side, cb.system_id)
+                        sb = self._combat_sustain_blocked(cb, target_side)
                         if is_hit_assignment_trivial(fl, target_side, techs, incoming_hits, sustain_blocked=sb) and "shields_holding" not in self.state.players[target_side].action_cards:
                             auto_a = auto_assign_hits(fl, target_side, techs, incoming_hits, sustain_blocked=sb)
                             sust = self._apply_hit_assignments_events(
@@ -3239,6 +3259,7 @@ class GameEngine:
 
                 cb.round_num += 1
                 cb.round_rolled = False
+                cb.mentak_fourth_moon_active = False
                 cb.retreat_checked_factions = []
                 self._emit("TACTICAL_STATE_UPDATED", active, {"tactical": tac.model_dump(mode="json")})
                 continue
@@ -3468,6 +3489,8 @@ class GameEngine:
             hits, nf_only = tac_copy.space_cannon_pending[player_id]
             shooter = tac_copy.space_cannon_shooter
             if action.use_maneuvering_jets:
+                if tac_copy.maneuvering_jets_used:
+                    return self._fail("CARD_ALREADY_USED", "Maneuvering Jets was already played against this Space Cannon roll.")
                 if "maneuvering_jets" not in self.state.players[player_id].action_cards:
                     return self._fail("CARD_NOT_IN_HAND", "You do not have 'maneuvering_jets'.")
                 if self._sabotage_candidates(player_id):
@@ -3506,6 +3529,7 @@ class GameEngine:
                     self._try_score_action_secret(shooter, "turn_their_fleets_to_dust")
             del tac_copy.space_cannon_pending[player_id]
             tac_copy.space_cannon_shooter = None
+            tac_copy.maneuvering_jets_used = False
             self._emit("TACTICAL_STATE_UPDATED", player_id, {"tactical": tac_copy.model_dump(mode="json")})
             self._advance_tactical()
             return self._ok()
@@ -3533,7 +3557,7 @@ class GameEngine:
         else:
             effective_hits = hits
 
-        cb_sb = is_sustain_blocked(self.state, player_id, cb.system_id)
+        cb_sb = self._combat_sustain_blocked(cb, player_id)
         if fleet is not None and effective_hits > 0:
             ok, msg = validate_hit_assignments(fleet, player_id, techs, effective_hits, action.assign_hits, False, sustain_blocked=cb_sb)
             if not ok:
@@ -4663,9 +4687,20 @@ class GameEngine:
             _param_choice(params, "system_id", [sid for sid, s in self.state.systems.items() if s.kind != "home"], "system (non-home)")
         elif cid == "lucky_shot":
             cands = self._lucky_shot_candidates(player_id)
-            _param_choice(params, "system_id", sorted({sid for sid, _, _ in cands}), "system (with your planet and target ship)")
-            _param_choice(params, "target_faction", sorted({f.value for _, f, _ in cands}), "target faction")
-            _param_choice(params, "unit_type", sorted({u.value for _, _, u in cands}), "unit type (dreadnought/cruiser/destroyer)")
+            req_sid = _param_choice(params, "system_id", sorted({sid for sid, _, _ in cands}), "system (with your planet and target ship)")
+            req_tf = _param_choice(params, "target_faction", sorted({f.value for _, f, _ in cands}), "target faction")
+            req_ut = _param_choice(params, "unit_type", sorted({u.value for _, _, u in cands}), "unit type (dreadnought/cruiser/destroyer)")
+            if not any(
+                (req_sid is None or c[0] == req_sid)
+                and (req_tf is None or c[1].value == req_tf)
+                and (req_ut is None or c[2].value == req_ut)
+                for c in cands
+            ):
+                raise ParamError(
+                    "INVALID_PARAMS",
+                    f"No valid Lucky Shot target matches (system_id={req_sid}, target_faction={req_tf}, unit_type={req_ut}).",
+                    hint=f"Valid targets: {[(s, f.value, u.value) for s, f, u in cands[:10]]}",
+                )
         elif cid == "repeal_law":
             _param_choice(params, "agenda_id", [law.agenda_id for law in self.state.active_laws], "active law agenda_id")
 
@@ -5766,6 +5801,12 @@ class GameEngine:
         cands = self._peace_accords_candidates(faction)
         req = _param_choice(params, "peace_accords_planet", cands, "Peace Accords planet (unowned, no units, adjacent)")
         return req if req is not None else (cands[0] if cands else None)
+
+    def _combat_sustain_blocked(self, cb: CombatContext, faction: FactionId) -> bool:
+        """Whether `faction` cannot use Sustain Damage in this combat round (Mentak Fourth Moon)."""
+        if faction == FactionId.MENTAK:
+            return False
+        return cb.mentak_fourth_moon_active or is_sustain_blocked(self.state, faction, cb.system_id)
 
     def _action_card_hand_limit(self) -> int:
         if any(law.agenda_id == "executive_sanctions" for law in self.state.active_laws):

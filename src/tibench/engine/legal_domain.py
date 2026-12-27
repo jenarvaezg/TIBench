@@ -323,6 +323,11 @@ def compute_production_domain(
         "trade_goods": pl.trade_goods,
         "total_budget": ready_resources(state, faction) + pl.trade_goods,
         "sarween_tools_discount": 1 if "sarween_tools" in techs else 0,
+        **(
+            {"regulated_conscription": True}
+            if any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+            else {}
+        ),
         "remaining_fleet_supply_room": fleet_room,
         "blockaded": blockaded,
         "can_produce_ships": not blockaded,

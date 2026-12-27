@@ -363,7 +363,7 @@ function renderLiveStage(frame) {
   el.className = "";
 
   // 1. Combat & Dice Tray
-  if (["COMBAT_STARTED", "COMBAT_ROUND_RESOLVED", "COMBAT_ENDED", "SPACE_CANNON_FIRED", "SPACE_CANNON_DEFENSE_FIRED", "BOMBARDMENT_RESOLVED", "AFB_RESOLVED"].includes(ev.event_type)) {
+  if (["COMBAT_STARTED", "COMBAT_ROUND_RESOLVED", "COMBAT_ENDED", "SPACE_CANNON_FIRED", "SPACE_CANNON_DEFENSE_FIRED", "BOMBARDMENT_RESOLVED", "AFB_RESOLVED", "AMBUSH_RESOLVED"].includes(ev.event_type)) {
     el.classList.add("visible", "combat");
     let body = `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:4px;">
       <strong style="color:#fca5a5;">${esc(formatEventText(ev))}</strong>

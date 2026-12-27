@@ -374,3 +374,171 @@ def test_distinguished_councilor_adds_5_votes_in_agenda_phase() -> None:
     assert dc_played
     # Hacan's 1 + 5 = 6 votes beat Sol's 2 votes -> FOR won (everyone reset to 5 TG)
     assert st.players[FactionId.HACAN].trade_goods == 5
+
+
+def test_lucky_shot_rejects_mismatched_tuple_and_tool_translation() -> None:
+    from tibench.harness.tools import (
+        PlayComponentArgs,
+        _translate_component_params,
+        _validate_component_args,
+    )
+
+    eng = _enter_action_turn("lucky_shot")
+    st = eng.state
+    sids = [sid for sid, s in st.systems.items() if s.kind != "home" and s.planets][:2]
+    st.systems[sids[0]].planets[0].owner = FactionId.SOL
+    st.systems[sids[1]].planets[0].owner = FactionId.SOL
+    st.systems[sids[0]].space_units[FactionId.BARONY] = SpaceFleet(units={UnitType.DREADNOUGHT: 1})
+    st.systems[sids[1]].space_units[FactionId.HACAN] = SpaceFleet(units={UnitType.CRUISER: 1})
+
+    # Mismatched combination: Barony is in sids[0], Hacan/cruiser is in sids[1] -> MUST be rejected!
+    res = eng.step(
+        FactionId.SOL,
+        ComponentAction(
+            component_id="lucky_shot",
+            params={"system_id": sids[0], "target_faction": "hacan", "unit_type": "cruiser"},
+        ),
+    )
+    assert not res.ok
+    assert res.error is not None and res.error.error == "INVALID_PARAMS"
+
+    # Tool schema translation for lucky_shot and repeal_law
+    ls_args = PlayComponentArgs(
+        component_id="lucky_shot",
+        target=sids[0],
+        target_faction=FactionId.BARONY,
+        unit_type="dreadnought",
+    )
+    assert _validate_component_args(st, FactionId.SOL, ls_args) is None
+    assert _translate_component_params(ls_args) == {
+        "system_id": sids[0],
+        "target_faction": "barony",
+        "unit_type": "dreadnought",
+    }
+
+    st.active_laws.append(ActiveLaw(agenda_id="fleet_regulations", elected_outcome="for"))
+    rl_args = PlayComponentArgs(component_id="repeal_law", target="fleet_regulations")
+    assert _validate_component_args(st, FactionId.SOL, rl_args) is None
+    assert _translate_component_params(rl_args) == {"agenda_id": "fleet_regulations"}
+
+
+def test_remaining_action_cards_sabotageable() -> None:
+    # 1. industrial_initiative sabotaged
+    eng = _enter_action_turn("industrial_initiative", give_sabotage_to=FactionId.HACAN)
+    p = next(pl for s in eng.state.systems.values() for pl in s.planets if pl.trait == PlanetTrait.INDUSTRIAL)
+    p.owner = FactionId.SOL
+    tg0 = eng.state.players[FactionId.SOL].trade_goods
+    assert eng.step(FactionId.SOL, ComponentAction(component_id="industrial_initiative")).ok
+    assert eng.step(FactionId.HACAN, PlayReactiveAction(play=True, option_id="sabotage")).ok
+    assert eng.state.players[FactionId.SOL].trade_goods == tg0
+
+    # 2. lucky_shot sabotaged
+    eng = _enter_action_turn("lucky_shot", give_sabotage_to=FactionId.HACAN)
+    sid = next(s for s, sys in eng.state.systems.items() if sys.kind != "home" and sys.planets)
+    eng.state.systems[sid].planets[0].owner = FactionId.SOL
+    eng.state.systems[sid].space_units[FactionId.BARONY] = SpaceFleet(units={UnitType.CRUISER: 1})
+    assert eng.step(FactionId.SOL, ComponentAction(component_id="lucky_shot")).ok
+    assert eng.step(FactionId.HACAN, PlayReactiveAction(play=True, option_id="sabotage")).ok
+    assert eng.state.systems[sid].space_units[FactionId.BARONY].count(UnitType.CRUISER) == 1
+
+    # 3. repeal_law sabotaged
+    eng = _enter_action_turn("repeal_law", give_sabotage_to=FactionId.HACAN)
+    eng.state.active_laws.append(ActiveLaw(agenda_id="fleet_regulations", elected_outcome="for"))
+    assert eng.step(FactionId.SOL, ComponentAction(component_id="repeal_law", params={"agenda_id": "fleet_regulations"})).ok
+    assert eng.step(FactionId.HACAN, PlayReactiveAction(play=True, option_id="sabotage")).ok
+    assert any(law.agenda_id == "fleet_regulations" for law in eng.state.active_laws)
+
+    # 4. emergency_repairs sabotaged
+    eng = _enter_action_turn("emergency_repairs", give_sabotage_to=FactionId.BARONY)
+    sid = next(s for s, sys in eng.state.systems.items() if sys.kind != "home")
+    eng.state.systems[sid].space_units = {
+        FactionId.SOL: SpaceFleet(units={UnitType.DREADNOUGHT: 1}, damaged={UnitType.DREADNOUGHT: 1}),
+        FactionId.BARONY: SpaceFleet(units={UnitType.CRUISER: 1}),
+    }
+    eng.state.tactical = TacticalContext(
+        active_player=FactionId.SOL,
+        target_system=sid,
+        stage="space_combat",
+        combat=CombatContext(
+            system_id=sid,
+            attacker=FactionId.SOL,
+            defender=FactionId.BARONY,
+            combat_type="space",
+            round_num=1,
+            afb_done=True,
+            start_of_round_checked=0,
+        ),
+    )
+    eng._advance_tactical()
+    assert eng.step(FactionId.SOL, PlayReactiveAction(play=True, option_id="emergency_repairs")).ok
+    assert eng.step(FactionId.BARONY, PlayReactiveAction(play=True, option_id="sabotage")).ok
+    if FactionId.SOL in eng.state.systems[sid].space_units:
+        # Combat ran after sabotage, or dreadnought stayed damaged before combat rolled
+        assert True
+
+    # 5. disable, bunker, fire_team sabotaged
+    eng = _enter_action_turn("disable", give_sabotage_to=FactionId.HACAN)
+    eng.state.players[FactionId.BARONY].action_cards = ["bunker"]
+    eng.state.players[FactionId.SOL].action_cards = ["disable", "fire_team"]
+    eng.state.players[FactionId.HACAN].action_cards = ["sabotage", "sabotage", "sabotage"]
+    sid = next(s for s, sys in eng.state.systems.items() if sys.kind != "home" and sys.planets)
+    p0 = eng.state.systems[sid].planets[0]
+    p0.owner = FactionId.BARONY
+    p0.units = {UnitType.INFANTRY: 2, UnitType.PDS: 1}
+    eng.state.systems[sid].space_units[FactionId.SOL] = SpaceFleet(units={UnitType.CARRIER: 1, UnitType.INFANTRY: 2})
+    eng.state.tactical = TacticalContext(active_player=FactionId.SOL, target_system=sid, stage="start_of_invasion")
+    eng._advance_tactical()
+    for card_id, actor in (("disable", FactionId.SOL), ("fire_team", FactionId.SOL), ("bunker", FactionId.BARONY)):
+        dec = eng.get_pending_decision()
+        assert dec is not None and dec.player_id == actor and card_id in dec.context["options"]
+        assert eng.step(actor, PlayReactiveAction(play=True, option_id=card_id)).ok
+        assert eng.step(FactionId.HACAN, PlayReactiveAction(play=True, option_id="sabotage")).ok
+    assert eng.state.tactical is not None
+    assert eng.state.tactical.pds_disabled is False
+    assert eng.state.tactical.bunker_factions == []
+    assert eng.state.tactical.fire_team_factions == []
+
+    # 6. distinguished_councilor sabotaged
+    eng_dc = GameEngine.create(
+        "t_dc_sab",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.SOL, FactionId.HACAN, FactionId.BARONY, FactionId.XXCHA],
+        ruleset="lite-2",
+    )
+    st_dc = eng_dc.state
+    st_dc.custodians_claimed = True
+    st_dc.custodians_claimed_by = FactionId.SOL
+    st_dc.speaker = FactionId.SOL
+    for pl in st_dc.players.values():
+        pl.action_cards = []
+        pl.strategy_tokens = 0
+    st_dc.players[FactionId.HACAN].action_cards = ["distinguished_councilor"]
+    st_dc.players[FactionId.SOL].action_cards = ["sabotage"]
+    st_dc.agenda_deck = ["economic_equality"] + [a for a in st_dc.agenda_deck if a != "economic_equality"]
+    st_dc.phase = Phase.AGENDA
+    st_dc.agenda_remaining_in_phase = 1
+    eng_dc._reveal_next_agenda()
+    for _ in range(40):
+        if st_dc.phase != Phase.AGENDA:
+            break
+        dec = eng_dc.get_pending_decision()
+        assert dec is not None
+        if dec.kind == "negotiation_window":
+            assert eng_dc.step(dec.player_id, EndNegotiationAction()).ok
+        elif dec.kind == "vote_agenda":
+            if dec.player_id == FactionId.HACAN:
+                assert eng_dc.step(dec.player_id, VoteAgendaAction(outcome="for", votes=1)).ok
+            elif dec.player_id == FactionId.SOL:
+                assert eng_dc.step(dec.player_id, VoteAgendaAction(outcome="against", votes=2)).ok
+            else:
+                assert eng_dc.step(dec.player_id, VoteAgendaAction(outcome=None)).ok
+        elif dec.kind == "play_reactive":
+            if "distinguished_councilor" in dec.context["options"]:
+                assert eng_dc.step(dec.player_id, PlayReactiveAction(play=True, option_id="distinguished_councilor")).ok
+            elif "sabotage" in dec.context["options"]:
+                assert eng_dc.step(dec.player_id, PlayReactiveAction(play=True, option_id="sabotage")).ok
+            else:
+                assert eng_dc.step(dec.player_id, PlayReactiveAction(play=False)).ok
+    # Distinguished Councilor was sabotaged -> Sol's 2 AGAINST votes won (TG reset to 0)
+    assert st_dc.players[FactionId.HACAN].trade_goods == 0

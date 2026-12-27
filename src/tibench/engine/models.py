@@ -214,6 +214,7 @@ class CombatContext(BaseModel):
     round_num: int = 1
     afb_done: bool = False
     ambush_done: bool = False
+    mentak_fourth_moon_active: bool = False
     start_of_round_checked: int = 0
     round_rolled: bool = False
     retreat_checked_round: int = 0
@@ -274,7 +275,34 @@ class TacticalContext(BaseModel):
     bunker_factions: list[FactionId] = Field(default_factory=list)
     fire_team_factions: list[FactionId] = Field(default_factory=list)
     winnu_reclamation_pending: bool = False
+    maneuvering_jets_used: bool = False
     combat: CombatContext | None = None
+
+
+_LITE_1_TACTICAL_FIELDS: tuple[str, ...] = (
+    "pds_disabled",
+    "bunker_factions",
+    "fire_team_factions",
+    "winnu_reclamation_pending",
+    "maneuvering_jets_used",
+)
+_LITE_1_COMBAT_FIELDS: tuple[str, ...] = (
+    "ambush_done",
+    "mentak_fourth_moon_active",
+)
+
+
+def strip_lite2_tactical_fields(tactical_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a serialized TacticalContext without lite-2+ fields for lite-1 parity."""
+    cleaned = dict(tactical_dict)
+    for k in _LITE_1_TACTICAL_FIELDS:
+        cleaned.pop(k, None)
+    if isinstance(cleaned.get("combat"), dict):
+        c_dict = dict(cleaned["combat"])
+        for ck in _LITE_1_COMBAT_FIELDS:
+            c_dict.pop(ck, None)
+        cleaned["combat"] = c_dict
+    return cleaned
 
 
 class PendingDecision(BaseModel):
@@ -372,11 +400,8 @@ class AuthoritativeState(BaseModel):
                 "agenda_rider_cards": True,
                 "agenda_public_execution_blocked": True,
                 "tactical": {
-                    "pds_disabled": True,
-                    "bunker_factions": True,
-                    "fire_team_factions": True,
-                    "winnu_reclamation_pending": True,
-                    "combat": {"ambush_done": True},
+                    **dict.fromkeys(_LITE_1_TACTICAL_FIELDS, True),
+                    "combat": dict.fromkeys(_LITE_1_COMBAT_FIELDS, True),
                 },
             }
             if self.ruleset == "lite-1"

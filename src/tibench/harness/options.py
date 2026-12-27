@@ -51,7 +51,7 @@ from tibench.engine.objectives import (
     select_planets_for_spend,
     tech_research_payment,
 )
-from tibench.rules.cards import OBJECTIVES, STRATEGY_CARDS
+from tibench.rules.cards import ACTION_CARDS, OBJECTIVES, RIDER_CARD_IDS, STRATEGY_CARDS
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
@@ -980,31 +980,20 @@ def _build_closed_options_assisted(
                             ),
                         )
                     )
-            elif opt_name in (
-                "imperial_rider",
-                "leadership_rider",
-                "diplomacy_rider",
-                "politics_rider",
-                "construction_rider",
-                "trade_rider",
-                "warfare_rider",
-                "technology_rider",
-            ):
+            elif opt_name in RIDER_CARD_IDS:
                 # LRR 8.22: played after the agenda is revealed; one option per predicted outcome
-                from tibench.rules.cards import ACTION_CARDS as _AC
-
-                cdef = _AC.get(opt_name)
+                cdef = ACTION_CARDS.get(opt_name)
                 cname = cdef.name if cdef else opt_name
                 _rider_hint = {
-                    "imperial_rider": "+1 VP if it wins",
-                    "leadership_rider": "+3 command tokens if it wins",
-                    "diplomacy_rider": "lock 1 controlled system if it wins",
-                    "politics_rider": "+3 action cards & Speaker if it wins",
-                    "construction_rider": "place 1 Space Dock if it wins",
-                    "trade_rider": "+5 TG if it wins",
-                    "warfare_rider": "place 1 Dreadnought if it wins",
-                    "technology_rider": "research 1 tech if it wins",
-                }.get(opt_name, "reward if it wins")
+                    "vp": "+1 VP if it wins",
+                    "command_tokens": "+3 command tokens if it wins",
+                    "diplomacy_lock": "lock 1 controlled system if it wins",
+                    "politics": "+3 action cards & Speaker if it wins",
+                    "space_dock": "place 1 Space Dock if it wins",
+                    "trade_goods": "+5 TG if it wins",
+                    "dreadnought": "place 1 Dreadnought if it wins",
+                    "technology": "research 1 tech if it wins",
+                }.get(cdef.rider_reward if cdef else "", "reward if it wins")
                 for outc in wctx.get("valid_outcomes") or []:
                     opts.append(
                         ClosedOption(
@@ -1037,10 +1026,16 @@ def _build_closed_options_assisted(
                     )
                 )
             else:
+                cdef_opt = ACTION_CARDS.get(opt_name)
+                lbl = (
+                    f"Play {cdef_opt.name}: {cdef_opt.description}"
+                    if cdef_opt is not None
+                    else f"Play {opt_name}"
+                )
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label=f"Play {opt_name}",
+                        label=lbl,
                         action=PlayReactiveAction(play=True, option_id=opt_name),
                     )
                 )

@@ -201,11 +201,14 @@ class PlayComponentArgs(BaseModel):
         None,
         description=(
             "orbital_drop=your planet_id (NOT system_id); focused_research=eligible tech_id; "
-            "unexpected_action/uprising/signal_jamming=system_id."
+            "unexpected_action/uprising/signal_jamming/lucky_shot=system_id; repeal_law=active law agenda_id."
         ),
     )
     target_faction: FactionId | None = Field(
-        None, description="signal_jamming ONLY: rival faction_id that receives the token (omit for all other components)."
+        None, description="signal_jamming or lucky_shot ONLY: rival faction_id (omit for all other components)."
+    )
+    unit_type: str | None = Field(
+        None, description="lucky_shot ONLY: target ship type ('dreadnought', 'cruiser', or 'destroyer')."
     )
 
 
@@ -575,14 +578,18 @@ def _translate_component_params(args: PlayComponentArgs) -> dict[str, Any]:
     if args.target:
         if cid == "orbital_drop":
             params["planet_id"] = args.target
-        elif cid in ("unexpected_action", "uprising", "signal_jamming"):
+        elif cid in ("unexpected_action", "uprising", "signal_jamming", "lucky_shot"):
             params["system_id"] = args.target
         elif cid == "focused_research":
             params["tech_id"] = args.target
+        elif cid == "repeal_law":
+            params["agenda_id"] = args.target
         else:
             params["target"] = args.target
     if args.target_faction is not None:
         params["target_faction"] = args.target_faction.value
+    if args.unit_type is not None:
+        params["unit_type"] = args.unit_type
     return params
 
 
@@ -606,11 +613,29 @@ def _validate_component_args(
                     f"signal_jamming target '{args.target}' must be a non-home system.",
                     f"Valid non-home systems: {_short_list(non_home)}",
                 )
+    elif cid == "lucky_shot":
+        if args.unit_type is not None and args.unit_type not in ("dreadnought", "cruiser", "destroyer"):
+            return _arg_error(
+                f"Invalid lucky_shot unit_type '{args.unit_type}'.",
+                "Choose 'dreadnought', 'cruiser', or 'destroyer'.",
+            )
     elif args.target_faction is not None:
         return _arg_error(
-            "`target_faction` is only used by signal_jamming.",
-            "Omit `target_faction` unless component_id='signal_jamming'.",
+            "`target_faction` is only used by signal_jamming and lucky_shot.",
+            "Omit `target_faction` unless component_id is 'signal_jamming' or 'lucky_shot'.",
         )
+    if cid != "lucky_shot" and args.unit_type is not None:
+        return _arg_error(
+            "`unit_type` is only used by lucky_shot.",
+            "Omit `unit_type` unless component_id='lucky_shot'.",
+        )
+    if cid == "repeal_law" and args.target:
+        active_ids = [law.agenda_id for law in state.active_laws]
+        if args.target not in active_ids:
+            return _arg_error(
+                f"'{args.target}' is not an active law.",
+                f"Active laws: {_short_list(active_ids)}",
+            )
     if cid == "orbital_drop" and args.target:
         mine = {p.planet_id for p in controlled_planets(state, pid)}
         if args.target not in mine:

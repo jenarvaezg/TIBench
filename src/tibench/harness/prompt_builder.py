@@ -852,9 +852,15 @@ class ThreeBlockPromptBuilder:
         self._tools = get_game_tool_specs(include_notes=self._extended)
         fdef = FACTIONS[faction]
         fs = FACTION_FLAGSHIP_SPECS[faction]
+        fs_dice = "N(opp non-fighter ships)" if faction == FactionId.WINNU else str(fs.combat_dice)
+        fs_note = (
+            "; enemy ships in its system cannot use Sustain Damage"
+            if faction == FactionId.MENTAK
+            else ""
+        )
         self._faction_dossier = (
             f"YOU ARE {fdef.name} (`{faction.value}`, home=`{fdef.home_system_id}`, comm_max={fdef.commodities}, "
-            f"flagship={fdef.flagship_name} cb={fs.combat}x{fs.combat_dice} cap={fs.capacity}). "
+            f"flagship={fdef.flagship_name} cb={fs.combat}x{fs_dice} cap={fs.capacity}{fs_note}). "
             f"Abilities: {' '.join(fdef.abilities)}"
         )
         self._current_round = initial_state.round
@@ -1131,7 +1137,7 @@ class ThreeBlockPromptBuilder:
         if compact_you.get("action_cards"):
             if decision.kind in ("action_turn", "play_reactive", "vote_agenda", "combat_assign_hits"):
                 compact_you["action_cards"] = [
-                    {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:120]}
+                    {"id": ac["id"], "t": ac["timing"], "d": (ac.get("desc") or "")[:140]}
                     for ac in compact_you["action_cards"]
                 ]
             else:
@@ -1169,8 +1175,9 @@ class ThreeBlockPromptBuilder:
             compact_pub_objs.append(entry)
 
         mec_p = state.systems["18_mecatol"].planets[0]
+        cust_cost = "FREE via Blood Ties" if self.faction == FactionId.WINNU else "6 inf+TG"
         mec_status = (
-            "OPEN (Custodians: 6 inf+TG)"
+            f"OPEN (Custodians: {cust_cost})"
             if not state.custodians_claimed
             else f"held by {mec_p.owner.value if mec_p.owner else 'unowned'}"
         )

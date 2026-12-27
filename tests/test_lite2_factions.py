@@ -326,3 +326,99 @@ def test_bots_complete_full_match_with_winnu_and_mentak() -> None:
     assert summary.total_events > 50
     assert FACTIONS[FactionId.WINNU].home_system_id in eng.state.systems
     assert FACTIONS[FactionId.MENTAK].home_system_id in eng.state.systems
+
+
+def test_fourth_moon_safe_fallback_and_simultaneous_round_destruction() -> None:
+    from tibench.bots.base import safe_fallback_action
+
+    eng = GameEngine.create(
+        "t_fm_edge",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.MENTAK, FactionId.BARONY, FactionId.SOL, FactionId.HACAN],
+        ruleset="lite-2",
+    )
+    st = eng.state
+    sid = "18_mecatol"
+    # Even if Mentak's Fourth Moon was just destroyed earlier in the same simultaneous round,
+    # mentak_fourth_moon_active=True keeps Barony from sustaining damage!
+    st.systems[sid].space_units = {
+        FactionId.BARONY: SpaceFleet(units={UnitType.DREADNOUGHT: 1}),
+    }
+    st.phase = Phase.ACTION
+    st.turn_order = [FactionId.MENTAK, FactionId.BARONY, FactionId.SOL, FactionId.HACAN]
+    st.active_player_idx = 0
+    st.tactical = TacticalContext(
+        active_player=FactionId.MENTAK,
+        target_system=sid,
+        stage="space_combat",
+        combat=CombatContext(
+            system_id=sid,
+            attacker=FactionId.MENTAK,
+            defender=FactionId.BARONY,
+            combat_type="space",
+            round_num=1,
+            afb_done=True,
+            ambush_done=True,
+            mentak_fourth_moon_active=True,
+            start_of_round_checked=1,
+            round_rolled=True,
+            pending_hits={FactionId.BARONY: 1},
+        ),
+    )
+    dec = eng.get_pending_decision()
+    assert dec is not None and dec.context.get("sustain_blocked") is True
+    # safe_fallback_action MUST emit a legal destroy action, never sustain!
+    fb = safe_fallback_action(st, dec)
+    res = eng.step(FactionId.BARONY, fb)
+    assert res.ok, res.error
+    assert not st.systems[sid].has_ships(FactionId.BARONY)
+
+
+def test_mentak_ambush_wiping_enemy_fleet_skips_afb() -> None:
+    eng = GameEngine.create(
+        "t_amb_kill",
+        seed=42,
+        num_players=4,
+        factions=[FactionId.MENTAK, FactionId.SOL, FactionId.HACAN, FactionId.BARONY],
+        ruleset="lite-2",
+    )
+    st = eng.state
+    st.phase = Phase.ACTION
+    st.turn_order = [FactionId.MENTAK, FactionId.SOL, FactionId.HACAN, FactionId.BARONY]
+    st.active_player_idx = 0
+    for pl in st.players.values():
+        pl.action_cards = []
+    sid = "18_mecatol"
+    # Seed 42 rolls hits on Mentak's 2 cruisers; Sol only has 1 destroyer -> Ambush wipes Sol out!
+    st.systems[sid].space_units = {
+        FactionId.MENTAK: SpaceFleet(units={UnitType.CRUISER: 2, UnitType.DESTROYER: 1}),
+        FactionId.SOL: SpaceFleet(units={UnitType.DESTROYER: 1}),
+    }
+    st.tactical = TacticalContext(
+        active_player=FactionId.MENTAK,
+        target_system=sid,
+        stage="space_combat",
+    )
+    eng._pending_events.clear()
+    eng._advance_tactical()
+    amb_evs = [e for e in eng._pending_events if e.event_type == "AMBUSH_RESOLVED"]
+    afb_evs = [e for e in eng._pending_events if e.event_type == "AFB_RESOLVED"]
+    assert len(amb_evs) == 1 and amb_evs[0].payload["hits"] >= 1
+    assert afb_evs == []  # Combat ended immediately; no spurious AFB against empty space!
+
+
+def test_mcp_rejects_too_many_seats_on_lite2() -> None:
+    import pytest
+
+    from tibench.mcp.session import McpMatchConfig, validate_mcp_config
+
+    with pytest.raises(ValueError, match="exceeding 4 players"):
+        validate_mcp_config(
+            McpMatchConfig(
+                players=4,
+                seed=42,
+                ruleset="lite-2",
+                mcp_seats={"sol": "a", "hacan": "b", "barony": "c", "winnu": "d", "mentak": "e"},
+            )
+        )

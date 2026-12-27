@@ -162,6 +162,10 @@ def validate_mcp_config(cfg: McpMatchConfig) -> tuple[dict[FactionId, str], dict
         if fid in mcp_seat_labels:
             raise ValueError(f"MCP seat given twice for faction '{k}'")
         mcp_seat_labels[fid] = label
+    if len(mcp_seat_labels) > cfg.players:
+        raise ValueError(
+            f"Requested {len(mcp_seat_labels)} MCP seats, exceeding {cfg.players} players."
+        )
 
     if not mcp_seat_labels:
         raise ValueError("at least one MCP seat must be configured")
@@ -475,8 +479,12 @@ class McpMatchSession:
             from tibench.rules.rulesets import select_factions_for_match
 
             drawn = select_factions_for_match(cfg.ruleset, cfg.players, cfg.seed)
-            # Ensure explicitly requested MCP seats are seated in the match
+            # Ensure explicitly requested MCP seats and opponent override factions are seated
             req_factions = list(mcp_seat_labels.keys())
+            for ov_k in norm_overrides:
+                ov_fid = FactionId(ov_k)
+                if ov_fid not in req_factions and len(req_factions) < cfg.players:
+                    req_factions.append(ov_fid)
             seated_factions: list[FactionId] = list(req_factions)
             for fid in drawn:
                 if len(seated_factions) >= cfg.players:
