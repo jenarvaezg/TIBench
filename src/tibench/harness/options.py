@@ -46,12 +46,15 @@ from tibench.engine.objectives import (
     available_tech_specialties,
     can_score_objective,
     controlled_planets,
+    ignore_war_sun_prereqs,
     ready_influence,
     ready_resources,
     select_planets_for_spend,
     tech_research_payment,
+    tg_spend_value,
 )
 from tibench.rules.cards import ACTION_CARDS, OBJECTIVES, RIDER_CARD_IDS, STRATEGY_CARDS
+from tibench.rules.rulesets import get_ruleset
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
@@ -61,7 +64,7 @@ from tibench.rules.types import (
     StrategyCardId,
     UnitType,
 )
-from tibench.rules.units import get_unit_spec, production_cost
+from tibench.rules.units import can_produce_war_sun, get_unit_spec, production_cost
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +118,11 @@ def _enumerate_hit_assignments(
     if fl is None:
         return [[]]
     techs = set(state.players[pid].technologies)
-    required = min(hits, fleet_total_hp(fl, pid, techs, non_fighter_only, sustain_blocked=sustain_blocked))
+    pws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws)
+    required = min(
+        hits,
+        fleet_total_hp(fl, pid, techs, non_fighter_only, sustain_blocked=sustain_blocked, ruleset=state.ruleset, publicize_weapon_schematics=pws),
+    )
     if required <= 0:
         return [[]]
 
@@ -126,7 +133,9 @@ def _enumerate_hit_assignments(
     def try_add(assigns: list[HitAssignment]) -> None:
         if len(results) >= limit:
             return
-        ok, _ = validate_hit_assignments(fl, pid, techs, hits, assigns, non_fighter_only, sustain_blocked=sustain_blocked)
+        ok, _ = validate_hit_assignments(
+            fl, pid, techs, hits, assigns, non_fighter_only, sustain_blocked=sustain_blocked, ruleset=state.ruleset, publicize_weapon_schematics=pws
+        )
         if not ok:
             return
         # Canonicalize order for deduplication
@@ -138,7 +147,9 @@ def _enumerate_hit_assignments(
             seen.add(key)
             results.append(assigns)
 
-    try_add(auto_assign_hits(fl, pid, techs, hits, non_fighter_only, sustain_blocked=sustain_blocked))
+    try_add(
+        auto_assign_hits(fl, pid, techs, hits, non_fighter_only, sustain_blocked=sustain_blocked, ruleset=state.ruleset, publicize_weapon_schematics=pws)
+    )
 
     # Build atomic hit-absorption slots ordered by priority variants:
     # Each slot is (unit_type, action, max_count) where sustain is evaluated before destroy of same ship.
@@ -150,7 +161,7 @@ def _enumerate_hit_assignments(
     slots: list[tuple[UnitType, str, int]] = []
     if not sustain_blocked:
         for u in eligible_types:
-            spec = get_unit_spec(u, pid, techs)
+            spec = get_unit_spec(u, pid, techs, ruleset=state.ruleset, publicize_weapon_schematics=pws)
             if spec.sustain_damage:
                 undam = max(0, fl.units[u] - fl.damaged.get(u, 0))
                 if undam > 0:
@@ -374,7 +385,8 @@ def _build_move_ships_options(
                 )
             )
 
-    if nf_room <= 0 or not sources:
+    has_fighter_ii = "fighter_ii" in state.players[pid].technologies
+    if (nf_room <= 0 and not has_fighter_ii) or not sources:
         opts.append(
             ClosedOption(
                 option_id="OPT_0",
@@ -416,9 +428,9 @@ def _build_move_ships_options(
         max(base_need_inf, 2) if (unowned_or_enemy_planets and enemy_ships_here) else (99 if unowned_or_enemy_planets else 0)
     )
 
-    cap_first = ["carrier", "flagship", "dreadnought", "cruiser", "destroyer"]
-    combat_first = ["flagship", "dreadnought", "cruiser", "carrier", "destroyer"]
-    fast_first = ["cruiser", "destroyer", "dreadnought", "carrier", "flagship"]
+    cap_first = ["war_sun", "carrier", "flagship", "dreadnought", "cruiser", "destroyer"]
+    combat_first = ["war_sun", "flagship", "dreadnought", "cruiser", "carrier", "destroyer"] + (["fighter"] if has_fighter_ii else [])
+    fast_first = ["cruiser", "destroyer", "war_sun", "dreadnought", "carrier", "flagship"] + (["fighter"] if has_fighter_ii else [])
 
     for src in sources:
         is_home = state.systems[src["from_system"]].kind == "home"
@@ -435,7 +447,7 @@ def _build_move_ships_options(
         # 2. Escorted expansion / raiding force: up to 2 ships (carrier + combat escort)
         if nf_room >= 2 and src["max_possible_capacity"] > 0:
             mv, _, _ = _pack_source_move(
-                src, is_home, ["carrier", "dreadnought", "cruiser", "flagship", "destroyer"],
+                src, is_home, ["war_sun", "carrier", "dreadnought", "cruiser", "flagship", "destroyer"],
                 max_nf_ships=2, nf_room=nf_room, gd_used=False,
                 want_infantry=max(base_need_inf, 2) if target_sys.planets else 0,
                 want_fighters=True, keep_home_defender=True,
@@ -588,10 +600,15 @@ def _build_validated_unit_package(
     """Greedily fill a Space Dock build strictly respecting cost, plastic, prod_cap, fleet supply and
     space capacity (fighters must fit in docks/carriers, counting ships built in the same order)."""
     builds: dict[UnitType, int] = {}
-    system_id = next(
-        (sid for sid, sysm in sorted(state.systems.items()) if any(pl.planet_id == planet_id for pl in sysm.planets)),
-        None,
+    system_id = (
+        planet_id
+        if planet_id in state.systems
+        else next(
+            (sid for sid, sysm in sorted(state.systems.items()) if any(pl.planet_id == planet_id for pl in sysm.planets)),
+            None,
+        )
     )
+    is_supernova_prod = planet_id in state.systems
     units_built = 0
     rem_nf = nf_room
     final_cost = 0
@@ -599,7 +616,11 @@ def _build_validated_unit_package(
     for utype, cnt in wishlist:
         if cnt <= 0 or units_built + cnt > prod_cap:
             continue
-        spec = get_unit_spec(utype, pid, techs)
+        if is_supernova_prod and utype == UnitType.INFANTRY:
+            continue
+        if utype == UnitType.WAR_SUN and not can_produce_war_sun(pid, techs, state.ruleset):
+            continue
+        spec = get_unit_spec(utype, pid, techs, ruleset=state.ruleset)
         if spec.plastic_limit is not None:
             on_board = count_player_plastic(state, pid, utype) + builds.get(utype, 0)
             if on_board + cnt > spec.plastic_limit:
@@ -613,7 +634,7 @@ def _build_validated_unit_package(
             if space_capacity_overflow(state, pid, system_id, space_extra) > 0:
                 continue
         reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
-        cost = production_cost(trial, pid, techs, regulated_conscription=reg_con)
+        cost = production_cost(trial, pid, techs, regulated_conscription=reg_con, ruleset=state.ruleset)
         if cost > 0 and select_planets_for_spend(state, pid, cost, "resources") is None:
             continue
         builds[utype] = trial[utype]
@@ -643,8 +664,9 @@ def _scoring_spend_warning(
     pl = state.players[pid]
     scored = set(pl.scored_objectives)
     cur_tg = pl.trade_goods
-    cur_res = ready_resources(state, pid) + cur_tg
-    cur_inf = ready_influence(state, pid) + cur_tg
+    tg_val = tg_spend_value(state, pid)
+    cur_res = ready_resources(state, pid) + cur_tg * tg_val
+    cur_inf = ready_influence(state, pid) + cur_tg * tg_val
     cur_tok = pl.tactic_tokens + pl.strategy_tokens
 
     # Simulate exact planet exhaustion + TG consumption so dual-stat planets and TG objectives are caught!
@@ -768,7 +790,10 @@ def _build_produce_units_options(
             ),
             (
                 "Capital Ship",
-                [
+                (
+                    [(UnitType.WAR_SUN, 1)] if can_produce_war_sun(pid, techs, state.ruleset) else []
+                )
+                + [
                     (UnitType.FLAGSHIP, 1),
                     (UnitType.DREADNOUGHT, 1),
                     (UnitType.FIGHTER, 2),
@@ -952,6 +977,144 @@ def _build_closed_options_assisted(
                             action=PlayReactiveAction(play=True, option_id="skilled_retreat", params={"retreat_to": dest}),
                         )
                     )
+            elif opt_name == "salvage_operations":
+                for ut in list(wctx.get("eligible_units") or []):
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Salvage Operations to produce 1 {ut} in [{wctx.get('system_id', '?')}]",
+                            action=PlayReactiveAction(play=True, option_id="salvage_operations", params={"unit_type": ut}),
+                        )
+                    )
+            elif opt_name == "quantum_datahub_node":
+                my_cards = list(wctx.get("hacan_cards") or [])
+                other_cards = dict(wctx.get("other_cards") or {})
+                for give_c in my_cards:
+                    for tf, cards_t in sorted(other_cards.items()):
+                        for take_c in cards_t:
+                            opts.append(
+                                ClosedOption(
+                                    option_id=f"OPT_{len(opts)}",
+                                    label=f"Play Quantum Datahub Node: give {give_c} + 3 TG to {tf} for {take_c}",
+                                    action=PlayReactiveAction(
+                                        play=True,
+                                        option_id="quantum_datahub_node",
+                                        params={"target_faction": tf, "give_card": give_c, "take_card": take_c},
+                                    ),
+                                )
+                            )
+            elif opt_name == "military_support":
+                for p in controlled_planets(state, pid):
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Military Support: remove 1 Sol strategy token & place 2 infantry on {p.planet_id}",
+                            action=PlayReactiveAction(
+                                play=True, option_id="military_support", params={"planet_id": p.planet_id}
+                            ),
+                        )
+                    )
+            elif opt_name == "integrated_economy":
+                ie_pid = str(wctx.get("planet_id", "?"))
+                ie_max = int(wctx.get("max_cost", 1))
+                reg_ie = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+                tg_mult = tg_spend_value(state, pid)
+                avail_ie = (
+                    ready_resources(state, pid)
+                    + pl.trade_goods * tg_mult
+                    + (1 if "sarween_tools" in pl.technologies else 0)
+                )
+                eff_ie = min(ie_max, avail_ie)
+                if eff_ie >= 1:
+                    inf_cnt = eff_ie if reg_ie else eff_ie * 2
+                    opts.append(
+                        ClosedOption(
+                            option_id=f"OPT_{len(opts)}",
+                            label=f"Play Integrated Economy on {ie_pid}: produce {inf_cnt}x infantry (cost {eff_ie})",
+                            action=PlayReactiveAction(
+                                play=True,
+                                option_id="integrated_economy",
+                                params={"units": {UnitType.INFANTRY.value: inf_cnt}},
+                            ),
+                        )
+                    )
+                    if eff_ie >= 2:
+                        small_inf = 1 if reg_ie else 2
+                        opts.append(
+                            ClosedOption(
+                                option_id=f"OPT_{len(opts)}",
+                                label=f"Play Integrated Economy on {ie_pid}: produce {small_inf}x infantry (cost 1)",
+                                action=PlayReactiveAction(
+                                    play=True,
+                                    option_id="integrated_economy",
+                                    params={"units": {UnitType.INFANTRY.value: small_inf}},
+                                ),
+                            )
+                        )
+            elif opt_name == "exotrireme_sacrifice":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play Exotrireme II: destroy 1 Dreadnought to destroy up to 2 enemy ships in [{wctx.get('system_id', '?')}]",
+                        action=PlayReactiveAction(play=True, option_id="exotrireme_sacrifice"),
+                    )
+                )
+            elif opt_name == "nullification_field":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play Nullification Field (exhaust + 1 strat token): end {wctx.get('active_player', '?')}'s turn in [{wctx.get('system_id', '?')}]",
+                        action=PlayReactiveAction(play=True, option_id="nullification_field"),
+                    )
+                )
+            elif opt_name == "instinct_training":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play Instinct Training (exhaust + 1 strat token): cancel '{wctx.get('card_id', '?')}' by {wctx.get('caster', '?')}",
+                        action=PlayReactiveAction(play=True, option_id="instinct_training"),
+                    )
+                )
+            elif opt_name == "spatial_conduit_cylinder":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play Spatial Conduit Cylinder (exhaust): treat [{wctx.get('system_id', '?')}] as adjacent to all your unit systems",
+                        action=PlayReactiveAction(play=True, option_id="spatial_conduit_cylinder"),
+                    )
+                )
+            elif opt_name == "research_agreement":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play Research Agreement: gain '{wctx.get('tech_id', '?')}' researched by Jol-Nar",
+                        action=PlayReactiveAction(play=True, option_id="research_agreement"),
+                    )
+                )
+            elif opt_name == "war_funding":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label="Play War Funding: reroll all opponent space combat dice and your missed dice this round",
+                        action=PlayReactiveAction(play=True, option_id="war_funding"),
+                    )
+                )
+            elif opt_name == "tekklar_legion":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label="Play Tekklar Legion: +1 to ground combat rolls this invasion (-1 for Sardakk if opponent)",
+                        action=PlayReactiveAction(play=True, option_id="tekklar_legion"),
+                    )
+                )
+            elif opt_name == "political_favor":
+                opts.append(
+                    ClosedOption(
+                        option_id=f"OPT_{len(opts)}",
+                        label=f"Play Political Favor: remove 1 Xxcha strategy token & discard agenda '{wctx.get('agenda_id', '?')}'",
+                        action=PlayReactiveAction(play=True, option_id="political_favor"),
+                    )
+                )
             elif opt_name == "sabotage":
                 lbl = f"Play Sabotage to cancel '{wctx.get('card_id', '?')}' by {wctx.get('caster', '?')}"
                 opts.append(
@@ -1053,7 +1216,7 @@ def _build_closed_options_assisted(
         card = StrategyCardId(decision.context["card_id"])
         opts = []
         if card == StrategyCardId.LEADERSHIP:
-            max_inf = ready_influence(state, pid) + pl.trade_goods
+            max_inf = ready_influence(state, pid) + pl.trade_goods * tg_spend_value(state, pid)
             on_board = sum(1 for s in state.systems.values() if pid in s.command_tokens)
             token_room = max(0, 16 - (pl.tactic_tokens + pl.fleet_tokens + pl.strategy_tokens) - on_board)
             max_tok = min(max_inf // 3, token_room)  # respect LRR 20 16-token reinforcement limit
@@ -1073,12 +1236,22 @@ def _build_closed_options_assisted(
             owned = set(pl.technologies)
             specs = available_tech_specialties(state, pid)
             sec_cost = 0 if pid == FactionId.JOL_NAR else 4
+            rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
+            ignore_ws = ignore_war_sun_prereqs(state)
             # Only techs the engine can actually pay for: specialty planets exhausted to skip prerequisites
             # cannot also pay the cost (LRR 90.14), so prereq-eligible != payable.
             elig = [
                 tid
-                for tid in TECHNOLOGIES
-                if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+                for tid in rs_techs
+                if can_research_tech(
+                    tid,
+                    owned,
+                    specs,
+                    ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR),
+                    faction=pid,
+                    ruleset=state.ruleset,
+                    ignore_war_sun_prereqs=ignore_ws,
+                )
                 and tech_research_payment(state, pid, tid, sec_cost) is not None
             ]
             # Rank ALL eligible techs (no cap: every legal choice must be offered), objective-relevant first.
@@ -1222,9 +1395,15 @@ def _build_closed_options_assisted(
                     )
                 )
         else:
+            acq_note = f"{FactionId.WINNU.value}:acquiescence"
+            is_free_acq = (
+                pid != FactionId.WINNU
+                and decision.context.get("issuer") == FactionId.WINNU.value
+                and acq_note in pl.promissory_notes_held
+            )
             is_free_trade = card == StrategyCardId.TRADE and (pl.free_trade_secondary or pid == FactionId.HACAN)
-            free_note = " (FREE)" if is_free_trade else " (1 strat token)"
-            s_warn = "" if is_free_trade else _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
+            free_note = " (FREE via Acquiescence)" if is_free_acq else (" (FREE)" if is_free_trade else " (1 strat token)")
+            s_warn = "" if (is_free_trade or is_free_acq) else _scoring_spend_warning(state, pid, strat_cost=1, card_being_resolved=card)
             opts.append(
                 ClosedOption(
                     option_id=f"OPT_{len(opts)}",

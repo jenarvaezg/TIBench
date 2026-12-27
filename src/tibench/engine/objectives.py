@@ -9,7 +9,7 @@ from tibench.engine.map_gen import count_player_plastic, get_adjacent_systems
 from tibench.engine.models import AuthoritativeState, PlanetState
 from tibench.rules.cards import OBJECTIVES
 from tibench.rules.factions import FACTIONS
-from tibench.rules.techs import TECHNOLOGIES
+from tibench.rules.techs import TECHNOLOGIES, get_tech_prerequisites
 from tibench.rules.types import (
     FactionId,
     ObjectiveStage,
@@ -83,9 +83,20 @@ def tech_specialty_planets_to_exhaust(
         ),
         key=lambda p: (p.resources + p.influence, p.planet_id),
     )
+    prereqs = get_tech_prerequisites(
+        tech_id,
+        state.ruleset,
+        ignore_war_sun_prereqs=(
+            any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws)
+            and any(
+                "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies
+                for p in state.players.values()
+            )
+        ),
+    )
     chosen: list[str] = []
-    for color in sorted(tech.prerequisites, key=lambda c: c.value):
-        need = max(0, tech.prerequisites[color] - owned_counts.get(color, 0))
+    for color in sorted(prereqs, key=lambda c: c.value):
+        need = max(0, prereqs[color] - owned_counts.get(color, 0))
         skip = min(need, free_skips)
         need -= skip
         free_skips -= skip
@@ -124,11 +135,12 @@ def can_score_objective(
         if p.owner == faction
     ]
 
-    # Spend objectives
+    # Spend objectives (Mirror Computing doubles TG value for resource/influence spend, NOT spend_trade_goods)
+    tg_val = 2 if "mirror_computing" in player.technologies else 1
     if obj.spend_resources > 0:
-        return ready_resources(state, faction) + player.trade_goods >= obj.spend_resources
+        return ready_resources(state, faction) + player.trade_goods * tg_val >= obj.spend_resources
     if obj.spend_influence > 0:
-        return ready_influence(state, faction) + player.trade_goods >= obj.spend_influence
+        return ready_influence(state, faction) + player.trade_goods * tg_val >= obj.spend_influence
     if obj.spend_trade_goods > 0:
         return player.trade_goods >= obj.spend_trade_goods
     if obj.spend_tokens > 0:
@@ -241,8 +253,26 @@ def can_score_objective(
                     if state.systems[asid].has_ships(faction):
                         return True
         return False
+    if objective_id == "adapt_new_strategies":
+        return (
+            sum(1 for t in player.technologies if t in TECHNOLOGIES and TECHNOLOGIES[t].faction is not None)
+            >= 2
+        )
 
     return False
+
+
+def tg_spend_value(state: AuthoritativeState, faction: FactionId) -> int:
+    """Resource/influence value of 1 Trade Good spent by `faction` (2 with Mentak Mirror Computing)."""
+    return 2 if "mirror_computing" in state.players[faction].technologies else 1
+
+
+def ignore_war_sun_prereqs(state: AuthoritativeState) -> bool:
+    """Whether Publicize Weapon Schematics removes War Sun prerequisites (law active and someone owns War Sun)."""
+    return any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
+        "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies
+        for p in state.players.values()
+    )
 
 
 def objective_progress_str(
@@ -264,13 +294,14 @@ def objective_progress_str(
 
     if obj.stage in (ObjectiveStage.STAGE_I, ObjectiveStage.STAGE_II) and not controls_home_system(state, faction):
         return "NEED_HOME"
+    tg_val = tg_spend_value(state, faction)
     if obj.spend_resources > 0:
-        have = ready_resources(state, faction) + player.trade_goods
-        tot = sum(p.resources for p in controlled_planets(state, faction)) + player.trade_goods
+        have = ready_resources(state, faction) + player.trade_goods * tg_val
+        tot = sum(p.resources for p in controlled_planets(state, faction)) + player.trade_goods * tg_val
         return f"{have}/{obj.spend_resources} res(tot:{tot})"
     if obj.spend_influence > 0:
-        have = ready_influence(state, faction) + player.trade_goods
-        tot = sum(p.influence for p in controlled_planets(state, faction)) + player.trade_goods
+        have = ready_influence(state, faction) + player.trade_goods * tg_val
+        tot = sum(p.influence for p in controlled_planets(state, faction)) + player.trade_goods * tg_val
         return f"{have}/{obj.spend_influence} inf(tot:{tot})"
     if obj.spend_trade_goods > 0:
         return f"{player.trade_goods}/{obj.spend_trade_goods} TG"
@@ -366,6 +397,9 @@ def objective_progress_str(
         return f"{have}/4 industrial"
     if objective_id == "threaten_enemies":
         return "0/1 adj-rival-home"
+    if objective_id == "adapt_new_strategies":
+        have = sum(1 for t in player.technologies if t in TECHNOLOGIES and TECHNOLOGIES[t].faction is not None)
+        return f"{have}/2 faction-techs"
     return "0/1"
 
 
@@ -376,6 +410,8 @@ def validate_spend(
     spend_tg: int,
     required_amount: int,
     kind: str,  # "resources" | "influence"
+    *,
+    swapped_planet: str | None = None,
 ) -> tuple[bool, str]:
     """Validate that spending `spend_planets` + `spend_tg` covers `required_amount`."""
     player = state.players[faction]
@@ -384,7 +420,8 @@ def validate_spend(
     if len(set(spend_planets)) != len(spend_planets):
         return False, "Duplicate planet_id in spend_planets."
 
-    total = spend_tg
+    tg_val = 2 if "mirror_computing" in player.technologies else 1
+    total = spend_tg * tg_val
     for pid in spend_planets:
         found = state.find_planet(pid)
         if found is None:
@@ -394,7 +431,10 @@ def validate_spend(
             return False, f"You do not control planet '{pid}'."
         if planet.exhausted:
             return False, f"Planet '{pid}' is already exhausted."
-        total += planet.resources if kind == "resources" else planet.influence
+        if pid == swapped_planet:
+            total += planet.influence if kind == "resources" else planet.resources
+        else:
+            total += planet.resources if kind == "resources" else planet.influence
 
     if total < required_amount:
         return False, f"Insufficient {kind}: provided {total}, required {required_amount}."
@@ -407,22 +447,30 @@ def select_planets_for_spend(
     required: int,
     kind: str,
     exclude: Collection[str] = (),
+    *,
+    swapped_planet: str | None = None,
 ) -> tuple[list[str], int] | None:
     """Helper for bots/auto-pay: greedily choose ready planets + minimal TG to pay `required`."""
     player = state.players[faction]
     ready = [p for p in controlled_planets(state, faction) if not p.exhausted and p.planet_id not in exclude]
+
+    def _p_val(p: PlanetState, k: str) -> int:
+        if p.planet_id == swapped_planet:
+            return p.influence if k == "resources" else p.resources
+        return p.resources if k == "resources" else p.influence
+
     if kind == "resources":
         # Prefer planets with higher resources-to-influence ratio
-        ready.sort(key=lambda p: (p.resources - p.influence, p.resources, p.planet_id), reverse=True)
+        ready.sort(key=lambda p: (_p_val(p, "resources") - _p_val(p, "influence"), _p_val(p, "resources"), p.planet_id), reverse=True)
     else:
-        ready.sort(key=lambda p: (p.influence - p.resources, p.influence, p.planet_id), reverse=True)
+        ready.sort(key=lambda p: (_p_val(p, "influence") - _p_val(p, "resources"), _p_val(p, "influence"), p.planet_id), reverse=True)
 
     chosen: list[str] = []
     acc = 0
     for p in ready:
         if acc >= required:
             break
-        val = p.resources if kind == "resources" else p.influence
+        val = _p_val(p, kind)
         if val <= 0:
             continue
         chosen.append(p.planet_id)
@@ -430,7 +478,8 @@ def select_planets_for_spend(
 
     if acc >= required:
         return chosen, 0
-    needed_tg = required - acc
+    tg_val = 2 if "mirror_computing" in player.technologies else 1
+    needed_tg = (required - acc + tg_val - 1) // tg_val
     if needed_tg <= player.trade_goods:
         return chosen, needed_tg
     return None

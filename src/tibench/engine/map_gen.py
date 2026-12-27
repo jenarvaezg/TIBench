@@ -263,6 +263,31 @@ def get_adjacent_systems(
     travel_ban = for_movement and any(law.agenda_id == "enforced_travel_ban" for law in state.active_laws)
     use_wormholes = include_wormholes and not travel_ban and origin.wormhole is not None
 
+    # Winnu Lazax Gate Folding: during Winnu's tactical action, if Winnu doesn't control Mecatol Rex,
+    # treat 18_mecatol as having both alpha and beta wormholes.
+    lazax_active = (
+        for_movement
+        and include_wormholes
+        and not travel_ban
+        and state.tactical is not None
+        and state.tactical.active_player == FactionId.WINNU
+        and "lazax_gate_folding" in state.players[FactionId.WINNU].technologies
+        and not any(p.owner == FactionId.WINNU for p in state.systems["18_mecatol"].planets)
+    )
+    # Jol-Nar Spatial Conduit Cylinder: active system is adjacent to all other systems containing Jol-Nar units.
+    scc_active = (
+        for_movement
+        and state.tactical is not None
+        and state.tactical.spatial_conduit_active
+    )
+    scc_faction = state.tactical.active_player if (scc_active and state.tactical is not None) else None
+    scc_target = state.tactical.target_system if (scc_active and state.tactical is not None) else None
+
+    def _has_any_unit(sys_obj: SystemState, fac: FactionId) -> bool:
+        if sys_obj.has_ships(fac):
+            return True
+        return any(p.owner == fac and any(c > 0 for c in p.units.values()) for p in sys_obj.planets)
+
     adj: list[str] = []
     for sid, sys in state.systems.items():
         if sid == system_id:
@@ -270,6 +295,21 @@ def get_adjacent_systems(
         if hex_distance((oq, or_), sys.coords) == 1:
             adj.append(sid)
         elif use_wormholes and sys.wormhole == origin.wormhole:
+            adj.append(sid)
+        elif lazax_active and (
+            (system_id == "18_mecatol" and sys.wormhole is not None)
+            or (sid == "18_mecatol" and origin.wormhole is not None)
+        ):
+            adj.append(sid)
+        elif (
+            scc_active
+            and scc_faction is not None
+            and scc_target is not None
+            and (
+                (system_id == scc_target and _has_any_unit(sys, scc_faction))
+                or (sid == scc_target and _has_any_unit(origin, scc_faction))
+            )
+        ):
             adj.append(sid)
     adj.sort()
     return adj
@@ -323,8 +363,10 @@ def can_ship_reach(
     techs = set(player.technologies)
     shared_research = any(law.agenda_id == "shared_research" for law in state.active_laws)
 
-    # Supernova is always impassable
-    if target.anomaly == AnomalyType.SUPERNOVA:
+    # Supernova is impassable unless Muaat (Gashlai Physiology: move through) or Magmus Reactor (move into & through)
+    can_enter_supernova = "magmus_reactor" in techs
+    can_pass_supernova = faction == FactionId.MUAAT or can_enter_supernova
+    if target.anomaly == AnomalyType.SUPERNOVA and not can_enter_supernova:
         return False, 0
     # Asteroid field requires Antimass Deflectors
     if target.anomaly == AnomalyType.ASTEROID_FIELD and "antimass_deflectors" not in techs:
@@ -354,7 +396,11 @@ def can_ship_reach(
         for nxt in get_adjacent_systems(state, curr, include_wormholes=True, for_movement=True):
             nsys = state.systems[nxt]
             if nsys.anomaly == AnomalyType.SUPERNOVA:
-                continue
+                if nxt == to_system:
+                    if not can_enter_supernova:
+                        continue
+                elif not can_pass_supernova:
+                    continue
             if nsys.anomaly == AnomalyType.ASTEROID_FIELD and "antimass_deflectors" not in techs:
                 continue
 
@@ -365,13 +411,14 @@ def can_ship_reach(
                     return True, 0
                 continue
 
-            # Cannot fly THROUGH enemy ships in v1
-            has_enemy_ships = any(
-                other != faction and fleet.total_ships() > 0
-                for other, fleet in nsys.space_units.items()
-            )
-            if has_enemy_ships:
-                continue
+            # Cannot fly THROUGH enemy ships unless owning Light/Wave Deflector
+            if "light_wave_deflector" not in techs:
+                has_enemy_ships = any(
+                    other != faction and fleet.total_ships() > 0
+                    for other, fleet in nsys.space_units.items()
+                )
+                if has_enemy_ships:
+                    continue
 
             # Nebula stops movement on entry (unless Shared Research law)
             if nsys.anomaly == AnomalyType.NEBULA and not shared_research:

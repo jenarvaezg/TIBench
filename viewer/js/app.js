@@ -625,11 +625,13 @@ function renderPlayerMat() {
   }).join("");
 
   // Tech cards
+  const exhaustedTechSet = new Set(pl.exhausted_technologies || []);
   const techHtml = (pl.technologies || []).map(tid => {
     const tdef = TECHNOLOGIES[tid];
     const c = TECH_COLOR_HEX[tdef?.color] || "#94a3b8";
-    return `<div class="table-card" style="border-left-color:${c}">
-      <div style="font-weight:800;color:${c};">${esc(tdef ? tdef.name : tid)}</div>
+    const exh = exhaustedTechSet.has(tid);
+    return `<div class="table-card${exh ? " exhausted" : ""}" style="border-left-color:${c};${exh ? "opacity:0.65;" : ""}">
+      <div style="font-weight:800;color:${c};">${esc(tdef ? tdef.name : tid)}${exh ? ' <span style="font-size:9px;color:var(--muted);">(AGOTADA)</span>' : ""}</div>
       <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(tdef?.desc || "")}</div>
     </div>`;
   }).join("") || `<div style="color:var(--muted);font-size:11px;">Sin tecnologías aún.</div>`;
@@ -657,7 +659,15 @@ function renderPlayerMat() {
     return `<span class="mini-tag support" title="${esc(def?.desc || "")}">🏆 ${esc(def ? def.name : oid)} (+${def?.vp || 1})</span>`;
   }).join(" ") || `<span style="color:var(--muted);font-size:11px;">Ninguno aún</span>`;
 
-  const pnHtml = (pl.promissory_notes_held || []).map(note => {
+  const pnPlayAreaHtml = (pl.play_area_promissory_notes || []).map(note => {
+    const [issuer, ntype] = String(note).split(":");
+    const ndef = PROMISSORY_NOTES[ntype];
+    return `<div class="table-card" style="border-left-color:${fCols[issuer] || "#38bdf8"};background:rgba(56,189,248,0.10);">
+      <strong>★ ${esc(ndef ? ndef.name : ntype)}</strong> <span style="color:${fCols[issuer]};font-size:10px;">(BOCA ARRIBA • de ${U(issuer)})</span>
+      <div style="color:var(--muted);font-size:10px;margin-top:2px;">${esc(ndef?.desc || "")}</div>
+    </div>`;
+  }).join("");
+  const pnHtml = pnPlayAreaHtml + (pl.promissory_notes_held || []).map(note => {
     const [issuer, ntype] = String(note).split(":");
     const ndef = PROMISSORY_NOTES[ntype];
     const foreign = issuer !== matOpenFaction;

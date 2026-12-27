@@ -13,7 +13,14 @@ from tibench.engine.models import (
     ReactiveWindow,
     TacticalContext,
 )
-from tibench.rules.types import FactionId, Phase, PromissoryNoteType, StrategyCardId, UnitType
+from tibench.rules.types import (
+    SHIP_TYPES,
+    FactionId,
+    Phase,
+    PromissoryNoteType,
+    StrategyCardId,
+    UnitType,
+)
 
 
 def _transfer_bundle(
@@ -91,6 +98,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             for pl in state.players.values():
                 pl.passed = False
         state.transactions_this_turn.clear()
+        state.turn_start_checked = False
         state.diplomacy_window_id = f"r{state.round}_{state.phase.value}_{event.seq}"
         state.message_counts_window.clear()
         state.proposal_counts_window.clear()
@@ -140,6 +148,27 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             pl.exhausted_strategy_cards.clear()
             pl.free_trade_secondary = False
         state.strategy_disgraced_card.clear()
+        state.qdn_checked = False
+
+    elif etype == "STRATEGY_CARDS_SWAPPED":
+        f1 = FactionId(p["faction_a"])
+        f2 = FactionId(p["faction_b"])
+        c1 = StrategyCardId(p["card_a"])
+        c2 = StrategyCardId(p["card_b"])
+        pl1 = state.players[f1]
+        pl2 = state.players[f2]
+        if c1 in pl1.strategy_cards:
+            pl1.strategy_cards.remove(c1)
+        if c2 in pl2.strategy_cards:
+            pl2.strategy_cards.remove(c2)
+        if c2 not in pl1.strategy_cards:
+            pl1.strategy_cards.append(c2)
+        if c1 not in pl2.strategy_cards:
+            pl2.strategy_cards.append(c1)
+        state.qdn_checked = True
+
+    elif etype == "QDN_CHECKED":
+        state.qdn_checked = True
 
     elif etype == "SYSTEM_ACTIVATED":
         faction = FactionId(p["faction"])
@@ -280,11 +309,21 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         else:
             fleet = sys.get_fleet(faction)
             dmg_rm = p.get("damaged_destroyed") or {}
-            for u_str, cnt in p["units"].items():
+            for u_str, cnt in sorted(p["units"].items()):
                 utype = UnitType(u_str)
                 fleet.units[utype] = max(0, fleet.units.get(utype, 0) - cnt)
                 if u_str in dmg_rm and utype in fleet.damaged:
                     fleet.damaged[utype] = max(0, fleet.damaged[utype] - int(dmg_rm[u_str]))
+                if (
+                    cnt > 0
+                    and utype in SHIP_TYPES
+                    and state.tactical is not None
+                    and state.tactical.combat is not None
+                    and state.ruleset not in ("lite-1", "lite-2")
+                    and utype not in state.tactical.combat.destroyed_ship_types
+                ):
+                    state.tactical.combat.destroyed_ship_types.append(utype)
+                    state.tactical.combat.destroyed_ship_types.sort(key=lambda u: u.value)
             sys.clean_fleets()
 
     elif etype == "UNIT_DAMAGED":
@@ -344,6 +383,68 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         assert found is not None
         _, planet = found
         planet.units[UnitType.INFANTRY] = planet.units.get(UnitType.INFANTRY, 0) + p["count"]
+
+    elif etype == "SHIPS_PLACED":
+        faction = FactionId(p["faction"])
+        sys = state.systems[p["system_id"]]
+        fleet = sys.get_fleet(faction)
+        for u_str, cnt in p["units"].items():
+            if cnt > 0:
+                utype = UnitType(u_str)
+                fleet.units[utype] = fleet.units.get(utype, 0) + cnt
+        sys.clean_fleets()
+
+    elif etype == "INFANTRY_RESPAWN_ROLLED":
+        faction = FactionId(p["faction"])
+        successes = int(p.get("successes", 0))
+        if successes > 0:
+            state.players[faction].respawning_infantry += successes
+
+    elif etype == "INFANTRY_RESPAWNED":
+        faction = FactionId(p["faction"])
+        pl = state.players[faction]
+        cnt = int(p.get("count", 0))
+        pid = p.get("planet_id")
+        if pid and cnt > 0:
+            found = state.find_planet(pid)
+            if found is not None:
+                found[1].units[UnitType.INFANTRY] = found[1].units.get(UnitType.INFANTRY, 0) + cnt
+        pl.respawning_infantry = 0
+
+    elif etype == "TECH_EXHAUSTED":
+        faction = FactionId(p["faction"])
+        tid = p["tech_id"]
+        pl = state.players[faction]
+        if tid not in pl.exhausted_technologies:
+            pl.exhausted_technologies.append(tid)
+
+    elif etype == "TECHS_READIED":
+        if p.get("all_players"):
+            for pl_obj in state.players.values():
+                pl_obj.exhausted_technologies.clear()
+        else:
+            faction = FactionId(p["faction"])
+            for tid in p.get("tech_ids", []):
+                if tid in state.players[faction].exhausted_technologies:
+                    state.players[faction].exhausted_technologies.remove(tid)
+
+    elif etype == "ACTION_COUNT_UPDATED":
+        faction = FactionId(p["faction"])
+        state.players[faction].actions_taken_this_turn = int(p["actions_taken"])
+
+    elif etype == "INFANTRY_MOVED":
+        for mv in p.get("moves", []):
+            src = state.find_planet(mv["from_planet"])
+            dst = state.find_planet(mv["to_planet"])
+            cnt = int(mv["count"])
+            if src is not None and dst is not None and cnt > 0:
+                src_p = src[1]
+                dst_p = dst[1]
+                actual = min(cnt, src_p.unit_count(UnitType.INFANTRY))
+                if actual > 0:
+                    src_p.units[UnitType.INFANTRY] = src_p.unit_count(UnitType.INFANTRY) - actual
+                    src_p.clean()
+                    dst_p.units[UnitType.INFANTRY] = dst_p.unit_count(UnitType.INFANTRY) + actual
 
     elif etype == "TECH_RESEARCHED":
         faction = FactionId(p["faction"])
@@ -484,6 +585,9 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
 
     elif etype == "TURN_ADVANCED":
         state.active_player_idx = p["active_player_idx"]
+        state.turn_start_checked = False
+        for pl_obj in state.players.values():
+            pl_obj.actions_taken_this_turn = 0
         state.transactions_this_turn.clear()
         state.diplomacy_window_id = f"r{state.round}_turn_{event.seq}"
         state.message_counts_window.clear()
@@ -524,6 +628,18 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         if state.reactive_stack:
             state.reactive_stack.pop()
 
+    elif etype == "MILITARY_SUPPORT_CHECKED":
+        state.turn_start_checked = True
+
+    elif etype == "PROMISSORY_NOTE_PLAYED_FACEUP":
+        note = p["note"]
+        holder = FactionId(p["holder"])
+        pl_h = state.players[holder]
+        if note in pl_h.promissory_notes_held:
+            pl_h.promissory_notes_held.remove(note)
+        if note not in pl_h.play_area_promissory_notes:
+            pl_h.play_area_promissory_notes.append(note)
+
     elif etype == "PROMISSORY_NOTE_RETURNED":
         note = p["note"]
         holder = FactionId(p["holder"])
@@ -532,6 +648,8 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         pl_i = state.players[issuer]
         if note in pl_h.promissory_notes_held:
             pl_h.promissory_notes_held.remove(note)
+        if note in pl_h.play_area_promissory_notes:
+            pl_h.play_area_promissory_notes.remove(note)
         if note not in pl_i.promissory_notes_held:
             pl_i.promissory_notes_held.append(note)
         if p.get("revoke_support") and issuer in pl_h.support_from:

@@ -14,9 +14,11 @@ class FactionId(StrEnum):
     XXCHA = "xxcha"
     WINNU = "winnu"
     MENTAK = "mentak"
+    MUAAT = "muaat"
 
 
 class UnitType(StrEnum):
+    WAR_SUN = "war_sun"
     FLAGSHIP = "flagship"
     DREADNOUGHT = "dreadnought"
     CARRIER = "carrier"
@@ -30,6 +32,7 @@ class UnitType(StrEnum):
 
 SHIP_TYPES: frozenset[UnitType] = frozenset(
     {
+        UnitType.WAR_SUN,
         UnitType.FLAGSHIP,
         UnitType.DREADNOUGHT,
         UnitType.CARRIER,
@@ -105,6 +108,12 @@ class TimingWindow(StrEnum):
     WHEN_AGENDA_REVEALED = "when_agenda_revealed"
     AFTER_AGENDA_REVEALED = "after_agenda_revealed"
     AFTER_SPEAKER_VOTES = "after_speaker_votes"
+    AFTER_PLANET_CLAIMED = "after_planet_claimed"
+    END_OF_STRATEGY_PHASE = "end_of_strategy_phase"
+    AFTER_COMBAT_ROUND = "after_combat_round"
+    AFTER_SPACE_COMBAT = "after_space_combat"
+    START_OF_FACTION_TURN = "start_of_faction_turn"
+    AFTER_TECH_RESEARCHED = "after_tech_researched"
 
 
 class ObjectiveStage(StrEnum):
@@ -130,3 +139,13 @@ class PromissoryNoteType(StrEnum):
     CEASEFIRE = "ceasefire"
     TRADE_AGREEMENT = "trade_agreement"
     POLITICAL_SECRET = "political_secret"
+    # Faction promissory notes (lite-3+)
+    MILITARY_SUPPORT = "military_support"
+    TRADE_CONVOYS = "trade_convoys"
+    WAR_FUNDING = "war_funding"
+    RESEARCH_AGREEMENT = "research_agreement"
+    TEKKLAR_LEGION = "tekklar_legion"
+    POLITICAL_FAVOR = "political_favor"
+    ACQUIESCENCE = "acquiescence"
+    PROMISE_OF_PROTECTION = "promise_of_protection"
+    FIRES_OF_THE_GASHLAI = "fires_of_the_gashlai"

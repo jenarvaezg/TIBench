@@ -16,16 +16,20 @@ from tibench.engine.objectives import (
     available_tech_specialties,
     can_score_objective,
     controlled_planets,
+    ignore_war_sun_prereqs,
     ready_resources,
     select_planets_for_spend,
     tech_research_payment,
+    tg_spend_value,
 )
 from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
-from tibench.rules.techs import TECHNOLOGIES, can_research_tech
+from tibench.rules.rulesets import get_ruleset
+from tibench.rules.techs import can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
     SHIP_TYPES,
+    AnomalyType,
     FactionId,
     ObjectiveStage,
     PlanetTrait,
@@ -33,7 +37,12 @@ from tibench.rules.types import (
     TimingWindow,
     UnitType,
 )
-from tibench.rules.units import BASE_UNIT_SPECS, get_unit_spec
+from tibench.rules.units import (
+    BASE_UNIT_SPECS,
+    can_produce_war_sun,
+    get_unit_spec,
+    space_dock_production_bonus,
+)
 
 
 def _fleet_supply_limit(state: AuthoritativeState, faction: FactionId) -> int:
@@ -51,33 +60,47 @@ def compute_reachable_sources(
     pl = state.players[faction]
     techs = set(pl.technologies)
     has_gd = "gravity_drive" in techs
+    has_fighter_ii = "fighter_ii" in techs
     move_bonus = 1 if flank_speed else 0
 
     target_sys = state.systems[target_system]
     existing_fl = target_sys.space_units.get(faction)
     existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
+    existing_excess_f = 0
+    if existing_fl is not None and has_fighter_ii:
+        cap_here = sum(
+            get_unit_spec(u, faction, techs, ruleset=state.ruleset).capacity * c
+            for u, c in existing_fl.units.items()
+            if u in SHIP_TYPES and c > 0
+        )
+        dock_here = sum(3 for p in target_sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0)
+        existing_excess_f = max(0, existing_fl.count(UnitType.FIGHTER) - dock_here - cap_here)
     fleet_limit = _fleet_supply_limit(state, faction)
-    fleet_room = max(0, fleet_limit - existing_nf)
+    fleet_room = max(0, fleet_limit - existing_nf - existing_excess_f)
 
     sources: list[dict[str, Any]] = []
-    # Every legal move includes >=1 non-fighter ship (fighters/infantry need a carrying ship's capacity), so with
-    # no fleet-supply room at the target no move is legal: expose no sources (the move step is auto-skipped).
-    for sid in sorted(state.systems.keys()) if fleet_room > 0 else []:
+    # Every legal move includes >=1 non-fighter ship (or Fighter II moving independently), so with
+    # no fleet-supply room at the target no move is legal unless moving Fighter II into existing capacity.
+    for sid in sorted(state.systems.keys()) if (fleet_room > 0 or has_fighter_ii) else []:
         if sid == target_system:
             continue
         sys = state.systems[sid]
         if faction in sys.command_tokens:
             continue
         fl = sys.space_units.get(faction)
-        if fl is None or fl.total_non_fighter_ships() == 0:
+        if fl is None or (fl.total_non_fighter_ships() == 0 and not (has_fighter_ii and fl.count(UnitType.FIGHTER) > 0)):
             continue
 
         reachable_ships: dict[str, dict[str, Any]] = {}
         any_capacity = 0
         for utype, cnt in sorted(fl.units.items(), key=lambda kv: kv[0].value):
-            if utype not in NON_FIGHTER_SHIPS or cnt <= 0:
+            if cnt <= 0:
                 continue
-            spec = get_unit_spec(utype, faction, techs)
+            if utype not in NON_FIGHTER_SHIPS and not (utype == UnitType.FIGHTER and has_fighter_ii):
+                continue
+            if utype in NON_FIGHTER_SHIPS and fleet_room <= 0:
+                continue
+            spec = get_unit_spec(utype, faction, techs, ruleset=state.ruleset)
             ok, rifts = can_ship_reach(state, faction, sid, target_system, spec.move, bonus=move_bonus)
             needs_gd = False
             if not ok and has_gd:
@@ -138,7 +161,11 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
         sys = state.systems[sid]
         if faction in sys.command_tokens:
             continue
-        has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets)
+        has_dock = any(p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in sys.planets) or (
+            sys.anomaly == AnomalyType.SUPERNOVA
+            and "magmus_reactor" in pl.technologies
+            and sys.has_ships(faction)
+        )
         reach_base = compute_reachable_sources(state, faction, sid, flank_speed=False)
         reach = compute_reachable_sources(state, faction, sid, flank_speed=True) if flank_possible else reach_base
         # A fleet already in this system carrying infantry can invade a planet here without moving.
@@ -176,7 +203,7 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
             for s_idx, src in enumerate(reach["reachable_sources"]):
                 for u_str, info in src["reachable_ships"].items():
                     ut = UnitType(u_str)
-                    spec = get_unit_spec(ut, faction, my_techs)
+                    spec = get_unit_spec(ut, faction, my_techs, ruleset=state.ruleset)
                     unit_pwr = max(1, 11 - spec.combat) * spec.combat_dice + (3 if spec.sustain_damage else 0)
                     for _ in range(int(info["max_count"])):
                         ship_cands.append((unit_pwr, int(info["capacity"]), bool(info.get("needs_gravity_drive")), s_idx))
@@ -192,7 +219,7 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
                 nf_rem -= 1
                 atk_pwr += unit_pwr
                 cap_by_src[s_idx] = cap_by_src.get(s_idx, 0) + cap_val
-            fspec = get_unit_spec(UnitType.FIGHTER, faction, my_techs)
+            fspec = get_unit_spec(UnitType.FIGHTER, faction, my_techs, ruleset=state.ruleset)
             fpwr = max(1, 11 - fspec.combat) * fspec.combat_dice
             for s_idx, cap_avail in cap_by_src.items():
                 carry_f = min(int(reach["reachable_sources"][s_idx]["fighters_in_space"]), cap_avail)
@@ -204,7 +231,7 @@ def compute_activatable_systems(state: AuthoritativeState, faction: FactionId) -
                 for ut, cnt in efl.units.items():
                     if cnt <= 0 or ut == UnitType.INFANTRY:
                         continue
-                    spec = get_unit_spec(ut, ef, etechs)
+                    spec = get_unit_spec(ut, ef, etechs, ruleset=state.ruleset)
                     undam = max(0, cnt - efl.damaged.get(ut, 0)) if spec.sustain_damage else 0
                     def_pwr += cnt * max(1, 11 - spec.combat) * spec.combat_dice + undam * 3
         entry_dict: dict[str, Any] = {
@@ -268,13 +295,21 @@ def space_capacity_overflow(
             units[utype] = max(0, units.get(utype, 0) + cnt)
     techs = set(state.players[faction].technologies)
     cap = sum(
-        get_unit_spec(utype, faction, techs).capacity * cnt
+        get_unit_spec(utype, faction, techs, ruleset=state.ruleset).capacity * cnt
         for utype, cnt in sorted(units.items(), key=lambda kv: kv[0].value)
         if utype in SHIP_TYPES and cnt > 0
     )
     dock_support = sum(3 for p in sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0)
     fighters = units.get(UnitType.FIGHTER, 0)
     infantry = units.get(UnitType.INFANTRY, 0)
+    if "fighter_ii" in techs:
+        # Fighter II: excess fighters count against fleet pool instead of capacity; infantry still need ship capacity.
+        inf_overflow = max(0, infantry - cap)
+        cap_left = max(0, cap - infantry)
+        excess_fighters = max(0, fighters - dock_support - cap_left)
+        nf_count = sum(c for u, c in units.items() if u in NON_FIGHTER_SHIPS and c > 0)
+        fleet_overflow = max(0, nf_count + excess_fighters - _fleet_supply_limit(state, faction))
+        return inf_overflow + fleet_overflow
     return max(0, fighters - dock_support) + infantry - cap
 
 
@@ -296,14 +331,26 @@ def compute_production_domain(
     pl = state.players[faction]
     techs = set(pl.technologies)
     sys = state.systems[system_id]
+    prod_bonus = space_dock_production_bonus(techs)
     docks = [
-        {"planet_id": p.planet_id, "production_limit": p.resources + 2}
+        {"planet_id": p.planet_id, "production_limit": p.resources + prod_bonus}
         for p in sys.planets
         if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0
     ]
+    if sys.anomaly == AnomalyType.SUPERNOVA and "magmus_reactor" in techs and sys.has_ships(faction):
+        docks.append({"planet_id": system_id, "production_limit": 5})
     existing_fl = sys.space_units.get(faction)
     existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
-    fleet_room = max(0, _fleet_supply_limit(state, faction) - existing_nf)
+    existing_excess_f = 0
+    if existing_fl is not None and "fighter_ii" in techs:
+        cap_here = sum(
+            get_unit_spec(u, faction, techs, ruleset=state.ruleset).capacity * c
+            for u, c in existing_fl.units.items()
+            if u in SHIP_TYPES and c > 0
+        )
+        dock_here = sum(3 for p in sys.planets if p.owner == faction and p.unit_count(UnitType.SPACE_DOCK) > 0)
+        existing_excess_f = max(0, existing_fl.count(UnitType.FIGHTER) - dock_here - max(0, cap_here - existing_fl.count(UnitType.INFANTRY)))
+    fleet_room = max(0, _fleet_supply_limit(state, faction) - existing_nf - existing_excess_f)
     # LRR 14: a blockaded Space Dock (enemy ships in its system, none of yours) cannot produce ships.
     blockaded = any(f != faction and fl.total_ships() > 0 for f, fl in sys.space_units.items())
 
@@ -311,17 +358,20 @@ def compute_production_domain(
     for utype, spec in BASE_UNIT_SPECS.items():
         if utype in (UnitType.PDS, UnitType.SPACE_DOCK):
             continue
+        if utype == UnitType.WAR_SUN and not can_produce_war_sun(faction, techs, state.ruleset):
+            continue
         if spec.plastic_limit is None:
             remaining_plastic[utype.value] = "unlimited"
         else:
             remaining_plastic[utype.value] = max(0, spec.plastic_limit - count_player_plastic(state, faction, utype))
 
+    tg_val = tg_spend_value(state, faction)
     return {
         "system_id": system_id,
         "space_docks": docks,
         "ready_resources": ready_resources(state, faction),
         "trade_goods": pl.trade_goods,
-        "total_budget": ready_resources(state, faction) + pl.trade_goods,
+        "total_budget": ready_resources(state, faction) + pl.trade_goods * tg_val,
         "sarween_tools_discount": 1 if "sarween_tools" in techs else 0,
         **(
             {"regulated_conscription": True}
@@ -414,12 +464,15 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
 
     if kind == "negotiation_window":
         done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
-        if pid == FactionId.HACAN:
+        tc_note = f"{FactionId.HACAN.value}:trade_convoys"
+        if pid == FactionId.HACAN or tc_note in pl.play_area_promissory_notes:
             raw_partners = [f for f in state.players if f != pid]
         else:
             raw_partners = list(get_neighbors(state, pid))
-            if FactionId.HACAN in state.players and FactionId.HACAN not in raw_partners:
-                raw_partners.append(FactionId.HACAN)
+            for other_f in state.players:
+                if other_f != pid and other_f not in raw_partners:
+                    if other_f == FactionId.HACAN or tc_note in state.players[other_f].play_area_promissory_notes:
+                        raw_partners.append(other_f)
         partners_info = [
             {
                 "faction": f.value,
@@ -453,12 +506,92 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         mine = controlled_planets(state, pid)
         if pid == FactionId.SOL and pl.strategy_tokens >= 1 and mine:
             comp_actions.append("orbital_drop")
+        if pid == FactionId.MUAAT and pl.strategy_tokens >= 1:
+            star_forge_systems = [
+                sid
+                for sid, s in sorted(state.systems.items())
+                if (fl := s.space_units.get(pid)) is not None and fl.count(UnitType.WAR_SUN) > 0
+            ]
+            if star_forge_systems:
+                comp_actions.append("star_forge")
+            cruiser_limit = get_unit_spec(UnitType.CRUISER, pid, set(pl.technologies), ruleset=state.ruleset).plastic_limit or 8
+            inferno_systems = [
+                sid
+                for sid, s in sorted(state.systems.items())
+                if (fl := s.space_units.get(pid)) is not None
+                and fl.count(UnitType.FLAGSHIP) > 0
+                and fl.total_non_fighter_ships() < _fleet_supply_limit(state, pid)
+            ]
+            if inferno_systems and count_player_plastic(state, pid, UnitType.CRUISER) < cruiser_limit:
+                comp_actions.append("the_inferno")
+        else:
+            star_forge_systems = []
+            inferno_systems = []
         owned_techs = set(pl.technologies)
+        exhausted_techs = set(pl.exhausted_technologies)
+        x89_targets: list[str] = []
+        if "x89_bacterial_weapon" in owned_techs and "x89_bacterial_weapon" not in exhausted_techs:
+            for _sid_x, s_x in sorted(state.systems.items()):
+                fl_x = s_x.space_units.get(pid)
+                if fl_x is None:
+                    continue
+                has_bomb_x = any(
+                    cnt > 0 and get_unit_spec(u, pid, owned_techs, ruleset=state.ruleset).bombardment_value is not None
+                    for u, cnt in fl_x.units.items()
+                )
+                if not has_bomb_x:
+                    continue
+                for p_x in s_x.planets:
+                    if p_x.owner != pid and p_x.unit_count(UnitType.INFANTRY) > 0:
+                        x89_targets.append(p_x.planet_id)
+            if x89_targets:
+                comp_actions.append("x89_bacterial_weapon")
+        if (
+            "transit_diodes" in owned_techs
+            and "transit_diodes" not in exhausted_techs
+            and pl.actions_taken_this_turn == 0
+            and len(mine) >= 2
+            and any(p.unit_count(UnitType.INFANTRY) > 0 for p in mine)
+        ):
+            comp_actions.append("transit_diodes")
+        if (
+            "production_biomes" in owned_techs
+            and "production_biomes" not in exhausted_techs
+            and pl.strategy_tokens >= 1
+        ):
+            comp_actions.append("production_biomes")
+        if "lazax_gate_folding" in owned_techs and "lazax_gate_folding" not in exhausted_techs:
+            if any(p.planet_id == "mecatol_rex" for p in mine):
+                comp_actions.append("lazax_gate_folding")
+        for note in sorted(set(pl.promissory_notes_held)):
+            if ":" not in note:
+                continue
+            issuer_s, ntype_s = note.split(":", 1)
+            if issuer_s == pid.value:
+                continue
+            if ntype_s == "trade_convoys" and note not in pl.play_area_promissory_notes:
+                comp_actions.append("trade_convoys")
+            elif ntype_s == "promise_of_protection" and note not in pl.play_area_promissory_notes:
+                comp_actions.append("promise_of_protection")
+            elif ntype_s == "fires_of_the_gashlai":
+                muaat_pl = state.players.get(FactionId.MUAAT)
+                if muaat_pl is not None and muaat_pl.fleet_tokens >= 1 and "war_sun" not in owned_techs:
+                    comp_actions.append("fires_of_the_gashlai")
         specs = available_tech_specialties(state, pid)
+        rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
+        ignore_ws = ignore_war_sun_prereqs(state)
         elig_techs = [
             tid
-            for tid in TECHNOLOGIES
-            if can_research_tech(tid, owned_techs, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+            for tid in rs_techs
+            if can_research_tech(
+                tid,
+                owned_techs,
+                specs,
+                ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR),
+                faction=pid,
+                ruleset=state.ruleset,
+                ignore_war_sun_prereqs=ignore_ws,
+            )
         ]
         for cid in sorted(set(pl.action_cards)):
             cdef = ACTION_CARDS.get(cid)
@@ -494,12 +627,15 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
 
         # Eligible transaction partners (neighbors or all if Hacan, excluding pairs already transacted this turn)
         done_pairs = {tuple(sorted((a.value, b.value))) for a, b in state.transactions_this_turn}
-        if pid == FactionId.HACAN:
+        tc_note = f"{FactionId.HACAN.value}:trade_convoys"
+        if pid == FactionId.HACAN or tc_note in pl.play_area_promissory_notes:
             raw_partners = [f for f in state.players if f != pid]
         else:
             raw_partners = list(get_neighbors(state, pid))
-            if FactionId.HACAN in state.players and FactionId.HACAN not in raw_partners:
-                raw_partners.append(FactionId.HACAN)
+            for other_f in state.players:
+                if other_f != pid and other_f not in raw_partners:
+                    if other_f == FactionId.HACAN or tc_note in state.players[other_f].play_area_promissory_notes:
+                        raw_partners.append(other_f)
         tx_partners = [
             f.value
             for f in raw_partners
@@ -542,8 +678,8 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                     "exhausted_planets": sorted(p.planet_id for p in controlled_planets(state, pid) if p.exhausted),
                 }
             elif card_str == StrategyCardId.CONSTRUCTION.value:
-                sd_spec = get_unit_spec(UnitType.SPACE_DOCK, pid, owned_techs)
-                pds_spec = get_unit_spec(UnitType.PDS, pid, owned_techs)
+                sd_spec = get_unit_spec(UnitType.SPACE_DOCK, pid, owned_techs, ruleset=state.ruleset)
+                pds_spec = get_unit_spec(UnitType.PDS, pid, owned_techs, ruleset=state.ruleset)
                 sd_plastic_ok = sd_spec.plastic_limit is None or count_player_plastic(state, pid, UnitType.SPACE_DOCK) < sd_spec.plastic_limit
                 pds_plastic_ok = pds_spec.plastic_limit is None or count_player_plastic(state, pid, UnitType.PDS) < pds_spec.plastic_limit
                 sc_targets[card_str] = {
@@ -561,6 +697,21 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
         comp_targets: dict[str, Any] = {}
         if "orbital_drop" in comp_actions:
             comp_targets["orbital_drop"] = {"your_planets": mine_planets}
+        if "star_forge" in comp_actions:
+            comp_targets["star_forge"] = {"war_sun_systems": star_forge_systems, "choices": ["fighters", "destroyer"]}
+        if "the_inferno" in comp_actions:
+            comp_targets["the_inferno"] = {"flagship_systems": inferno_systems}
+        if "x89_bacterial_weapon" in comp_actions:
+            comp_targets["x89_bacterial_weapon"] = {"valid_planets": x89_targets}
+        if "transit_diodes" in comp_actions:
+            comp_targets["transit_diodes"] = {
+                "planets_with_infantry": {p.planet_id: p.unit_count(UnitType.INFANTRY) for p in mine if p.unit_count(UnitType.INFANTRY) > 0},
+                "your_planets": mine_planets,
+            }
+        if "production_biomes" in comp_actions:
+            comp_targets["production_biomes"] = {"other_factions": sorted(f.value for f in state.players if f != pid)}
+        if "lazax_gate_folding" in comp_actions:
+            comp_targets["lazax_gate_folding"] = {"planet_id": "mecatol_rex"}
         if "unexpected_action" in comp_actions:
             comp_targets["unexpected_action"] = {
                 "systems_with_your_tokens": sorted(sid for sid, s in state.systems.items() if pid in s.command_tokens)
@@ -597,7 +748,7 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
 
         domain: dict[str, Any] = {
             "kind": kind,
-            "can_pass": not unex,
+            "can_pass": (not unex) or (pl.actions_taken_this_turn >= 1),
             "unexhausted_strategy_cards": unex,
             "eligible_techs": elig_techs,
             "tactic_tokens": pl.tactic_tokens,
@@ -611,6 +762,8 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             domain["strategy_card_targets"] = sc_targets
         if comp_targets:
             domain["component_targets"] = comp_targets
+        if pl.actions_taken_this_turn >= 1:
+            domain["fleet_logistics_second_action"] = True
         return domain
 
     if kind == "move_ships":
@@ -681,11 +834,21 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
             owned = set(pl.technologies)
             specs = available_tech_specialties(state, pid)
             sec_cost = 0 if pid == FactionId.JOL_NAR else 4
+            rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
+            ignore_ws = ignore_war_sun_prereqs(state)
             # Eligible AND payable (specialty planets exhausted for prerequisites cannot also pay the cost).
             extra["eligible_techs"] = [
                 tid
-                for tid in TECHNOLOGIES
-                if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+                for tid in rs_techs
+                if can_research_tech(
+                    tid,
+                    owned,
+                    specs,
+                    ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR),
+                    faction=pid,
+                    ruleset=state.ruleset,
+                    ignore_war_sun_prereqs=ignore_ws,
+                )
                 and tech_research_payment(state, pid, tid, sec_cost) is not None
             ]
         elif card == StrategyCardId.WARFARE:

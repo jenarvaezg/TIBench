@@ -9,6 +9,7 @@ export const DEFAULT_FACTION_COLORS = {
   xxcha: "#10b981",
   winnu: "#ec4899",
   mentak: "#06b6d4",
+  muaat: "#be123c",
 };
 
 export const FACTION_ABBR = {
@@ -20,6 +21,7 @@ export const FACTION_ABBR = {
   xxcha: "XX",
   winnu: "WI",
   mentak: "MK",
+  muaat: "MU",
 };
 
 export const FACTIONS = {
@@ -120,6 +122,18 @@ export const FACTIONS = {
       "Pillage: Cuando un vecino gana TG o hace una transacción y tiene ≥3 TG, robas 1 TG.",
     ],
   },
+  muaat: {
+    name: "The Embers of Muaat",
+    short: "Muaat",
+    color: "#be123c",
+    commodities: 4,
+    flagship: "The Inferno",
+    flagshipStats: "Cost 8 • Combat 5(×2) • Move 1 • Cap 3 • Sustain (ACTION: 1 Strat Token -> 1 Cruiser)",
+    abilities: [
+      "Star Forge: Acción de componente, gasta 1 Strategy Token para colocar 2 Fighters o 1 Destroyer en un sistema con tu War Sun.",
+      "Gashlai Physiology: Tus naves pueden atravesar supernovas.",
+    ],
+  },
 };
 
 export const STRATEGY_CARDS = {
@@ -213,6 +227,37 @@ export const TECHNOLOGIES = {
   dreadnought_ii: { name: "Dreadnought II", color: "unit_upgrade", prereqs: { blue: 2, yellow: 1 }, desc: "Mejora Dreadnoughts a Move 2 e inmunidad a Direct Hit." },
   cruiser_ii: { name: "Cruiser II", color: "unit_upgrade", prereqs: { green: 1, yellow: 1, red: 1 }, desc: "Mejora Cruisers a Combat 6, Move 3, Capacity 1." },
   pds_ii: { name: "PDS II", color: "unit_upgrade", prereqs: { yellow: 1, red: 1 }, desc: "Mejora PDS a Space Cannon 5 y dispara a sistemas adyacentes." },
+  fighter_ii: { name: "Fighter II", color: "unit_upgrade", prereqs: { green: 1, blue: 1 }, desc: "Fighters Combate 8, Move 2; se mueven sin transporte (exceso usa Fleet Pool)." },
+  infantry_ii: { name: "Infantry II", color: "unit_upgrade", prereqs: { green: 2 }, desc: "Infantry Combate 7; al morir tira 6+ para reaparecer en tu Home System." },
+  destroyer_ii: { name: "Destroyer II", color: "unit_upgrade", prereqs: { red: 2 }, desc: "Destroyers Combate 8, Move 2, AFB 6(×3)." },
+  space_dock_ii: { name: "Space Dock II", color: "unit_upgrade", prereqs: { yellow: 2 }, desc: "Space Dock con PRODUCTION = recursos + 4." },
+  war_sun: { name: "War Sun", color: "unit_upgrade", prereqs: { red: 3, yellow: 1 }, desc: "Desbloquea War Sun (Cost 12, Comb 3×3, Move 2, Cap 6, Sustain, Bomb 3×3, anula Planetary Shield)." },
+  fleet_logistics: { name: "Fleet Logistics", color: "blue", prereqs: { blue: 2 }, desc: "Puedes realizar 2 acciones por turno en Action Phase." },
+  light_wave_deflector: { name: "Light/Wave Deflector", color: "blue", prereqs: { blue: 3 }, desc: "Tus naves pueden atravesar sistemas con naves enemigas." },
+  dacxive_animators: { name: "Dacxive Animators", color: "green", prereqs: { green: 1 }, desc: "Al ganar un combate terrestre, coloca 1 Infantry en ese planeta." },
+  x89_bacterial_weapon: { name: "X-89 Bacterial Weapon", color: "green", prereqs: { green: 3 }, desc: "ACTION: Agota para destruir toda la Infantry de un planeta en un sistema con tu Bombardment." },
+  magen_defense_grid: { name: "Magen Defense Grid", color: "red", prereqs: { red: 1 }, desc: "Agota al inicio del combate terrestre con tu Planetary Shield; el rival no tira en ronda 1." },
+  assault_cannon: { name: "Assault Cannon", color: "red", prereqs: { red: 3 }, desc: "Al inicio del combate espacial con ≥3 naves no-Fighter, el rival destruye 1 nave no-Fighter." },
+  transit_diodes: { name: "Transit Diodes", color: "yellow", prereqs: { yellow: 2 }, desc: "Inicio de turno: agota para mover hasta 4 Infantry entre tus planetas." },
+  integrated_economy: { name: "Integrated Economy", color: "yellow", prereqs: { yellow: 3 }, desc: "Tras ganar un planeta, puedes producir unidades allí con coste ≤ sus recursos." },
+  advanced_carrier_ii: { name: "Advanced Carrier II", color: "unit_upgrade", prereqs: { blue: 2 }, desc: "Sol: Move 2, Cap 8, Sustain Damage." },
+  spec_ops_ii: { name: "Spec Ops II", color: "unit_upgrade", prereqs: { green: 2 }, desc: "Sol: Combate 6; reaparece en Home con 5+." },
+  production_biomes: { name: "Production Biomes", color: "green", prereqs: { green: 2 }, desc: "Hacan ACTION: Agota + 1 Strat Token -> +4 TG para ti y +2 TG para otro jugador." },
+  quantum_datahub_node: { name: "Quantum Datahub Node", color: "yellow", prereqs: { yellow: 3 }, desc: "Hacan: Fin de Strategy Phase, 1 Strat Token + 3 TG -> intercambia 1 Strategy Card." },
+  l4_disruptors: { name: "L4 Disruptors", color: "yellow", prereqs: { yellow: 1 }, desc: "Barony: Durante invasión, no pueden usar Space Cannon contra tus unidades." },
+  non_euclidean_shielding: { name: "Non-Euclidean Shielding", color: "red", prereqs: { red: 2 }, desc: "Barony: Cada Sustain Damage cancela 2 impactos." },
+  e_res_siphons: { name: "E-Res Siphons", color: "yellow", prereqs: { yellow: 2 }, desc: "Jol-Nar: Cuando otro activa un sistema con tus naves, ganas 4 TG." },
+  spatial_conduit_cylinder: { name: "Spatial Conduit Cylinder", color: "blue", prereqs: { blue: 2 }, desc: "Jol-Nar: Agota tras activar un sistema con tus unidades -> adyacente a todos tus sistemas con unidades." },
+  valkyrie_particle_weave: { name: "Valkyrie Particle Weave", color: "red", prereqs: { red: 2 }, desc: "Sardakk: En combate terrestre, si el rival saca ≥1 impacto, produces +1 impacto." },
+  exotrireme_ii: { name: "Exotrireme II", color: "unit_upgrade", prereqs: { blue: 2, yellow: 1 }, desc: "Sardakk: Move 2, Bomb 4×2, inmune a Direct Hit; tras ronda puede sacrificarse para destruir 2 naves." },
+  instinct_training: { name: "Instinct Training", color: "green", prereqs: { green: 1 }, desc: "Xxcha: Agota + 1 Strat Token para cancelar una Action Card rival." },
+  nullification_field: { name: "Nullification Field", color: "yellow", prereqs: { yellow: 2 }, desc: "Xxcha: Agota + 1 Strat Token cuando activen tus naves para terminar su turno inmediatamente." },
+  lazax_gate_folding: { name: "Lazax Gate Folding", color: "blue", prereqs: { blue: 2 }, desc: "Winnu: Mecatol tiene wormholes α/β si no lo controlas; ACTION si lo controlas: agota -> +1 Infantry." },
+  hegemonic_trade_policy: { name: "Hegemonic Trade Policy", color: "yellow", prereqs: { yellow: 2 }, desc: "Winnu: Agota al producir para intercambiar recursos e influencia de 1 planeta." },
+  salvage_operations: { name: "Salvage Operations", color: "yellow", prereqs: { yellow: 2 }, desc: "Mentak: +1 TG tras combate espacial; si ganas, puedes producir 1 nave de un tipo destruido." },
+  mirror_computing: { name: "Mirror Computing", color: "yellow", prereqs: { yellow: 3 }, desc: "Mentak: Cada Trade Good gastado vale 2 recursos o influencia." },
+  magmus_reactor: { name: "Magmus Reactor", color: "red", prereqs: { red: 2 }, desc: "Muaat: Puedes entrar en supernovas; tus supernovas ganan PRODUCTION 5." },
+  prototype_war_sun_ii: { name: "Prototype War Sun II", color: "unit_upgrade", prereqs: { red: 3, yellow: 1 }, desc: "Muaat: Cost 10, Comb 3×3, Move 3, Cap 6, Sustain, Bomb 3×3, anula Planetary Shield." },
 };
 
 export const TECH_COLOR_HEX = {
@@ -301,6 +346,7 @@ export const OBJECTIVES = {
   mine_rare_metals: { name: "Mine Rare Metals", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas peligrosos (Hazardous)." },
   monopolize_production: { name: "Monopolize Production", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas industriales." },
   threaten_enemies: { name: "Threaten Enemies", stage: "S-Sta", vp: 1, desc: "Ten 1 o más naves en un sistema adyacente al Home System de otro jugador." },
+  adapt_new_strategies: { name: "Adapt New Strategies", stage: "S-Sta", vp: 1, desc: "Posee 2 tecnologías de facción." },
 };
 
 export const AGENDAS = {
@@ -329,6 +375,7 @@ export const AGENDAS = {
   public_execution: { name: "Public Execution", kind: "DIRECTIVA", outcome: "JUGADOR", desc: "El elegido descarta sus cartas, cede el Speaker a su izquierda y no puede votar el resto de esta Fase de Agenda." },
   swords_to_plowshares: { name: "Swords to Plowshares", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Todos destruyen la mitad de su Infantry (redondeo arriba) y ganan tantos TG. AGAINST: +1 Infantry en cada planeta." },
   unconventional_measures: { name: "Unconventional Measures", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Quienes votaron FOR roban 2 cartas. AGAINST: Quienes votaron FOR descartan todas sus cartas." },
+  publicize_weapon_schematics: { name: "Publicize Weapon Schematics", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Si alguien posee tech War Sun, todos ignoran sus prerrequisitos; los War Suns pierden Sustain. AGAINST: Quien posea tech War Sun descarta sus cartas." },
 };
 
 export const PROMISSORY_NOTES = {
@@ -336,9 +383,19 @@ export const PROMISSORY_NOTES = {
   ceasefire: { name: "Ceasefire", short: "Ceasefire", desc: "Cuando el emisor active un sistema con tus unidades, puedes jugarla para impedir que mueva naves." },
   trade_agreement: { name: "Trade Agreement", short: "Trade Agr", desc: "Cuando el emisor rellene Commodities, pasan a ti como Trade Goods y la nota vuelve." },
   political_secret: { name: "Political Secret", short: "Pol Secret", desc: "Al revelar agenda, impide al emisor votar o jugar cartas de acción en ella." },
+  military_support: { name: "Military Support", short: "Mil Supp", desc: "Sol: Al inicio del turno de Sol, retira 1 Strat Token de Sol y coloca 2 Infantry en un planeta propio." },
+  trade_convoys: { name: "Trade Convoys", short: "Convoys", desc: "Hacan ACTION: Boca arriba para comerciar sin ser vecino; vuelve si activas unidades de Hacan." },
+  war_funding: { name: "War Funding", short: "War Fund", desc: "Barony: En combate espacial, relanza dados rivales y propios fallados." },
+  research_agreement: { name: "Research Agreement", short: "Res Agr", desc: "Jol-Nar: Cuando Jol-Nar investiga una tech no de facción, la ganas también." },
+  tekklar_legion: { name: "Tekklar Legion", short: "Tekklar", desc: "Sardakk: En invasión, +1 a tus tiradas terrestres (-1 a Sardakk si luchas contra él)." },
+  political_favor: { name: "Political Favor", short: "Pol Favor", desc: "Xxcha: Al revelar agenda, retira 1 Strat Token de Xxcha para descartarla y revelar otra." },
+  acquiescence: { name: "Acquiescence", short: "Acquiesc", desc: "Winnu: Cuando Winnu juega carta de estrategia, resuelves la secundaria sin token." },
+  promise_of_protection: { name: "Promise of Protection", short: "No Pillage", desc: "Mentak ACTION: Boca arriba para ser inmune a Pillage; vuelve si activas unidades de Mentak." },
+  fires_of_the_gashlai: { name: "Fires of the Gashlai", short: "Fires WS", desc: "Muaat ACTION: Retira 1 Fleet Token de Muaat y gana la tecnología War Sun." },
 };
 
 export const UNIT_INFO = {
+  war_sun: { abbr: "WS", name: "War Sun", cost: 12, limit: 2, combat: "3×3", move: 2, cap: 6, sustain: true },
   flagship: { abbr: "FS", name: "Flagship", cost: 8, limit: 1, combat: "5-7×2", move: 1, cap: 3, sustain: true },
   dreadnought: { abbr: "DN", name: "Dreadnought", cost: 4, limit: 5, combat: "5", move: 1, cap: 1, sustain: true },
   carrier: { abbr: "CA", name: "Carrier", cost: 3, limit: 4, combat: "9", move: 1, cap: 4, sustain: false },

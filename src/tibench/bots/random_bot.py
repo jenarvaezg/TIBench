@@ -43,7 +43,12 @@ from tibench.rules.types import (
     TimingWindow,
     UnitType,
 )
-from tibench.rules.units import get_unit_spec, production_cost
+from tibench.rules.units import (
+    can_produce_war_sun,
+    get_unit_spec,
+    production_cost,
+    space_dock_production_bonus,
+)
 
 
 class RandomBot:
@@ -156,8 +161,9 @@ class RandomBot:
             if fl is None:
                 return CombatDecisionAction(assign_hits=[])
             sb = bool(decision.context.get("sustain_blocked", False))
+            pws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws)
             assign = auto_assign_hits(
-                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb
+                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb, ruleset=state.ruleset, publicize_weapon_schematics=pws
             )
             return CombatDecisionAction(assign_hits=assign)
 
@@ -298,7 +304,7 @@ class RandomBot:
                 for utype, cnt in fl.units.items():
                     if utype not in NON_FIGHTER_SHIPS or cnt <= 0 or nf_room <= 0:
                         continue
-                    spec = get_unit_spec(utype, pid, techs)
+                    spec = get_unit_spec(utype, pid, techs, ruleset=state.ruleset)
                     ok, _ = can_ship_reach(state, pid, src_id, target_id, spec.move)
                     if ok:
                         take = min(cnt, nf_room)
@@ -364,9 +370,10 @@ class RandomBot:
             return None
         sys = state.systems[system_id]
         planet = sys.get_planet(planet_id)
-        if planet is None:
+        is_supernova_prod = planet is None and planet_id == system_id and "magmus_reactor" in techs
+        if planet is None and not is_supernova_prod:
             return None
-        prod_cap = planet.resources + 2
+        prod_cap = 5 if is_supernova_prod else (planet.resources + space_dock_production_bonus(techs))
         existing_fl = sys.space_units.get(pid)
         existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
@@ -380,11 +387,17 @@ class RandomBot:
         options = (
             [UnitType.INFANTRY]
             if is_blockaded
-            else [UnitType.INFANTRY, UnitType.FIGHTER, UnitType.DESTROYER, UnitType.CRUISER, UnitType.CARRIER, UnitType.DREADNOUGHT]
+            else (
+                ([] if is_supernova_prod else [UnitType.INFANTRY])
+                + [UnitType.FIGHTER, UnitType.DESTROYER, UnitType.CRUISER, UnitType.CARRIER, UnitType.DREADNOUGHT]
+                + ([UnitType.WAR_SUN] if can_produce_war_sun(pid, techs, state.ruleset) else [])
+            )
         )
+        if is_blockaded and is_supernova_prod:
+            return None
         self._rng.shuffle(options)
         for u in options:
-            spec = get_unit_spec(u, pid, techs)
+            spec = get_unit_spec(u, pid, techs, ruleset=state.ruleset)
             if spec.plastic_limit is not None and count_player_plastic(state, pid, u) >= spec.plastic_limit:
                 continue
             if u in NON_FIGHTER_SHIPS and nf_room <= 0:
@@ -395,7 +408,7 @@ class RandomBot:
                 if cnt <= 0:
                     continue
             reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
-            cost = production_cost({u: cnt}, pid, techs, regulated_conscription=reg_con)
+            cost = production_cost({u: cnt}, pid, techs, regulated_conscription=reg_con, ruleset=state.ruleset)
             if cost <= budget and cnt <= prod_cap:
                 return UnitBuild(planet_id=planet_id, units={u: cnt})
         return None

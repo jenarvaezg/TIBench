@@ -555,11 +555,12 @@ export class GalaxyRenderer3D {
   }
 
   _resolveUnitMeshKey(factionId, unitType) {
+    const meshKey = unitType === "war_sun" ? "warsun" : unitType;
     if (factionId) {
-      const fk = `${factionId}:${unitType}`;
+      const fk = `${factionId}:${meshKey}`;
       if (this.meshes[fk]) return fk;
     }
-    return unitType;
+    return meshKey;
   }
 
   _initGL() {
@@ -1133,7 +1134,7 @@ export class GalaxyRenderer3D {
         const capitalList = [];
         const fighterList = [];
         // Priority order: Flagship, War Sun, Dreadnought, Carrier, Cruiser, Destroyer, Fighter
-        const order = ["flagship", "warsun", "dreadnought", "carrier", "cruiser", "destroyer", "fighter"];
+        const order = ["flagship", "war_sun", "warsun", "dreadnought", "carrier", "cruiser", "destroyer", "fighter"];
         for (const u of order) {
           const cnt = fl.units[u] || 0;
           const dmg = fl.damaged?.[u] || 0;
@@ -1151,6 +1152,7 @@ export class GalaxyRenderer3D {
           const span = isBattle ? maxSpan : Math.min(maxSpan, perShipSpan * Math.max(1, n - 1));
           const scaleMap = {
             flagship: 0.36,
+            war_sun: 0.33,
             warsun: 0.33,
             dreadnought: 0.32,
             carrier: 0.31,

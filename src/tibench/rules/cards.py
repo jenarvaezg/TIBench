@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from tibench.rules.types import (
     AgendaKind,
     AgendaOutcomeType,
+    FactionId,
     ObjectiveStage,
     PromissoryNoteType,
     StrategyCardId,
@@ -427,6 +428,10 @@ OBJECTIVES: dict[str, ObjectiveDef] = {
         "threaten_enemies", "Threaten Enemies", ObjectiveStage.SECRET_STATUS, 1,
         "Have 1 or more ships in a system that is adjacent to another player's home system.",
     ),
+    "adapt_new_strategies": ObjectiveDef(
+        "adapt_new_strategies", "Adapt New Strategies", ObjectiveStage.SECRET_STATUS, 1,
+        "Own 2 faction technologies.",
+    ),
 }
 
 
@@ -543,6 +548,11 @@ AGENDAS: dict[str, AgendaDef] = {
         "unconventional_measures", "Unconventional Measures", AgendaKind.DIRECTIVE, AgendaOutcomeType.FOR_AGAINST,
         "FOR: Each player that voted 'For' draws 2 action cards. AGAINST: Each player that voted 'For' discards all of their action cards.",
     ),
+    # lite-3 War Sun agenda (#29)
+    "publicize_weapon_schematics": AgendaDef(
+        "publicize_weapon_schematics", "Publicize Weapon Schematics", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: If any player owns a war sun technology, all players ignore all prerequisites on war sun technologies; all war suns lose Sustain Damage. AGAINST: Each player that owns a war sun technology discards all of their action cards.",
+    ),
 }
 
 
@@ -551,6 +561,28 @@ PROMISSORY_NOTES: dict[PromissoryNoteType, str] = {
     PromissoryNoteType.CEASEFIRE: "When issuer activates a system with holder's units, holder may play this to prevent issuer from moving ships into it.",
     PromissoryNoteType.TRADE_AGREEMENT: "When issuer replenishes commodities, all commodities go to holder as trade goods and note returns.",
     PromissoryNoteType.POLITICAL_SECRET: "When an agenda is revealed, holder may play this to prevent issuer from voting or playing action cards on it.",
+    # 9 Faction Promissory Notes (lite-3+)
+    PromissoryNoteType.MILITARY_SUPPORT: "At the start of Sol's turn: remove 1 token from Sol's strategy pool (if able), place 2 infantry on a planet you control, and return this note.",
+    PromissoryNoteType.TRADE_CONVOYS: "ACTION: Place face-up in your play area to transact with non-neighbors. Returned to Hacan if you activate a system with Hacan's units.",
+    PromissoryNoteType.WAR_FUNDING: "During space combat: reroll all of your opponent's dice and any number of your own missed dice, then return this note to Barony.",
+    PromissoryNoteType.RESEARCH_AGREEMENT: "After Jol-Nar researches a non-faction technology: gain that technology and return this note to Jol-Nar.",
+    PromissoryNoteType.TEKKLAR_LEGION: "At the start of an invasion combat: +1 to your ground combat rolls (and -1 to Sardakk's if fighting Sardakk), then return this note to Sardakk.",
+    PromissoryNoteType.POLITICAL_FAVOR: "When an agenda is revealed: remove 1 token from Xxcha's strategy pool, discard and replace the agenda, then return this note to Xxcha.",
+    PromissoryNoteType.ACQUIESCENCE: "When Winnu resolves a strategic action: resolve the secondary without spending or placing a command token, then return this note to Winnu.",
+    PromissoryNoteType.PROMISE_OF_PROTECTION: "ACTION: Place face-up in your play area so Mentak cannot Pillage you. Returned to Mentak if you activate a system with Mentak's units.",
+    PromissoryNoteType.FIRES_OF_THE_GASHLAI: "ACTION: Remove 1 token from Muaat's fleet pool, gain your War Sun unit upgrade technology, then return this note to Muaat.",
+}
+
+FACTION_PROMISSORY_NOTES: dict[FactionId, PromissoryNoteType] = {
+    FactionId.SOL: PromissoryNoteType.MILITARY_SUPPORT,
+    FactionId.HACAN: PromissoryNoteType.TRADE_CONVOYS,
+    FactionId.BARONY: PromissoryNoteType.WAR_FUNDING,
+    FactionId.JOL_NAR: PromissoryNoteType.RESEARCH_AGREEMENT,
+    FactionId.SARDAKK: PromissoryNoteType.TEKKLAR_LEGION,
+    FactionId.XXCHA: PromissoryNoteType.POLITICAL_FAVOR,
+    FactionId.WINNU: PromissoryNoteType.ACQUIESCENCE,
+    FactionId.MENTAK: PromissoryNoteType.PROMISE_OF_PROTECTION,
+    FactionId.MUAAT: PromissoryNoteType.FIRES_OF_THE_GASHLAI,
 }
 
 

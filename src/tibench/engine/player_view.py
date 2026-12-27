@@ -78,11 +78,21 @@ def build_player_view(
             "commodities": pl.commodities,
             # Face-up Support for the Throne in this player's play area is public information.
             "support_for_the_throne_from": [f.value for f in pl.support_from],
+            **(
+                {"play_area_promissory_notes": list(pl.play_area_promissory_notes)}
+                if state.ruleset not in ("lite-1", "lite-2") and pl.play_area_promissory_notes
+                else {}
+            ),
             "strategy_cards": [
                 {"id": c.value, "exhausted": c in pl.exhausted_strategy_cards}
                 for c in pl.strategy_cards
             ],
             "technologies": list(pl.technologies),
+            **(
+                {"exhausted_technologies": list(pl.exhausted_technologies)}
+                if state.ruleset not in ("lite-1", "lite-2") and pl.exhausted_technologies
+                else {}
+            ),
             "action_card_count": len(pl.action_cards),
             "unscored_secret_count": len(pl.secret_objectives),
             "scored_objectives": list(pl.scored_objectives),

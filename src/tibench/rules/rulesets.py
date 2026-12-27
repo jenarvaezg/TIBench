@@ -118,8 +118,26 @@ _LITE_1_AGENDAS: tuple[str, ...] = (
     "core_mining",
     "colonial_redistribution",
 )
-_LITE_1_TECHS: tuple[str, ...] = tuple(TECHNOLOGIES.keys())
-_LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = tuple(PROMISSORY_NOTES.keys())
+_LITE_1_TECHS: tuple[str, ...] = (
+    "antimass_deflectors",
+    "gravity_drive",
+    "plasma_scoring",
+    "duranium_armor",
+    "sarween_tools",
+    "graviton_laser_system",
+    "neural_motivator",
+    "hyper_metabolism",
+    "carrier_ii",
+    "dreadnought_ii",
+    "cruiser_ii",
+    "pds_ii",
+)
+_LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = (
+    PromissoryNoteType.SUPPORT_FOR_THE_THRONE,
+    PromissoryNoteType.CEASEFIRE,
+    PromissoryNoteType.TRADE_AGREEMENT,
+    PromissoryNoteType.POLITICAL_SECRET,
+)
 
 # ---------------------------------------------------------------------------
 # Expanded lite-2 catalog (TI4-Lite v2, issues #24-#28)
@@ -180,6 +198,10 @@ _LITE_2_SECRETS: tuple[str, ...] = _LITE_1_SECRETS + (
     "threaten_enemies",
 )
 
+_LITE_3_SECRETS: tuple[str, ...] = _LITE_2_SECRETS + (
+    "adapt_new_strategies",
+)
+
 _LITE_2_AGENDAS: tuple[str, ...] = _LITE_1_AGENDAS + (
     "conventions_of_war",
     "executive_sanctions",
@@ -191,6 +213,53 @@ _LITE_2_AGENDAS: tuple[str, ...] = _LITE_1_AGENDAS + (
     "public_execution",
     "swords_to_plowshares",
     "unconventional_measures",
+)
+
+_LITE_3_AGENDAS: tuple[str, ...] = _LITE_2_AGENDAS + (
+    "publicize_weapon_schematics",
+)
+
+# ---------------------------------------------------------------------------
+# Expanded lite-3 catalog (TI4-Lite v3, issue #29)
+# ---------------------------------------------------------------------------
+
+_LITE_3_FACTIONS: tuple[FactionId, ...] = _LITE_2_FACTIONS + (
+    FactionId.MUAAT,
+)
+
+_LITE_3_TECHS: tuple[str, ...] = _LITE_1_TECHS + (
+    "fleet_logistics",
+    "light_wave_deflector",
+    "dacxive_animators",
+    "x89_bacterial_weapon",
+    "magen_defense_grid",
+    "assault_cannon",
+    "transit_diodes",
+    "integrated_economy",
+    "fighter_ii",
+    "infantry_ii",
+    "destroyer_ii",
+    "space_dock_ii",
+    "war_sun",
+    # 18 faction technologies
+    "advanced_carrier_ii",
+    "spec_ops_ii",
+    "production_biomes",
+    "quantum_datahub_node",
+    "l4_disruptors",
+    "non_euclidean_shielding",
+    "e_res_siphons",
+    "spatial_conduit_cylinder",
+    "valkyrie_particle_weave",
+    "exotrireme_ii",
+    "instinct_training",
+    "nullification_field",
+    "lazax_gate_folding",
+    "hegemonic_trade_policy",
+    "salvage_operations",
+    "mirror_computing",
+    "magmus_reactor",
+    "prototype_war_sun_ii",
 )
 
 
@@ -228,15 +297,15 @@ RULESETS: dict[str, RulesetDef] = {
     "lite-3": RulesetDef(
         name="lite-3",
         label="TI4-Lite v3",
-        description="TI4-Lite v3: lite-2 + faction technologies, faction promissory notes, and War Sun (#29).",
-        implemented=False,
-        factions=_LITE_1_FACTIONS,
-        action_cards=_LITE_1_ACTION_CARDS,
+        description="TI4-Lite v3: lite-2 + full base technologies, faction technologies, faction promissory notes, War Sun & Muaat (#29).",
+        implemented=True,
+        factions=_LITE_3_FACTIONS,
+        action_cards=_LITE_2_ACTION_CARDS,
         stage_i_objectives=_LITE_1_STAGE_I,
         stage_ii_objectives=_LITE_1_STAGE_II,
-        secret_objectives=_LITE_1_SECRETS,
-        agendas=_LITE_1_AGENDAS,
-        technologies=_LITE_1_TECHS,
+        secret_objectives=_LITE_3_SECRETS,
+        agendas=_LITE_3_AGENDAS,
+        technologies=_LITE_3_TECHS,
         promissory_notes=_LITE_1_PROMISSORY,
         flags=RulesetFlags(war_sun=True, faction_techs=True, faction_promissory_notes=True),
     ),
