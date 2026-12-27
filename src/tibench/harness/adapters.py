@@ -468,18 +468,24 @@ class OpenAIAdapter:
         )
         self._num_ctx = num_ctx
         self._strict_tool_choice = strict_tool_choice
-        # Strict text fallback only for OpenAI-compatible local servers (not OpenAI/OpenRouter native tools)
-        self._text_fallback = provider_name not in ("openai", "openrouter")
+        # Strict text fallback only for OpenAI-compatible local servers (not native tool-calling APIs)
+        self._text_fallback = provider_name not in ("openai", "openrouter", "deepseek")
         resolved_key = api_key
         if resolved_key is None:
             if provider_name == "openai":
                 resolved_key = os.environ.get("OPENAI_API_KEY")
             elif provider_name == "openrouter":
                 resolved_key = os.environ.get("OPENROUTER_API_KEY")
+            elif provider_name == "deepseek":
+                resolved_key = os.environ.get("DEEPSEEK_API_KEY")
             elif provider_name == "ollama":
                 resolved_key = "ollama"
         if not resolved_key:
-            env_hint = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}.get(provider_name)
+            env_hint = {
+                "openai": "OPENAI_API_KEY",
+                "openrouter": "OPENROUTER_API_KEY",
+                "deepseek": "DEEPSEEK_API_KEY",
+            }.get(provider_name)
             raise ValueError(
                 f"No API key for provider '{provider_name}'. "
                 + (f"Set {env_hint}." if env_hint else "Pass api_key= explicitly.")
@@ -530,11 +536,14 @@ class OpenAIAdapter:
                     {"role": "system", "content": blocks.static_system},
                     {"role": "user", "content": blocks.semi_static_context + "\n\n" + blocks.dynamic_prompt},
                 ]
+            use_required_tool = self._strict_tool_choice and not (
+                self.provider == "deepseek" and "reasoner" in self.model_id.lower()
+            )
             kwargs: dict[str, Any] = {
                 "model": self.model_id,
                 "messages": msgs,
                 "tools": _to_openai_tools(blocks.tools),
-                "tool_choice": "required" if self._strict_tool_choice else "auto",
+                "tool_choice": "required" if use_required_tool else "auto",
             }
             extra_body: dict[str, Any] = {}
             if is_reasoning_model:
@@ -589,6 +598,8 @@ class OpenAIAdapter:
         prompt_toks = getattr(u, "prompt_tokens", 0) or 0
         details = getattr(u, "prompt_tokens_details", None)
         cached_toks = getattr(details, "cached_tokens", 0) or 0
+        if not cached_toks:
+            cached_toks = getattr(u, "prompt_cache_hit_tokens", 0) or 0  # DeepSeek API
         cache_write_toks = getattr(details, "cache_write_tokens", 0) or 0  # OpenRouter (Anthropic upstream)
         if not isinstance(cache_write_toks, int):
             cache_write_toks = 0
@@ -1589,6 +1600,13 @@ def create_adapter(spec: str, seed: int = 0, generation: GenerationSettings | No
             model_id=model_id,
             base_url="https://openrouter.ai/api/v1",
             provider_name="openrouter",
+            **_gen_kwargs(gen),
+        )
+    if provider == "deepseek":
+        return OpenAIAdapter(
+            model_id=model_id,
+            base_url="https://api.deepseek.com",
+            provider_name="deepseek",
             **_gen_kwargs(gen),
         )
     if provider == "ollama":
