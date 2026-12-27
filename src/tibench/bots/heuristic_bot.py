@@ -7,7 +7,13 @@ import random
 from tibench.bots.base import safe_fallback_action
 from tibench.engine.combat import auto_assign_hits
 from tibench.engine.legal_domain import remaining_fighter_capacity
-from tibench.engine.map_gen import can_ship_reach, count_player_plastic, get_neighbors, hex_distance
+from tibench.engine.map_gen import (
+    can_ship_reach,
+    count_player_plastic,
+    get_adjacent_systems,
+    get_neighbors,
+    hex_distance,
+)
 from tibench.engine.models import (
     ActionCommand,
     AuthoritativeState,
@@ -50,6 +56,7 @@ from tibench.rules.types import (
     AgendaOutcomeType,
     FactionId,
     ObjectiveStage,
+    PlanetTrait,
     StrategyCardId,
     TechColor,
     UnitType,
@@ -257,9 +264,14 @@ class HeuristicBot:
         mec_owner = state.systems["18_mecatol"].planets[0].owner
         can_score_pub = any(can_score_objective(state, pid, oid) for oid in state.revealed_public_objectives)
         unscored = self._unscored_public_objectives(state, pid)
+        unscored_secrets = set(state.players[pid].secret_objectives)
         need_tg_obj = bool(unscored & {"negotiate_trade_routes", "centralize_galactic_trade"})
-        need_tech_obj = bool(unscored & {"diversify_research", "develop_weaponry", "master_the_sciences", "revolutionize_warfare"})
+        need_tech_obj = bool(
+            (unscored & {"diversify_research", "develop_weaponry", "master_the_sciences", "revolutionize_warfare"})
+            or "master_the_laws_of_physics" in unscored_secrets
+        )
         need_tok_obj = bool(unscored & {"lead_from_the_front", "galvanize_the_people"})
+        need_struct_obj = bool(unscored_secrets & {"establish_a_perimeter", "fuel_the_war_machine"})
 
         def score_card(c: StrategyCardId) -> float:
             tg = state.strategy_card_trade_goods.get(c, 0)
@@ -284,7 +296,7 @@ class HeuristicBot:
             elif c == StrategyCardId.DIPLOMACY:
                 base += 6.0 + (2.0 if pid == FactionId.XXCHA else 0.0)
             elif c == StrategyCardId.CONSTRUCTION:
-                base += 5.5
+                base += 5.5 + (3.5 if need_struct_obj else 0.0)
             return base + self._rng.random() * 0.1
 
         best = max(avail, key=score_card)
@@ -536,8 +548,9 @@ class HeuristicBot:
             if enemy_inf > 0 and total_sent_inf < enemy_inf + 1:
                 continue
 
-            # Score this tactical opportunity (boost planets matching needed Public Objective trait!)
+            # Score this tactical opportunity (boost planets matching needed Public/Secret Objective traits!)
             unscored_objs = self._unscored_public_objectives(state, pid)
+            unscored_secrets = set(pl.secret_objectives)
             trait_bonus = 0.0
             if unscored_objs & {"corner_the_market", "unify_the_colonies"}:
                 my_traits: dict[object, int] = {}
@@ -547,6 +560,23 @@ class HeuristicBot:
                 best_trait = max(my_traits, key=lambda t: my_traits[t]) if my_traits else None
                 if best_trait is not None:
                     trait_bonus = sum(3.0 for p in unowned_planets if p.trait == best_trait)
+            for sec_id, wanted_trait in (
+                ("forge_an_alliance", PlanetTrait.CULTURAL),
+                ("mine_rare_metals", PlanetTrait.HAZARDOUS),
+                ("monopolize_production", PlanetTrait.INDUSTRIAL),
+            ):
+                if sec_id in unscored_secrets:
+                    trait_bonus += sum(3.0 for p in unowned_planets + enemy_planets if p.trait == wanted_trait)
+            if "cut_supply_lines" in unscored_secrets and any(
+                p.owner not in (None, pid) and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in target_sys.planets
+            ):
+                trait_bonus += 4.0
+            if "threaten_enemies" in unscored_secrets and any(
+                target_id in get_adjacent_systems(state, s.system_id, include_wormholes=True)
+                for s in state.systems.values()
+                if s.kind == "home" and s.home_faction not in (None, pid)
+            ):
+                trait_bonus += 4.0
 
             val = sum(p.resources + p.influence for p in unowned_planets) * 2.5 + trait_bonus
             val += sum(p.resources + p.influence for p in enemy_planets) * 1.4
@@ -725,6 +755,8 @@ class HeuristicBot:
             return True
 
         # Build Dreadnought or Carrier first, then Cruiser/Destroyer, then Infantry/Fighters
+        if "gather_a_mighty_fleet" in pl.secret_objectives and count_player_plastic(state, pid, UnitType.DREADNOUGHT) < 5:
+            try_add(UnitType.DREADNOUGHT, 1)
         if count_player_plastic(state, pid, UnitType.CARRIER) < 2:
             try_add(UnitType.CARRIER, 1)
         try_add(UnitType.DREADNOUGHT, 1)

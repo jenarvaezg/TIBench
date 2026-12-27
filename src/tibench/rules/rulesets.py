@@ -61,8 +61,25 @@ class RulesetDef:
 # ---------------------------------------------------------------------------
 
 _LITE_1_FACTIONS: tuple[FactionId, ...] = tuple(FACTION_ORDER_6P)
-_LITE_1_ACTION_CARDS: tuple[tuple[str, int], ...] = tuple(
-    (card_id, card_def.copies) for card_id, card_def in ACTION_CARDS.items()
+_LITE_1_ACTION_CARDS: tuple[tuple[str, int], ...] = (
+    ("sabotage", 4),
+    ("direct_hit", 4),
+    ("morale_boost", 2),
+    ("shields_holding", 2),
+    ("skilled_retreat", 2),
+    ("flank_speed", 2),
+    ("unexpected_action", 2),
+    ("imperial_rider", 2),
+    ("mining_initiative", 1),
+    ("focused_research", 1),
+    ("rise_of_a_messiah", 1),
+    ("uprising", 1),
+    ("signal_jamming", 1),
+    ("cripple_defenses", 1),
+    ("parley", 1),
+    ("public_disgrace", 1),
+    ("veto", 1),
+    ("bribery", 1),
 )
 _LITE_1_STAGE_I: tuple[str, ...] = tuple(
     oid for oid, obj in OBJECTIVES.items() if obj.stage == ObjectiveStage.STAGE_I
@@ -70,14 +87,53 @@ _LITE_1_STAGE_I: tuple[str, ...] = tuple(
 _LITE_1_STAGE_II: tuple[str, ...] = tuple(
     oid for oid, obj in OBJECTIVES.items() if obj.stage == ObjectiveStage.STAGE_II
 )
-_LITE_1_SECRETS: tuple[str, ...] = tuple(
-    oid
-    for oid, obj in OBJECTIVES.items()
-    if obj.stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
+_LITE_1_SECRETS: tuple[str, ...] = (
+    "destroy_their_greatest_ship",
+    "spark_a_rebellion",
+    "make_an_example_of_their_world",
+    "turn_their_fleets_to_dust",
+    "unveil_flagship",
+    "become_the_gatekeeper",
+    "control_the_region",
+    "occupy_the_seat_of_the_empire",
+    "learn_the_secrets_of_the_cosmos",
+    "form_a_spy_network",
 )
-_LITE_1_AGENDAS: tuple[str, ...] = tuple(AGENDAS.keys())
+_LITE_1_AGENDAS: tuple[str, ...] = (
+    "anti_intellectual_revolution",
+    "fleet_regulations",
+    "holy_planet_of_ixth",
+    "minister_of_commerce",
+    "minister_of_peace",
+    "enforced_travel_ban",
+    "shared_research",
+    "economic_equality",
+    "incentive_program",
+    "mutiny",
+    "seed_of_an_empire",
+    "subsidized_studies",
+    "arms_reduction",
+    "core_mining",
+    "colonial_redistribution",
+)
 _LITE_1_TECHS: tuple[str, ...] = tuple(TECHNOLOGIES.keys())
 _LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = tuple(PROMISSORY_NOTES.keys())
+
+# ---------------------------------------------------------------------------
+# Expanded lite-2 catalog (TI4-Lite v2, issues #24-#28)
+# ---------------------------------------------------------------------------
+
+_LITE_2_SECRETS: tuple[str, ...] = _LITE_1_SECRETS + (
+    "cut_supply_lines",
+    "establish_a_perimeter",
+    "forge_an_alliance",
+    "fuel_the_war_machine",
+    "gather_a_mighty_fleet",
+    "master_the_laws_of_physics",
+    "mine_rare_metals",
+    "monopolize_production",
+    "threaten_enemies",
+)
 
 
 RULESETS: dict[str, RulesetDef] = {
@@ -105,7 +161,7 @@ RULESETS: dict[str, RulesetDef] = {
         action_cards=_LITE_1_ACTION_CARDS,
         stage_i_objectives=_LITE_1_STAGE_I,
         stage_ii_objectives=_LITE_1_STAGE_II,
-        secret_objectives=_LITE_1_SECRETS,
+        secret_objectives=_LITE_2_SECRETS,
         agendas=_LITE_1_AGENDAS,
         technologies=_LITE_1_TECHS,
         promissory_notes=_LITE_1_PROMISSORY,

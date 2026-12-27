@@ -6,8 +6,6 @@ from tibench.engine import GameEngine
 from tibench.engine.map_gen import can_ship_reach, get_adjacent_systems, hex_distance
 from tibench.engine.models import ActiveLaw
 from tibench.rules import (
-    ACTION_CARDS,
-    AGENDAS,
     FACTIONS,
     OBJECTIVES,
     PROMISSORY_NOTES,
@@ -17,25 +15,24 @@ from tibench.rules import (
     FactionId,
     ObjectiveStage,
     WormholeType,
-    build_action_card_deck,
+    get_ruleset,
 )
 
 
 def test_rules_catalog_counts() -> None:
-    assert len(FACTIONS) == 6
-    assert len(TECHNOLOGIES) == 12
+    rs1 = get_ruleset("lite-1")
+    assert len(rs1.factions) == 6
+    assert len(rs1.technologies) == 12
     assert len(STRATEGY_CARDS) == 8
-    assert len(ACTION_CARDS) == 18
-    assert len(build_action_card_deck()) == 30
+    assert len(rs1.action_cards) == 18
+    assert len(rs1.build_action_card_deck()) == 30
     assert len(PROMISSORY_NOTES) == 4
-    assert len(AGENDAS) == 15
+    assert len(rs1.agendas) == 15
 
-    stage_i = [o for o in OBJECTIVES.values() if o.stage == ObjectiveStage.STAGE_I]
-    stage_ii = [o for o in OBJECTIVES.values() if o.stage == ObjectiveStage.STAGE_II]
-    sec_act = [o for o in OBJECTIVES.values() if o.stage == ObjectiveStage.SECRET_ACTION]
-    sec_sta = [o for o in OBJECTIVES.values() if o.stage == ObjectiveStage.SECRET_STATUS]
-    assert len(stage_i) == 10
-    assert len(stage_ii) == 10
+    assert len(rs1.stage_i_objectives) == 10
+    assert len(rs1.stage_ii_objectives) == 10
+    sec_act = [o for oid in rs1.secret_objectives if (o := OBJECTIVES[oid]).stage == ObjectiveStage.SECRET_ACTION]
+    sec_sta = [o for oid in rs1.secret_objectives if (o := OBJECTIVES[oid]).stage == ObjectiveStage.SECRET_STATUS]
     assert len(sec_act) == 5
     assert len(sec_sta) == 5
 

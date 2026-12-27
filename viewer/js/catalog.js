@@ -247,6 +247,15 @@ export const OBJECTIVES = {
   occupy_the_seat_of_the_empire: { name: "Occupy the Seat of the Empire", stage: "S-Sta", vp: 1, desc: "Controla Mecatol Rex y ten ≥3 naves en su sistema." },
   learn_the_secrets_of_the_cosmos: { name: "Learn the Secrets of the Cosmos", stage: "S-Sta", vp: 1, desc: "Ten naves en 3 sistemas adyacentes a una anomalía." },
   form_a_spy_network: { name: "Form a Spy Network", stage: "S-Sta", vp: 1, desc: "Ten 5 o más Cartas de Acción en mano." },
+  cut_supply_lines: { name: "Cut Supply Lines", stage: "S-Sta", vp: 1, desc: "Ten 1 o más naves en el mismo sistema que un Space Dock de otro jugador." },
+  establish_a_perimeter: { name: "Establish a Perimeter", stage: "S-Sta", vp: 1, desc: "Ten 4 unidades PDS en el tablero." },
+  forge_an_alliance: { name: "Forge an Alliance", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas culturales." },
+  fuel_the_war_machine: { name: "Fuel the War Machine", stage: "S-Sta", vp: 1, desc: "Ten 3 Space Docks en el tablero." },
+  gather_a_mighty_fleet: { name: "Gather a Mighty Fleet", stage: "S-Sta", vp: 1, desc: "Ten 5 Dreadnoughts en el tablero." },
+  master_the_laws_of_physics: { name: "Master the Laws of Physics", stage: "S-Sta", vp: 1, desc: "Posee 4 tecnologías del mismo color." },
+  mine_rare_metals: { name: "Mine Rare Metals", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas peligrosos (Hazardous)." },
+  monopolize_production: { name: "Monopolize Production", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas industriales." },
+  threaten_enemies: { name: "Threaten Enemies", stage: "S-Sta", vp: 1, desc: "Ten 1 o más naves en un sistema adyacente al Home System de otro jugador." },
 };
 
 export const AGENDAS = {

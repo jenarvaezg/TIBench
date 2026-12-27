@@ -306,6 +306,43 @@ OBJECTIVES: dict[str, ObjectiveDef] = {
         "form_a_spy_network", "Form a Spy Network", ObjectiveStage.SECRET_STATUS, 1,
         "Have 5 or more action cards in your hand.",
     ),
+    # 9 additional TI4 base Status Phase Secret Objectives (lite-2, #24)
+    "cut_supply_lines": ObjectiveDef(
+        "cut_supply_lines", "Cut Supply Lines", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 1 or more ships in the same system as another player's space dock.",
+    ),
+    "establish_a_perimeter": ObjectiveDef(
+        "establish_a_perimeter", "Establish a Perimeter", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 4 PDS units on the game board.",
+    ),
+    "forge_an_alliance": ObjectiveDef(
+        "forge_an_alliance", "Forge an Alliance", ObjectiveStage.SECRET_STATUS, 1,
+        "Control 4 cultural planets.",
+    ),
+    "fuel_the_war_machine": ObjectiveDef(
+        "fuel_the_war_machine", "Fuel the War Machine", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 3 space docks on the game board.",
+    ),
+    "gather_a_mighty_fleet": ObjectiveDef(
+        "gather_a_mighty_fleet", "Gather a Mighty Fleet", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 5 dreadnoughts on the game board.",
+    ),
+    "master_the_laws_of_physics": ObjectiveDef(
+        "master_the_laws_of_physics", "Master the Laws of Physics", ObjectiveStage.SECRET_STATUS, 1,
+        "Own 4 technologies of the same color.",
+    ),
+    "mine_rare_metals": ObjectiveDef(
+        "mine_rare_metals", "Mine Rare Metals", ObjectiveStage.SECRET_STATUS, 1,
+        "Control 4 hazardous planets.",
+    ),
+    "monopolize_production": ObjectiveDef(
+        "monopolize_production", "Monopolize Production", ObjectiveStage.SECRET_STATUS, 1,
+        "Control 4 industrial planets.",
+    ),
+    "threaten_enemies": ObjectiveDef(
+        "threaten_enemies", "Threaten Enemies", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 1 or more ships in a system that is adjacent to another player's home system.",
+    ),
 }
 
 

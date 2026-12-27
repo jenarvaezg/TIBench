@@ -5,12 +5,19 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection
 
-from tibench.engine.map_gen import get_adjacent_systems
+from tibench.engine.map_gen import count_player_plastic, get_adjacent_systems
 from tibench.engine.models import AuthoritativeState, PlanetState
 from tibench.rules.cards import OBJECTIVES
 from tibench.rules.factions import FACTIONS
 from tibench.rules.techs import TECHNOLOGIES
-from tibench.rules.types import FactionId, ObjectiveStage, TechColor, WormholeType
+from tibench.rules.types import (
+    FactionId,
+    ObjectiveStage,
+    PlanetTrait,
+    TechColor,
+    UnitType,
+    WormholeType,
+)
 
 
 def controlled_planets(state: AuthoritativeState, faction: FactionId) -> list[PlanetState]:
@@ -204,6 +211,36 @@ def can_score_objective(
         return count >= 3
     if objective_id == "form_a_spy_network":
         return len(player.action_cards) >= 5
+    if objective_id == "cut_supply_lines":
+        return any(
+            sys.has_ships(faction)
+            and any(
+                p.owner not in (None, faction) and p.unit_count(UnitType.SPACE_DOCK) > 0
+                for p in sys.planets
+            )
+            for sys in state.systems.values()
+        )
+    if objective_id == "establish_a_perimeter":
+        return count_player_plastic(state, faction, UnitType.PDS) >= 4
+    if objective_id == "forge_an_alliance":
+        return sum(1 for p in planets if p.trait == PlanetTrait.CULTURAL) >= 4
+    if objective_id == "fuel_the_war_machine":
+        return count_player_plastic(state, faction, UnitType.SPACE_DOCK) >= 3
+    if objective_id == "gather_a_mighty_fleet":
+        return count_player_plastic(state, faction, UnitType.DREADNOUGHT) >= 5
+    if objective_id == "master_the_laws_of_physics":
+        return any(c >= 4 for c in colored_counts)
+    if objective_id == "mine_rare_metals":
+        return sum(1 for p in planets if p.trait == PlanetTrait.HAZARDOUS) >= 4
+    if objective_id == "monopolize_production":
+        return sum(1 for p in planets if p.trait == PlanetTrait.INDUSTRIAL) >= 4
+    if objective_id == "threaten_enemies":
+        for sys in state.systems.values():
+            if sys.kind == "home" and sys.home_faction not in (None, faction):
+                for asid in get_adjacent_systems(state, sys.system_id, include_wormholes=True):
+                    if state.systems[asid].has_ships(faction):
+                        return True
+        return False
 
     return False
 
@@ -308,6 +345,27 @@ def objective_progress_str(
         return f"{cnt}/3 anom-adj"
     if objective_id == "form_a_spy_network":
         return f"{len(player.action_cards)}/5 ac"
+    if objective_id == "cut_supply_lines":
+        return "0/1 rival-dock"
+    if objective_id == "establish_a_perimeter":
+        return f"{count_player_plastic(state, faction, UnitType.PDS)}/4 pds"
+    if objective_id == "forge_an_alliance":
+        have = sum(1 for p in planets if p.trait == PlanetTrait.CULTURAL)
+        return f"{have}/4 cultural"
+    if objective_id == "fuel_the_war_machine":
+        return f"{count_player_plastic(state, faction, UnitType.SPACE_DOCK)}/3 docks"
+    if objective_id == "gather_a_mighty_fleet":
+        return f"{count_player_plastic(state, faction, UnitType.DREADNOUGHT)}/5 dreads"
+    if objective_id == "master_the_laws_of_physics":
+        return f"{max(colored_counts, default=0)}/4 same-color"
+    if objective_id == "mine_rare_metals":
+        have = sum(1 for p in planets if p.trait == PlanetTrait.HAZARDOUS)
+        return f"{have}/4 hazardous"
+    if objective_id == "monopolize_production":
+        have = sum(1 for p in planets if p.trait == PlanetTrait.INDUSTRIAL)
+        return f"{have}/4 industrial"
+    if objective_id == "threaten_enemies":
+        return "0/1 adj-rival-home"
     return "0/1"
 
 
