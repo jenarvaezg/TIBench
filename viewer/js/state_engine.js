@@ -107,6 +107,7 @@ export function applyEvent(state, ev) {
   switch (t) {
     case "PHASE_CHANGED":
       state.phase = p.phase;
+      state.turn_start_checked = false;
       if (state.phase !== "agenda") state.agenda_public_execution_blocked = [];
       if (p.round !== undefined) state.round = p.round;
       if (p.turn_order) state.turn_order = [...p.turn_order];
@@ -161,6 +162,28 @@ export function applyEvent(state, ev) {
         pl.exhausted_strategy_cards = [];
         pl.free_trade_secondary = false;
       });
+      state.qdn_checked = false;
+      break;
+
+    case "STRATEGY_CARDS_SWAPPED": {
+      const pl1 = state.players[p.faction_a];
+      const pl2 = state.players[p.faction_b];
+      if (pl1 && pl2) {
+        pl1.strategy_cards = (pl1.strategy_cards || []).filter(c => c !== p.card_a);
+        pl2.strategy_cards = (pl2.strategy_cards || []).filter(c => c !== p.card_b);
+        if (!pl1.strategy_cards.includes(p.card_b)) pl1.strategy_cards.push(p.card_b);
+        if (!pl2.strategy_cards.includes(p.card_a)) pl2.strategy_cards.push(p.card_a);
+      }
+      state.qdn_checked = true;
+      break;
+    }
+
+    case "QDN_CHECKED":
+      state.qdn_checked = true;
+      break;
+
+    case "MILITARY_SUPPORT_CHECKED":
+      state.turn_start_checked = true;
       break;
 
     case "SYSTEM_ACTIVATED": {
@@ -312,10 +335,26 @@ export function applyEvent(state, ev) {
         // Damaged copies destroyed (engine payload `damaged_destroyed`) must leave `damaged` too,
         // otherwise an undamaged survivor would be drawn as damaged (events.py UNITS_DESTROYED).
         const dmgRm = p.damaged_destroyed || {};
-        for (const [u, cnt] of Object.entries(p.units || {})) {
+        const shipTypes = new Set(["war_sun", "flagship", "dreadnought", "carrier", "cruiser", "destroyer", "fighter"]);
+        for (const [u, cnt] of Object.entries(p.units || {}).sort(([a], [b]) => a.localeCompare(b))) {
           fl.units[u] = Math.max(0, (fl.units[u] || 0) - cnt);
           if (Object.hasOwn(dmgRm, u) && Object.hasOwn(fl.damaged, u)) {
             fl.damaged[u] = Math.max(0, fl.damaged[u] - Number(dmgRm[u]));
+          }
+          if (
+            cnt > 0 &&
+            shipTypes.has(u) &&
+            state.tactical &&
+            state.tactical.combat &&
+            state.ruleset &&
+            state.ruleset !== "lite-1" &&
+            state.ruleset !== "lite-2"
+          ) {
+            state.tactical.combat.destroyed_ship_types = state.tactical.combat.destroyed_ship_types || [];
+            if (!state.tactical.combat.destroyed_ship_types.includes(u)) {
+              state.tactical.combat.destroyed_ship_types.push(u);
+              state.tactical.combat.destroyed_ship_types.sort();
+            }
           }
         }
         cleanFleet(sys, p.faction);
@@ -377,6 +416,78 @@ export function applyEvent(state, ev) {
       if (f) f.planet.units.infantry = (f.planet.units.infantry || 0) + p.count;
       break;
     }
+
+    case "SHIPS_PLACED": {
+      const sys = state.systems[p.system_id];
+      if (sys) {
+        const fl = getFleet(sys, p.faction);
+        for (const [u, cnt] of Object.entries(p.units || {})) {
+          if (cnt > 0) fl.units[u] = (fl.units[u] || 0) + cnt;
+        }
+        cleanFleet(sys, p.faction);
+      }
+      break;
+    }
+
+    case "INFANTRY_RESPAWN_ROLLED": {
+      const pl = state.players[p.faction];
+      const succ = Number(p.successes || 0);
+      if (pl && succ > 0) pl.respawning_infantry = (pl.respawning_infantry || 0) + succ;
+      break;
+    }
+
+    case "INFANTRY_RESPAWNED": {
+      const pl = state.players[p.faction];
+      const cnt = Number(p.count || 0);
+      if (p.planet_id && cnt > 0) {
+        const f = findPlanet(state, p.planet_id);
+        if (f) f.planet.units.infantry = (f.planet.units.infantry || 0) + cnt;
+      }
+      if (pl) pl.respawning_infantry = 0;
+      break;
+    }
+
+    case "TECH_EXHAUSTED": {
+      const pl = state.players[p.faction];
+      if (pl) {
+        pl.exhausted_technologies = pl.exhausted_technologies || [];
+        if (!pl.exhausted_technologies.includes(p.tech_id)) pl.exhausted_technologies.push(p.tech_id);
+      }
+      break;
+    }
+
+    case "TECHS_READIED":
+      if (p.all_players) {
+        Object.values(state.players).forEach(pl => {
+          pl.exhausted_technologies = [];
+        });
+      } else {
+        const pl = state.players[p.faction];
+        if (pl && pl.exhausted_technologies) {
+          pl.exhausted_technologies = pl.exhausted_technologies.filter(t => !(p.tech_ids || []).includes(t));
+        }
+      }
+      break;
+
+    case "ACTION_COUNT_UPDATED":
+      if (state.players[p.faction]) state.players[p.faction].actions_taken_this_turn = Number(p.actions_taken || 0);
+      break;
+
+    case "INFANTRY_MOVED":
+      for (const mv of p.moves || []) {
+        const src = findPlanet(state, mv.from_planet);
+        const dst = findPlanet(state, mv.to_planet);
+        const cnt = Number(mv.count || 0);
+        if (src && dst && cnt > 0) {
+          const actual = Math.min(cnt, src.planet.units.infantry || 0);
+          if (actual > 0) {
+            src.planet.units.infantry = (src.planet.units.infantry || 0) - actual;
+            if (src.planet.units.infantry <= 0) delete src.planet.units.infantry;
+            dst.planet.units.infantry = (dst.planet.units.infantry || 0) + actual;
+          }
+        }
+      }
+      break;
 
     case "TECH_RESEARCHED": {
       const pl = state.players[p.faction];
@@ -513,6 +624,10 @@ export function applyEvent(state, ev) {
 
     case "TURN_ADVANCED":
       state.active_player_idx = p.active_player_idx;
+      state.turn_start_checked = false;
+      Object.values(state.players).forEach(pl => {
+        pl.actions_taken_this_turn = 0;
+      });
       break;
 
     // Deliberately not modelled: the viewer never displays decks or engine-internal queues and does not
@@ -548,6 +663,19 @@ export function applyEvent(state, ev) {
       if (state.reactive_stack?.length) state.reactive_stack.pop();
       break;
 
+    case "PROMISSORY_NOTE_PLAYED_FACEUP": {
+      const note = p.note;
+      const holder = state.players[p.holder];
+      if (holder) {
+        holder.promissory_notes_held = (holder.promissory_notes_held || []).filter(n => n !== note);
+        holder.play_area_promissory_notes = holder.play_area_promissory_notes || [];
+        if (note && !holder.play_area_promissory_notes.includes(note)) {
+          holder.play_area_promissory_notes.push(note);
+        }
+      }
+      break;
+    }
+
     case "PROMISSORY_NOTE_RETURNED": {
       const note = p.note || p.note_id;
       const holderId = p.holder || p.from_faction;
@@ -556,6 +684,9 @@ export function applyEvent(state, ev) {
       const issuer = state.players[issuerId];
       if (holder && holder.promissory_notes_held) {
         holder.promissory_notes_held = holder.promissory_notes_held.filter(n => n !== note);
+      }
+      if (holder && holder.play_area_promissory_notes) {
+        holder.play_area_promissory_notes = holder.play_area_promissory_notes.filter(n => n !== note);
       }
       if (issuer) {
         issuer.promissory_notes_held = issuer.promissory_notes_held || [];

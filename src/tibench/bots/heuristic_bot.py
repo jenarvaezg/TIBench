@@ -50,6 +50,7 @@ from tibench.engine.objectives import (
 )
 from tibench.rules.cards import AGENDAS, OBJECTIVES
 from tibench.rules.factions import FACTIONS
+from tibench.rules.rulesets import get_ruleset
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
@@ -61,18 +62,54 @@ from tibench.rules.types import (
     TechColor,
     UnitType,
 )
-from tibench.rules.units import get_unit_spec, production_cost
+from tibench.rules.units import (
+    can_produce_war_sun,
+    get_unit_spec,
+    production_cost,
+    space_dock_production_bonus,
+)
 
 TECH_PRIORITY: tuple[str, ...] = (
     "gravity_drive",
     "sarween_tools",
     "neural_motivator",
     "hyper_metabolism",
+    "fleet_logistics",
+    "light_wave_deflector",
+    "advanced_carrier_ii",
+    "spec_ops_ii",
+    "exotrireme_ii",
+    "prototype_war_sun_ii",
+    "mirror_computing",
+    "non_euclidean_shielding",
+    "e_res_siphons",
+    "salvage_operations",
+    "valkyrie_particle_weave",
+    "instinct_training",
+    "nullification_field",
+    "production_biomes",
+    "quantum_datahub_node",
+    "lazax_gate_folding",
+    "hegemonic_trade_policy",
+    "l4_disruptors",
+    "spatial_conduit_cylinder",
+    "magmus_reactor",
     "carrier_ii",
     "dreadnought_ii",
+    "fighter_ii",
     "cruiser_ii",
+    "destroyer_ii",
+    "infantry_ii",
+    "space_dock_ii",
+    "war_sun",
+    "assault_cannon",
     "plasma_scoring",
     "duranium_armor",
+    "dacxive_animators",
+    "magen_defense_grid",
+    "transit_diodes",
+    "integrated_economy",
+    "x89_bacterial_weapon",
     "pds_ii",
     "antimass_deflectors",
     "graviton_laser_system",
@@ -109,8 +146,16 @@ class HeuristicBot:
                 "morale_boost",
                 "munitions_reserves",
                 "wrath_of_kenara",
+                "war_funding",
+                "tekklar_legion",
+                "military_support",
+                "research_agreement",
+                "exotrireme_sacrifice",
+                "salvage_operations",
+                "integrated_economy",
                 "flank_speed",
                 "distinguished_councilor",
+                "instinct_training",
                 "sabotage",
             ):
                 if preferred in opts:
@@ -202,8 +247,9 @@ class HeuristicBot:
             if fl is None:
                 return CombatDecisionAction(assign_hits=[])
             sb = bool(decision.context.get("sustain_blocked", False))
+            pws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws)
             assign = auto_assign_hits(
-                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb
+                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb, ruleset=state.ruleset, publicize_weapon_schematics=pws
             )
             use_shields = (
                 decision.context.get("can_shields_holding", False)
@@ -217,11 +263,11 @@ class HeuristicBot:
             if use_shields:
                 rem_hits = max(0, decision.context["hits"] - 2)
                 nf_only = decision.context.get("non_fighter_only", False)
-                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb) if rem_hits > 0 else []
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb, ruleset=state.ruleset, publicize_weapon_schematics=pws) if rem_hits > 0 else []
             elif use_jets:
                 rem_hits = max(0, decision.context["hits"] - 1)
                 nf_only = decision.context.get("non_fighter_only", False)
-                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb) if rem_hits > 0 else []
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb, ruleset=state.ruleset, publicize_weapon_schematics=pws) if rem_hits > 0 else []
             return CombatDecisionAction(
                 assign_hits=assign, use_shields_holding=use_shields, use_maneuvering_jets=use_jets
             )
@@ -744,14 +790,15 @@ class HeuristicBot:
     ) -> UnitBuild | None:
         pl = state.players[pid]
         techs = set(pl.technologies)
-        budget = ready_resources(state, pid) + pl.trade_goods
+        tg_val = 2 if "mirror_computing" in techs else 1
+        budget = ready_resources(state, pid) + pl.trade_goods * tg_val
         if budget < 2:
             return None
         sys = state.systems[system_id]
         planet = sys.get_planet(planet_id)
         if planet is None:
             return None
-        prod_cap = planet.resources + 2
+        prod_cap = planet.resources + space_dock_production_bonus(techs)
         existing_fl = sys.space_units.get(pid)
         existing_nf = existing_fl.total_non_fighter_ships() if existing_fl else 0
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
@@ -764,7 +811,9 @@ class HeuristicBot:
             nonlocal units_built, nf_room
             if units_built + cnt > prod_cap:
                 return False
-            spec = get_unit_spec(u, pid, techs)
+            if u == UnitType.WAR_SUN and not can_produce_war_sun(pid, techs, state.ruleset):
+                return False
+            spec = get_unit_spec(u, pid, techs, ruleset=state.ruleset)
             if spec.plastic_limit is not None:
                 on_board = count_player_plastic(state, pid, u) + builds.get(u, 0)
                 if on_board + cnt > spec.plastic_limit:
@@ -774,7 +823,7 @@ class HeuristicBot:
             trial = dict(builds)
             trial[u] = trial.get(u, 0) + cnt
             reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
-            if production_cost(trial, pid, techs, regulated_conscription=reg_con) > budget:
+            if production_cost(trial, pid, techs, regulated_conscription=reg_con, ruleset=state.ruleset) > budget:
                 return False
             builds[u] = trial[u]
             units_built += cnt
@@ -782,7 +831,9 @@ class HeuristicBot:
                 nf_room -= cnt
             return True
 
-        # Build Dreadnought or Carrier first, then Cruiser/Destroyer, then Infantry/Fighters
+        # Build War Sun (if unlocked & affordable), Dreadnought/Carrier, Cruiser/Destroyer, Infantry/Fighters
+        if can_produce_war_sun(pid, techs, state.ruleset) and budget >= 10:
+            try_add(UnitType.WAR_SUN, 1)
         if "gather_a_mighty_fleet" in pl.secret_objectives and count_player_plastic(state, pid, UnitType.DREADNOUGHT) < 5:
             try_add(UnitType.DREADNOUGHT, 1)
         if count_player_plastic(state, pid, UnitType.CARRIER) < 2:
@@ -793,7 +844,7 @@ class HeuristicBot:
         if try_add(UnitType.INFANTRY, 2):
             pass
         # Fighters need capacity: Space Docks here + existing ships + ships built in this same build
-        new_cap = sum(get_unit_spec(u, pid, techs).capacity * c for u, c in builds.items() if u in NON_FIGHTER_SHIPS)
+        new_cap = sum(get_unit_spec(u, pid, techs, ruleset=state.ruleset).capacity * c for u, c in builds.items() if u in NON_FIGHTER_SHIPS)
         fighter_room = remaining_fighter_capacity(state, pid, system_id) + new_cap
         if fighter_room >= 2:
             try_add(UnitType.FIGHTER, 2)
@@ -809,10 +860,22 @@ class HeuristicBot:
         owned = set(pl.technologies)
         specs = available_tech_specialties(state, pid)
         ignore_one = pid == FactionId.JOL_NAR
+        rs = get_ruleset(state.ruleset, require_implemented=False)
+        ignore_ws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
+            "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies for p in state.players.values()
+        )
         eligible = [
             tid
-            for tid in TECHNOLOGIES
-            if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=ignore_one)
+            for tid in rs.technologies
+            if can_research_tech(
+                tid,
+                owned,
+                specs,
+                ignore_one_non_upgrade_prereq=ignore_one,
+                faction=pid,
+                ruleset=state.ruleset,
+                ignore_war_sun_prereqs=ignore_ws,
+            )
             and (cost <= 0 or tech_research_payment(state, pid, tid, cost) is not None)
         ]
         if not eligible:

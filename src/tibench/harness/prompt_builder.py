@@ -37,6 +37,7 @@ from tibench.rules.types import FactionId
 from tibench.rules.units import BASE_UNIT_SPECS, FACTION_FLAGSHIP_SPECS
 
 UNIT_SHORT: dict[str, str] = {
+    "war_sun": "WS",
     "flagship": "FS",
     "dreadnought": "DN",
     "carrier": "CA",
@@ -162,6 +163,7 @@ def build_static_system_prompt(
         + (f",bomb={spec.bombardment_value}x{spec.bombardment_dice}" if spec.bombardment_value else "")
         + (f",sc={spec.space_cannon_value}" if spec.space_cannon_value else "")
         for utype, spec in BASE_UNIT_SPECS.items()
+        if utype.value != "war_sun" or rs.flags.war_sun
     ]
 
     sc_lines = [
@@ -204,7 +206,36 @@ def build_static_system_prompt(
     return "\n".join(lines)
 
 
+_TECH_SHORT_OVERRIDES: dict[str, str] = {
+    "dacxive_animators": "DX",
+    "x89_bacterial_weapon": "X89",
+    "magen_defense_grid": "MDG",
+    "assault_cannon": "ASC",
+    "light_wave_deflector": "LWD",
+    "advanced_carrier_ii": "AC2",
+    "spec_ops_ii": "SO2",
+    "exotrireme_ii": "EXO2",
+    "prototype_war_sun_ii": "PWS2",
+    "production_biomes": "PB",
+    "quantum_datahub_node": "QDN",
+    "l4_disruptors": "L4D",
+    "non_euclidean_shielding": "NES",
+    "e_res_siphons": "ERS",
+    "spatial_conduit_cylinder": "SCC",
+    "valkyrie_particle_weave": "VPW",
+    "instinct_training": "IT",
+    "nullification_field": "NF",
+    "lazax_gate_folding": "LGF",
+    "hegemonic_trade_policy": "HTP",
+    "salvage_operations": "SO",
+    "mirror_computing": "MC",
+    "magmus_reactor": "MR",
+}
+
+
 def _tech_short(tid: str) -> str:
+    if tid in _TECH_SHORT_OVERRIDES:
+        return _TECH_SHORT_OVERRIDES[tid]
     if tid.endswith("_ii"):
         base = tid[: -len("_ii")]
         return UNIT_SHORT.get(base, base.upper()) + "2"

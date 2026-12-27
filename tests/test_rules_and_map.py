@@ -17,6 +17,7 @@ from tibench.rules import (
     WormholeType,
     get_ruleset,
 )
+from tibench.rules.cards import FACTION_PROMISSORY_NOTES
 
 
 def test_rules_catalog_counts() -> None:
@@ -26,7 +27,10 @@ def test_rules_catalog_counts() -> None:
     assert len(STRATEGY_CARDS) == 8
     assert len(rs1.action_cards) == 18
     assert len(rs1.build_action_card_deck()) == 30
-    assert len(PROMISSORY_NOTES) == 4
+    generic_notes = set(PROMISSORY_NOTES) - set(FACTION_PROMISSORY_NOTES.values())
+    assert len(generic_notes) == 4
+    assert not rs1.flags.faction_promissory_notes
+    assert len(PROMISSORY_NOTES) == 13
     assert len(rs1.agendas) == 15
 
     assert len(rs1.stage_i_objectives) == 10

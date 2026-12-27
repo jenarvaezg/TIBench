@@ -193,6 +193,11 @@ class PlayerState(BaseModel):
     promissory_notes_held: list[str] = Field(default_factory=list)  # "<issuer>:<note_type>"
     support_from: list[FactionId] = Field(default_factory=list)
     free_trade_secondary: bool = False
+    # lite-3+ fields (excluded from lite-1 / lite-2 state hashes for bit-for-bit parity)
+    exhausted_technologies: list[str] = Field(default_factory=list)
+    respawning_infantry: int = 0
+    play_area_promissory_notes: list[str] = Field(default_factory=list)
+    actions_taken_this_turn: int = 0
 
     def lowest_initiative(self) -> int:
         from tibench.rules.cards import STRATEGY_CARDS
@@ -214,6 +219,7 @@ class CombatContext(BaseModel):
     round_num: int = 1
     afb_done: bool = False
     ambush_done: bool = False
+    assault_cannon_done: bool = False
     mentak_fourth_moon_active: bool = False
     start_of_round_checked: int = 0
     round_rolled: bool = False
@@ -232,6 +238,11 @@ class CombatContext(BaseModel):
     repairs_done_round: int = 0
     attacker_had_flagship: bool = False
     defender_had_flagship: bool = False
+    # lite-3+ combat fields
+    exotrireme_checked_round: int = 0
+    destroyed_ship_types: list[UnitType] = Field(default_factory=list)
+    attacker_war_funding: bool = False
+    defender_war_funding: bool = False
 
 
 class TacticalContext(BaseModel):
@@ -276,6 +287,8 @@ class TacticalContext(BaseModel):
     fire_team_factions: list[FactionId] = Field(default_factory=list)
     winnu_reclamation_pending: bool = False
     maneuvering_jets_used: bool = False
+    spatial_conduit_active: bool = False
+    tekklar_legion_faction: FactionId | None = None
     combat: CombatContext | None = None
 
 
@@ -285,10 +298,36 @@ _LITE_1_TACTICAL_FIELDS: tuple[str, ...] = (
     "fire_team_factions",
     "winnu_reclamation_pending",
     "maneuvering_jets_used",
+    "spatial_conduit_active",
+    "tekklar_legion_faction",
+)
+_LITE_3_TACTICAL_FIELDS: tuple[str, ...] = (
+    "spatial_conduit_active",
+    "tekklar_legion_faction",
 )
 _LITE_1_COMBAT_FIELDS: tuple[str, ...] = (
     "ambush_done",
+    "assault_cannon_done",
     "mentak_fourth_moon_active",
+    "exotrireme_checked_round",
+    "destroyed_ship_types",
+    "attacker_war_funding",
+    "defender_war_funding",
+)
+_LITE_3_COMBAT_FIELDS: tuple[str, ...] = (
+    "assault_cannon_done",
+    "exotrireme_checked_round",
+    "destroyed_ship_types",
+    "attacker_war_funding",
+    "defender_war_funding",
+)
+
+
+_LITE_3_PLAYER_FIELDS: tuple[str, ...] = (
+    "exhausted_technologies",
+    "respawning_infantry",
+    "play_area_promissory_notes",
+    "actions_taken_this_turn",
 )
 
 
@@ -357,6 +396,8 @@ class AuthoritativeState(BaseModel):
     # Sub-state queues for clean FSM progression
     strategy_pick_queue: list[FactionId] = Field(default_factory=list)
     strategy_disgraced_card: dict[FactionId, StrategyCardId] = Field(default_factory=dict)
+    qdn_checked: bool = False
+    turn_start_checked: bool = False
     secondary_queue: list[dict[str, Any]] = Field(default_factory=list)
     status_score_queue: list[FactionId] = Field(default_factory=list)
     status_redistribute_queue: list[FactionId] = Field(default_factory=list)
@@ -391,22 +432,35 @@ class AuthoritativeState(BaseModel):
     def compute_state_hash(self) -> str:
         """Compute deterministic SHA-256 hash of canonical JSON state.
 
-        Excludes ``ruleset`` when set to the default ``"lite-1"`` so existing TI4-Lite v1 logs
-        remain bit-for-bit hash-compatible under ``verify-replay --resimulate``.
+        Excludes ``ruleset`` and newer-ruleset fields when running ``lite-1`` or ``lite-2`` so
+        existing logs remain bit-for-bit hash-compatible under ``verify-replay --resimulate``.
         """
-        exclude: dict[str, Any] | None = (
-            {
+        exclude: dict[str, Any] | None
+        if self.ruleset == "lite-1":
+            exclude = {
                 "ruleset": True,
                 "agenda_rider_cards": True,
                 "agenda_public_execution_blocked": True,
+                "qdn_checked": True,
+                "turn_start_checked": True,
+                "players": {"__all__": dict.fromkeys(_LITE_3_PLAYER_FIELDS, True)},
                 "tactical": {
                     **dict.fromkeys(_LITE_1_TACTICAL_FIELDS, True),
                     "combat": dict.fromkeys(_LITE_1_COMBAT_FIELDS, True),
                 },
             }
-            if self.ruleset == "lite-1"
-            else None
-        )
+        elif self.ruleset == "lite-2":
+            exclude = {
+                "qdn_checked": True,
+                "turn_start_checked": True,
+                "players": {"__all__": dict.fromkeys(_LITE_3_PLAYER_FIELDS, True)},
+                "tactical": {
+                    **dict.fromkeys(_LITE_3_TACTICAL_FIELDS, True),
+                    "combat": dict.fromkeys(_LITE_3_COMBAT_FIELDS, True),
+                },
+            }
+        else:
+            exclude = None
         raw = json.dumps(
             self.model_dump(mode="json", exclude=exclude),
             sort_keys=True,

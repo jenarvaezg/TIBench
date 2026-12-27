@@ -15,7 +15,42 @@ from tibench.rules.types import (
     PlanetTrait,
     UnitType,
 )
-from tibench.rules.units import get_unit_spec
+from tibench.rules.units import UnitSpec, get_unit_spec
+
+
+def _publicize_weapon_schematics_active(state: AuthoritativeState) -> bool:
+    return any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws)
+
+
+def _unit_spec(
+    state: AuthoritativeState,
+    unit_type: UnitType,
+    faction: FactionId,
+    techs: set[str] | frozenset[str],
+) -> UnitSpec:
+    return get_unit_spec(
+        unit_type,
+        faction,
+        techs,
+        ruleset=state.ruleset,
+        publicize_weapon_schematics=_publicize_weapon_schematics_active(state),
+    )
+
+
+def attacker_ignores_planetary_shield(
+    state: AuthoritativeState,
+    attacker: FactionId,
+    system_id: str,
+) -> bool:
+    """Return True if attacker has a unit in `system_id` that removes Planetary Shield (e.g. War Sun)."""
+    fleet = state.systems[system_id].space_units.get(attacker)
+    if fleet is None:
+        return False
+    techs = set(state.players[attacker].technologies)
+    for utype, cnt in fleet.units.items():
+        if cnt > 0 and _unit_spec(state, utype, attacker, techs).ignores_planetary_shield:
+            return True
+    return False
 
 
 def combat_roll_modifier(
@@ -71,7 +106,7 @@ def roll_mentak_ambush(
     rolls: list[dict[str, Any]] = []
     hits = 0
     for utype in chosen:
-        spec = get_unit_spec(utype, FactionId.MENTAK, techs)
+        spec = _unit_spec(state, utype, FactionId.MENTAK, techs)
         assert spec.combat is not None
         r = rng.randint(1, 10)
         hit = r >= spec.combat
@@ -91,6 +126,9 @@ def roll_space_combat_side(
     barony_reroll: bool = False,
     hacan_flagship_bonus: int = 0,
     opponent: FactionId | None = None,
+    *,
+    war_funding_self: bool = False,
+    war_funding_opponent: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Roll combat dice for all ships of `faction` in `system_id`.
 
@@ -128,7 +166,7 @@ def roll_space_combat_side(
         count = fleet.count(utype)
         if count <= 0:
             continue
-        spec = get_unit_spec(utype, faction, techs)
+        spec = _unit_spec(state, utype, faction, techs)
         if spec.combat is None:
             continue
         # Sardakk Flagship C'Morran N'orr gives +1 to OTHER ships in space combat (not itself)
@@ -142,7 +180,12 @@ def roll_space_combat_side(
             r = rng.randint(1, 10)
             hit = (r + unit_mod) >= spec.combat
             rerolled = False
-            if not hit and barony_reroll:
+            if not hit and (barony_reroll or war_funding_self):
+                r = rng.randint(1, 10)
+                hit = (r + unit_mod) >= spec.combat
+                rerolled = True
+            elif hit and war_funding_opponent:
+                # Opponent played War Funding -> rerolls all of this side's dice (when it hurts them, i.e. hits)
                 r = rng.randint(1, 10)
                 hit = (r + unit_mod) >= spec.combat
                 rerolled = True
@@ -188,7 +231,7 @@ def roll_afb_side(
     for utype, count in sorted(fleet.units.items(), key=lambda kv: kv[0].value):
         if count <= 0:
             continue
-        spec = get_unit_spec(utype, faction, techs)
+        spec = _unit_spec(state, utype, faction, techs)
         if spec.afb_value is None or spec.afb_dice <= 0:
             continue
         for _ in range(count * spec.afb_dice):
@@ -226,7 +269,7 @@ def roll_space_cannon_against(
         # PDS on planets
         for p in sys.planets:
             if p.owner == shooter and p.unit_count(UnitType.PDS) > 0:
-                spec = get_unit_spec(UnitType.PDS, shooter, shooter_techs)
+                spec = _unit_spec(state, UnitType.PDS, shooter, shooter_techs)
                 if spec.space_cannon_value is not None and (in_target or spec.space_cannon_range >= 1):
                     dice_specs.append(
                         (UnitType.PDS, spec.space_cannon_value, p.unit_count(UnitType.PDS) * spec.space_cannon_dice)
@@ -234,7 +277,7 @@ def roll_space_cannon_against(
         # Xxcha Flagship Space Cannon
         fleet = sys.space_units.get(shooter)
         if fleet and fleet.count(UnitType.FLAGSHIP) > 0:
-            spec = get_unit_spec(UnitType.FLAGSHIP, shooter, shooter_techs)
+            spec = _unit_spec(state, UnitType.FLAGSHIP, shooter, shooter_techs)
             if spec.space_cannon_value is not None and (in_target or spec.space_cannon_range >= 1):
                 dice_specs.append(
                     (UnitType.FLAGSHIP, spec.space_cannon_value, fleet.count(UnitType.FLAGSHIP) * spec.space_cannon_dice)
@@ -280,7 +323,7 @@ def roll_space_cannon_defense(
 
     def_techs = set(state.players[defender].technologies)
     att_techs = set(state.players[attacker].technologies)
-    spec = get_unit_spec(UnitType.PDS, defender, def_techs)
+    spec = _unit_spec(state, UnitType.PDS, defender, def_techs)
     if spec.space_cannon_value is None or spec.space_cannon_dice <= 0:
         return [], 0
 
@@ -325,8 +368,9 @@ def roll_bombardment(
         law.agenda_id == "conventions_of_war" for law in state.active_laws
     ):
         return [], 0
-    # Planetary Shield (PDS) blocks Bombardment in v1 (unless disabled by Disable action card)
-    if not ignore_planetary_shield and planet.unit_count(UnitType.PDS) > 0:
+    # Planetary Shield (PDS) blocks Bombardment unless disabled by Disable or removed by War Sun
+    ps_ignored = ignore_planetary_shield or attacker_ignores_planetary_shield(state, attacker, system_id)
+    if not ps_ignored and planet.unit_count(UnitType.PDS) > 0:
         return [], 0
 
     fleet = sys.space_units.get(attacker)
@@ -338,7 +382,7 @@ def roll_bombardment(
     for utype, count in sorted(pool.items(), key=lambda kv: kv[0].value):
         if count <= 0:
             continue
-        spec = get_unit_spec(utype, attacker, techs)
+        spec = _unit_spec(state, utype, attacker, techs)
         if spec.bombardment_value is not None and spec.bombardment_dice > 0:
             dice_specs.append((utype, spec.bombardment_value, count * spec.bombardment_dice))
 
@@ -373,14 +417,15 @@ def roll_ground_combat_side(
     morale_boost: bool = False,
     *,
     reroll_misses: bool = False,
+    extra_mod: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Roll ground combat dice for `infantry_count` Infantry."""
     if infantry_count <= 0:
         return [], 0
     techs = set(state.players[faction].technologies)
-    spec = get_unit_spec(UnitType.INFANTRY, faction, techs)
+    spec = _unit_spec(state, UnitType.INFANTRY, faction, techs)
     assert spec.combat is not None
-    mod = combat_roll_modifier(state, faction, system_id, is_defender, morale_boost, is_space=False)
+    mod = combat_roll_modifier(state, faction, system_id, is_defender, morale_boost, is_space=False) + extra_mod
 
     rolls: list[dict[str, Any]] = []
     hits = 0
@@ -408,6 +453,8 @@ def fleet_total_hp(
     non_fighter_only: bool = False,
     *,
     sustain_blocked: bool = False,
+    ruleset: str = "lite-1",
+    publicize_weapon_schematics: bool = False,
 ) -> int:
     """Compute total absorbable hits (ships + undamaged sustain damage capacity).
 
@@ -416,17 +463,24 @@ def fleet_total_hp(
     is still the entire fleet's HP when called with `non_fighter_only=False` or when computing
     spillover. Pass `non_fighter_only=True` ONLY when specifically querying non-fighter HP.
     """
+    sustain_val = 2 if "non_euclidean_shielding" in techs else 1
     total = 0
     for utype, count in fleet.units.items():
         if utype not in SHIP_TYPES or count <= 0:
             continue
         if non_fighter_only and utype not in NON_FIGHTER_SHIPS:
             continue
-        spec = get_unit_spec(utype, faction, techs)
+        spec = get_unit_spec(
+            utype,
+            faction,
+            techs,
+            ruleset=ruleset,
+            publicize_weapon_schematics=publicize_weapon_schematics,
+        )
         total += count
         if spec.sustain_damage and not sustain_blocked:
             undamaged = max(0, count - fleet.damaged.get(utype, 0))
-            total += undamaged
+            total += undamaged * sustain_val
     return total
 
 
@@ -438,15 +492,33 @@ def is_hit_assignment_trivial(
     non_fighter_only: bool = False,
     *,
     sustain_blocked: bool = False,
+    ruleset: str = "lite-1",
+    publicize_weapon_schematics: bool = False,
 ) -> bool:
     """Return True if assigning `hits` has no meaningful strategic choice."""
     if hits <= 0:
         return True
-    all_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=False, sustain_blocked=sustain_blocked)
+    all_hp = fleet_total_hp(
+        fleet,
+        faction,
+        techs,
+        non_fighter_only=False,
+        sustain_blocked=sustain_blocked,
+        ruleset=ruleset,
+        publicize_weapon_schematics=publicize_weapon_schematics,
+    )
     if all_hp <= 0 or hits >= all_hp:
         return True
     if non_fighter_only:
-        nf_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=True, sustain_blocked=sustain_blocked)
+        nf_hp = fleet_total_hp(
+            fleet,
+            faction,
+            techs,
+            non_fighter_only=True,
+            sustain_blocked=sustain_blocked,
+            ruleset=ruleset,
+            publicize_weapon_schematics=publicize_weapon_schematics,
+        )
         # If hits >= non-fighter HP, every non-fighter is destroyed and remaining hits spill strictly to fighters (trivial!)
         if hits >= nf_hp:
             return True
@@ -457,7 +529,13 @@ def is_hit_assignment_trivial(
     if not eligible_types:
         return True
     if len(eligible_types) == 1:
-        spec = get_unit_spec(eligible_types[0], faction, techs)
+        spec = get_unit_spec(
+            eligible_types[0],
+            faction,
+            techs,
+            ruleset=ruleset,
+            publicize_weapon_schematics=publicize_weapon_schematics,
+        )
         # Even with 1 sustain type, sustaining before destroying is strictly dominant
         if sustain_blocked or not spec.sustain_damage or hits <= max(0, fleet.count(eligible_types[0]) - fleet.damaged.get(eligible_types[0], 0)):
             return True
@@ -472,6 +550,7 @@ DESTROY_PRIORITY: tuple[UnitType, ...] = (
     UnitType.CARRIER,
     UnitType.DREADNOUGHT,
     UnitType.FLAGSHIP,
+    UnitType.WAR_SUN,
 )
 
 
@@ -483,6 +562,8 @@ def auto_assign_hits(
     non_fighter_only: bool = False,
     *,
     sustain_blocked: bool = False,
+    ruleset: str = "lite-1",
+    publicize_weapon_schematics: bool = False,
 ) -> list[HitAssignment]:
     """Deterministically generate optimal standard hit assignments (sustain first, then cheapest ship).
 
@@ -495,21 +576,29 @@ def auto_assign_hits(
     sim_damaged = dict(fleet.damaged)
 
     # 1. Sustain damage first on undamaged sustain-capable ships (unless blocked by Mentak Fourth Moon)
+    sustain_val = 2 if "non_euclidean_shielding" in techs else 1
     if not sustain_blocked:
-        for utype in (UnitType.DREADNOUGHT, UnitType.FLAGSHIP):
+        for utype in (UnitType.CARRIER, UnitType.DREADNOUGHT, UnitType.FLAGSHIP, UnitType.WAR_SUN):
             if remaining <= 0:
                 break
             if non_fighter_only and utype not in NON_FIGHTER_SHIPS:
                 continue
-            spec = get_unit_spec(utype, faction, techs)
+            spec = get_unit_spec(
+                utype,
+                faction,
+                techs,
+                ruleset=ruleset,
+                publicize_weapon_schematics=publicize_weapon_schematics,
+            )
             if not spec.sustain_damage:
                 continue
             avail = max(0, sim_units.get(utype, 0) - sim_damaged.get(utype, 0))
-            take = min(avail, remaining)
+            needed_sustains = (remaining + sustain_val - 1) // sustain_val
+            take = min(avail, needed_sustains)
             if take > 0:
                 assignments.append(HitAssignment(unit_type=utype, action="sustain", count=take))
                 sim_damaged[utype] = sim_damaged.get(utype, 0) + take
-                remaining -= take
+                remaining = max(0, remaining - take * sustain_val)
 
     # 2. Destroy cheapest eligible ships (non-fighters first if Graviton Laser System)
     destroy_order = (
@@ -539,26 +628,56 @@ def validate_hit_assignments(
     non_fighter_only: bool = False,
     *,
     sustain_blocked: bool = False,
+    ruleset: str = "lite-1",
+    publicize_weapon_schematics: bool = False,
 ) -> tuple[bool, str]:
     """Validate that `assignments` legally absorb min(hits, fleet_total_hp) hits.
 
     With Graviton Laser System (`non_fighter_only=True`), hits MUST be assigned to non-fighter
     ships until all non-fighter HP is exhausted; any excess hits spill over to Fighters.
     """
-    all_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=False, sustain_blocked=sustain_blocked)
-    nf_hp = fleet_total_hp(fleet, faction, techs, non_fighter_only=True, sustain_blocked=sustain_blocked) if non_fighter_only else 0
+    all_hp = fleet_total_hp(
+        fleet,
+        faction,
+        techs,
+        non_fighter_only=False,
+        sustain_blocked=sustain_blocked,
+        ruleset=ruleset,
+        publicize_weapon_schematics=publicize_weapon_schematics,
+    )
+    nf_hp = (
+        fleet_total_hp(
+            fleet,
+            faction,
+            techs,
+            non_fighter_only=True,
+            sustain_blocked=sustain_blocked,
+            ruleset=ruleset,
+            publicize_weapon_schematics=publicize_weapon_schematics,
+        )
+        if non_fighter_only
+        else 0
+    )
     required = min(hits, all_hp)
     required_nf = min(hits, nf_hp) if non_fighter_only else 0
 
     sim_units = {u: c for u, c in fleet.units.items() if u in SHIP_TYPES and c > 0}
     sim_damaged = dict(fleet.damaged)
+    sustain_val = 2 if "non_euclidean_shielding" in techs else 1
 
     absorbed = 0
     absorbed_nf = 0
+    sustain_used = 0
     for a in assignments:
         if a.unit_type not in SHIP_TYPES:
             return False, f"Cannot assign space combat hit to non-ship '{a.unit_type.value}'."
-        spec = get_unit_spec(a.unit_type, faction, techs)
+        spec = get_unit_spec(
+            a.unit_type,
+            faction,
+            techs,
+            ruleset=ruleset,
+            publicize_weapon_schematics=publicize_weapon_schematics,
+        )
         if a.action == "sustain":
             if sustain_blocked:
                 return False, "Opponent's Mentak Flagship (Fourth Moon) prevents using Sustain Damage in this system."
@@ -568,9 +687,10 @@ def validate_hit_assignments(
             if a.count > undamaged:
                 return False, f"Only {undamaged} undamaged {a.unit_type.value}(s) available to sustain."
             sim_damaged[a.unit_type] = sim_damaged.get(a.unit_type, 0) + a.count
-            absorbed += a.count
+            sustain_used += a.count
+            absorbed += a.count * sustain_val
             if a.unit_type in NON_FIGHTER_SHIPS:
-                absorbed_nf += a.count
+                absorbed_nf += a.count * sustain_val
         else:
             avail = sim_units.get(a.unit_type, 0)
             if a.count > avail:
@@ -589,7 +709,9 @@ def validate_hit_assignments(
             False,
             f"Graviton Laser System requires assigning at least {required_nf} hit(s) to non-fighter ships first (assigned {absorbed_nf}).",
         )
-    if absorbed != required:
+    # With Non-Euclidean Shielding (sustain_val == 2), an odd remaining hit count can be over-absorbed by 1 via a single sustain.
+    max_allowed = required + (1 if (sustain_val == 2 and sustain_used > 0 and required < all_hp) else 0)
+    if absorbed < required or absorbed > max_allowed:
         return False, f"Must assign exactly {required} hit(s), assigned {absorbed}."
     return True, ""
 
@@ -625,19 +747,27 @@ def get_valid_retreat_systems(
 
 
 def allocate_bombardment(
-    state: AuthoritativeState, attacker: FactionId, system_id: str, planet_ids: list[str]
+    state: AuthoritativeState,
+    attacker: FactionId,
+    system_id: str,
+    planet_ids: list[str],
+    *,
+    ignore_planetary_shield: bool = False,
 ) -> dict[str, dict[UnitType, int]]:
     """LRR 15.1: each bombarding unit fires at ONE planet. Deterministic allocation (TI4-Lite has no
     interactive bombardment step): bombardment-capable units, best bombardment value first, are dealt
     round-robin over the bombardable planets (enemy infantry, no Planetary Shield) in landing order."""
     sys = state.systems[system_id]
     fleet = sys.space_units.get(attacker)
+    ps_ignored = ignore_planetary_shield or attacker_ignores_planetary_shield(state, attacker, system_id)
     targets = []
     for pid in planet_ids:
         p = sys.get_planet(pid)
         if p is None or p.owner in (None, attacker) or p.unit_count(UnitType.INFANTRY) <= 0:
             continue
-        if p.unit_count(UnitType.PDS) > 0 or pid in targets:
+        if not ps_ignored and p.unit_count(UnitType.PDS) > 0:
+            continue
+        if pid in targets:
             continue
         targets.append(pid)
     alloc: dict[str, dict[UnitType, int]] = {pid: {} for pid in targets}
@@ -646,7 +776,7 @@ def allocate_bombardment(
     techs = set(state.players[attacker].technologies)
     units: list[tuple[int, str, UnitType]] = []
     for utype, cnt in fleet.units.items():
-        spec = get_unit_spec(utype, attacker, techs)
+        spec = _unit_spec(state, utype, attacker, techs)
         if cnt > 0 and spec.bombardment_value is not None and spec.bombardment_dice > 0:
             units.extend((spec.bombardment_value, utype.value, utype) for _ in range(cnt))
     units.sort(key=lambda x: (x[0], x[1]))

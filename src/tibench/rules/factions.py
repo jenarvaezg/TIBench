@@ -244,6 +244,28 @@ FACTIONS: dict[FactionId, FactionDef] = {
             "Pillage: After 1 of your neighbors gains trade goods or resolves a transaction and has 3 or more trade goods, take 1 of their trade goods or commodities.",
         ),
     ),
+    FactionId.MUAAT: FactionDef(
+        faction_id=FactionId.MUAAT,
+        name="The Embers of Muaat",
+        short_name="Muaat",
+        color_hex="#be123c",
+        commodities=4,
+        home_system_id="home_muaat",
+        home_planets=(PlanetDef("muaat", "Muaat", resources=4, influence=1),),
+        starting_techs=("plasma_scoring",),
+        starting_space_units={
+            UnitType.WAR_SUN: 1,
+            UnitType.FIGHTER: 2,
+        },
+        starting_ground_units={
+            "muaat": {UnitType.INFANTRY: 4, UnitType.SPACE_DOCK: 1},
+        },
+        flagship_name="The Inferno",
+        abilities=(
+            "Star Forge: Component action, spend 1 strategy token to place 2 fighters or 1 destroyer from reinforcements in a system containing 1 or more of your war suns.",
+            "Gashlai Physiology: Your ships can move through supernovas.",
+        ),
+    ),
 }
 
 FACTION_ORDER_6P: tuple[FactionId, ...] = (

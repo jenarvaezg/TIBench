@@ -42,7 +42,8 @@ from tibench.engine.objectives import (
     select_planets_for_spend,
 )
 from tibench.harness.options import ClosedOption, peace_accords_candidates
-from tibench.rules.techs import TECHNOLOGIES, can_research_tech
+from tibench.rules.rulesets import get_ruleset
+from tibench.rules.techs import can_research_tech
 from tibench.rules.types import FactionId, StrategyCardId
 
 # ---------------------------------------------------------------------------
@@ -390,10 +391,22 @@ def get_game_tool_specs(*, include_notes: bool = False) -> list[ToolSpec]:
 def _eligible_techs(state: AuthoritativeState, pid: FactionId) -> list[str]:
     owned = set(state.players[pid].technologies)
     specs = available_tech_specialties(state, pid)
+    rs = get_ruleset(state.ruleset, require_implemented=False)
+    ignore_ws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws) and any(
+        "war_sun" in p.technologies or "prototype_war_sun_ii" in p.technologies for p in state.players.values()
+    )
     return [
         tid
-        for tid in TECHNOLOGIES
-        if can_research_tech(tid, owned, specs, ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR))
+        for tid in rs.technologies
+        if can_research_tech(
+            tid,
+            owned,
+            specs,
+            ignore_one_non_upgrade_prereq=(pid == FactionId.JOL_NAR),
+            faction=pid,
+            ruleset=state.ruleset,
+            ignore_war_sun_prereqs=ignore_ws,
+        )
     ]
 
 
@@ -467,7 +480,8 @@ def _validate_strategy_args(
         if args.target and args.target not in elig:
             return _arg_error(f"Tech '{args.target}' is not researchable now.", f"Eligible: {_short_list(elig)}")
         if args.extra:
-            if args.extra not in TECHNOLOGIES or args.extra == args.target:
+            rs_techs = get_ruleset(state.ruleset, require_implemented=False).technologies
+            if args.extra not in rs_techs or args.extra == args.target:
                 return _arg_error(
                     f"Second tech '{args.extra}' is invalid.",
                     f"Omit `extra` or pick another tech_id from: {_short_list(elig)}",
@@ -576,9 +590,9 @@ def _translate_component_params(args: PlayComponentArgs) -> dict[str, Any]:
     cid = args.component_id
     params: dict[str, Any] = {}
     if args.target:
-        if cid == "orbital_drop":
+        if cid in ("orbital_drop", "x89_bacterial_weapon"):
             params["planet_id"] = args.target
-        elif cid in ("unexpected_action", "uprising", "signal_jamming", "lucky_shot"):
+        elif cid in ("unexpected_action", "uprising", "signal_jamming", "lucky_shot", "star_forge"):
             params["system_id"] = args.target
         elif cid == "focused_research":
             params["tech_id"] = args.target
@@ -589,7 +603,10 @@ def _translate_component_params(args: PlayComponentArgs) -> dict[str, Any]:
     if args.target_faction is not None:
         params["target_faction"] = args.target_faction.value
     if args.unit_type is not None:
-        params["unit_type"] = args.unit_type
+        if cid == "star_forge":
+            params["choice"] = args.unit_type
+        else:
+            params["unit_type"] = args.unit_type
     return params
 
 
@@ -619,15 +636,22 @@ def _validate_component_args(
                 f"Invalid lucky_shot unit_type '{args.unit_type}'.",
                 "Choose 'dreadnought', 'cruiser', or 'destroyer'.",
             )
+    elif cid == "production_biomes":
+        others = sorted(f.value for f in state.players if f != pid)
+        if args.target_faction is not None and args.target_faction.value not in others:
+            return _arg_error("production_biomes `target_faction` must be another player.", f"Choose from {others}")
+    elif cid == "star_forge":
+        if args.unit_type is not None and args.unit_type not in ("fighters", "destroyer"):
+            return _arg_error("star_forge `unit_type` must be 'fighters' or 'destroyer'.", "Choose 'fighters' or 'destroyer'.")
     elif args.target_faction is not None:
         return _arg_error(
-            "`target_faction` is only used by signal_jamming and lucky_shot.",
-            "Omit `target_faction` unless component_id is 'signal_jamming' or 'lucky_shot'.",
+            "`target_faction` is only used by signal_jamming, lucky_shot, and production_biomes.",
+            "Omit `target_faction` unless component_id is 'signal_jamming', 'lucky_shot', or 'production_biomes'.",
         )
-    if cid != "lucky_shot" and args.unit_type is not None:
+    if cid not in ("lucky_shot", "star_forge") and args.unit_type is not None:
         return _arg_error(
-            "`unit_type` is only used by lucky_shot.",
-            "Omit `unit_type` unless component_id='lucky_shot'.",
+            "`unit_type` is only used by lucky_shot and star_forge.",
+            "Omit `unit_type` unless component_id is 'lucky_shot' or 'star_forge'.",
         )
     if cid == "repeal_law" and args.target:
         active_ids = [law.agenda_id for law in state.active_laws]

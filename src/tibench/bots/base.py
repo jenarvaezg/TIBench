@@ -65,7 +65,10 @@ def safe_fallback_action(state: AuthoritativeState, decision: PendingDecision) -
         sb = bool(decision.context.get("sustain_blocked", False))
         if fl is None:
             return CombatDecisionAction(assign_hits=[])
-        assign = auto_assign_hits(fl, pid, set(pl.technologies), hits, nf_only, sustain_blocked=sb)
+        pws = any(law.agenda_id == "publicize_weapon_schematics" for law in state.active_laws)
+        assign = auto_assign_hits(
+            fl, pid, set(pl.technologies), hits, nf_only, sustain_blocked=sb, ruleset=state.ruleset, publicize_weapon_schematics=pws
+        )
         return CombatDecisionAction(assign_hits=assign)
 
     if kind == "combat_retreat":

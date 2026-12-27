@@ -26,9 +26,23 @@ class UnitSpec:
     space_cannon_range: int = 0
     planetary_shield: bool = False
     direct_hit_immune: bool = False
+    ignores_planetary_shield: bool = False
 
 
 BASE_UNIT_SPECS: dict[UnitType, UnitSpec] = {
+    UnitType.WAR_SUN: UnitSpec(
+        unit_type=UnitType.WAR_SUN,
+        cost=12.0,
+        combat=3,
+        combat_dice=3,
+        move=2,
+        capacity=6,
+        plastic_limit=2,
+        sustain_damage=True,
+        bombardment_value=3,
+        bombardment_dice=3,
+        ignores_planetary_shield=True,
+    ),
     UnitType.FLAGSHIP: UnitSpec(
         unit_type=UnitType.FLAGSHIP,
         cost=8.0,
@@ -208,43 +222,170 @@ FACTION_FLAGSHIP_SPECS: dict[FactionId, UnitSpec] = {
         plastic_limit=1,
         sustain_damage=True,
     ),
+    FactionId.MUAAT: UnitSpec(
+        unit_type=UnitType.FLAGSHIP,
+        cost=8.0,
+        combat=5,
+        combat_dice=2,
+        move=1,
+        capacity=3,
+        plastic_limit=1,
+        sustain_damage=True,
+    ),
 }
+
+
+def can_produce_war_sun(
+    faction: FactionId,
+    technologies: set[str] | frozenset[str],
+    ruleset: str = "lite-1",
+) -> bool:
+    """Return True if `faction` may currently produce War Suns under `ruleset`."""
+    if ruleset in ("lite-1", "lite-2"):
+        return False
+    if faction == FactionId.MUAAT:
+        return True
+    return "war_sun" in technologies or "prototype_war_sun_ii" in technologies
+
+
+def space_dock_production_bonus(technologies: set[str] | frozenset[str]) -> int:
+    """Return the Space Dock PRODUCTION bonus over planet resources (+2 base, +4 with Space Dock II)."""
+    return 4 if "space_dock_ii" in technologies else 2
 
 
 def get_unit_spec(
     unit_type: UnitType,
     faction: FactionId,
     technologies: set[str] | frozenset[str],
+    *,
+    ruleset: str = "lite-1",
+    publicize_weapon_schematics: bool = False,
 ) -> UnitSpec:
-    """Return effective UnitSpec taking faction flagship and v1 unit upgrades into account."""
+    """Return effective UnitSpec taking faction flagship, faction base units (lite-3+), and upgrades into account."""
+    faction_base_units = ruleset not in ("lite-1", "lite-2")
+
     if unit_type == UnitType.FLAGSHIP:
         return FACTION_FLAGSHIP_SPECS[faction]
 
-    if unit_type == UnitType.CARRIER and "carrier_ii" in technologies:
+    if unit_type == UnitType.WAR_SUN:
+        sustain = not publicize_weapon_schematics
+        if "prototype_war_sun_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.WAR_SUN,
+                cost=10.0,
+                combat=3,
+                combat_dice=3,
+                move=3,
+                capacity=6,
+                plastic_limit=2,
+                sustain_damage=sustain,
+                bombardment_value=3,
+                bombardment_dice=3,
+                ignores_planetary_shield=True,
+            )
+        if faction == FactionId.MUAAT and faction_base_units and "war_sun" not in technologies:
+            return UnitSpec(
+                unit_type=UnitType.WAR_SUN,
+                cost=12.0,
+                combat=3,
+                combat_dice=3,
+                move=1,
+                capacity=6,
+                plastic_limit=2,
+                sustain_damage=sustain,
+                bombardment_value=3,
+                bombardment_dice=3,
+                ignores_planetary_shield=True,
+            )
         return UnitSpec(
-            unit_type=UnitType.CARRIER,
-            cost=3.0,
-            combat=9,
-            combat_dice=1,
+            unit_type=UnitType.WAR_SUN,
+            cost=12.0,
+            combat=3,
+            combat_dice=3,
             move=2,
             capacity=6,
-            plastic_limit=4,
+            plastic_limit=2,
+            sustain_damage=sustain,
+            bombardment_value=3,
+            bombardment_dice=3,
+            ignores_planetary_shield=True,
         )
 
-    if unit_type == UnitType.DREADNOUGHT and "dreadnought_ii" in technologies:
-        return UnitSpec(
-            unit_type=UnitType.DREADNOUGHT,
-            cost=4.0,
-            combat=5,
-            combat_dice=1,
-            move=2,
-            capacity=1,
-            plastic_limit=5,
-            sustain_damage=True,
-            bombardment_value=5,
-            bombardment_dice=1,
-            direct_hit_immune=True,
-        )
+    if unit_type == UnitType.CARRIER:
+        if "advanced_carrier_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.CARRIER,
+                cost=3.0,
+                combat=9,
+                combat_dice=1,
+                move=2,
+                capacity=8,
+                plastic_limit=4,
+                sustain_damage=True,
+            )
+        if "carrier_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.CARRIER,
+                cost=3.0,
+                combat=9,
+                combat_dice=1,
+                move=2,
+                capacity=6,
+                plastic_limit=4,
+            )
+        if faction == FactionId.SOL and faction_base_units:
+            return UnitSpec(
+                unit_type=UnitType.CARRIER,
+                cost=3.0,
+                combat=9,
+                combat_dice=1,
+                move=1,
+                capacity=6,
+                plastic_limit=4,
+            )
+
+    if unit_type == UnitType.DREADNOUGHT:
+        if "exotrireme_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.DREADNOUGHT,
+                cost=4.0,
+                combat=5,
+                combat_dice=1,
+                move=2,
+                capacity=1,
+                plastic_limit=5,
+                sustain_damage=True,
+                bombardment_value=4,
+                bombardment_dice=2,
+                direct_hit_immune=True,
+            )
+        if "dreadnought_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.DREADNOUGHT,
+                cost=4.0,
+                combat=5,
+                combat_dice=1,
+                move=2,
+                capacity=1,
+                plastic_limit=5,
+                sustain_damage=True,
+                bombardment_value=5,
+                bombardment_dice=1,
+                direct_hit_immune=True,
+            )
+        if faction == FactionId.SARDAKK and faction_base_units:
+            return UnitSpec(
+                unit_type=UnitType.DREADNOUGHT,
+                cost=4.0,
+                combat=5,
+                combat_dice=1,
+                move=1,
+                capacity=1,
+                plastic_limit=5,
+                sustain_damage=True,
+                bombardment_value=4,
+                bombardment_dice=2,
+            )
 
     if unit_type == UnitType.CRUISER and "cruiser_ii" in technologies:
         return UnitSpec(
@@ -256,6 +397,62 @@ def get_unit_spec(
             capacity=1,
             plastic_limit=8,
         )
+
+    if unit_type == UnitType.DESTROYER and "destroyer_ii" in technologies:
+        return UnitSpec(
+            unit_type=UnitType.DESTROYER,
+            cost=1.0,
+            combat=8,
+            combat_dice=1,
+            move=2,
+            capacity=0,
+            plastic_limit=8,
+            afb_value=6,
+            afb_dice=3,
+        )
+
+    if unit_type == UnitType.FIGHTER and "fighter_ii" in technologies:
+        return UnitSpec(
+            unit_type=UnitType.FIGHTER,
+            cost=0.5,
+            combat=8,
+            combat_dice=1,
+            move=2,
+            capacity=0,
+            plastic_limit=None,
+        )
+
+    if unit_type == UnitType.INFANTRY:
+        if "spec_ops_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.INFANTRY,
+                cost=0.5,
+                combat=6,
+                combat_dice=1,
+                move=0,
+                capacity=0,
+                plastic_limit=None,
+            )
+        if "infantry_ii" in technologies:
+            return UnitSpec(
+                unit_type=UnitType.INFANTRY,
+                cost=0.5,
+                combat=7,
+                combat_dice=1,
+                move=0,
+                capacity=0,
+                plastic_limit=None,
+            )
+        if faction == FactionId.SOL and faction_base_units:
+            return UnitSpec(
+                unit_type=UnitType.INFANTRY,
+                cost=0.5,
+                combat=7,
+                combat_dice=1,
+                move=0,
+                capacity=0,
+                plastic_limit=None,
+            )
 
     if unit_type == UnitType.PDS and "pds_ii" in technologies:
         return UnitSpec(
@@ -281,6 +478,7 @@ def production_cost(
     technologies: set[str],
     *,
     regulated_conscription: bool = False,
+    ruleset: str = "lite-1",
 ) -> int:
     """Compute integer resource cost of a production list (handles 2-for-1 fighters/infantry, or 1-for-1 under Regulated Conscription)."""
     import math
@@ -289,7 +487,7 @@ def production_cost(
     for unit_type, count in builds.items():
         if count <= 0:
             continue
-        spec = get_unit_spec(unit_type, faction, technologies)
+        spec = get_unit_spec(unit_type, faction, technologies, ruleset=ruleset)
         if spec.cost == 0.5:
             total += count if regulated_conscription else math.ceil(count / 2)
         else:

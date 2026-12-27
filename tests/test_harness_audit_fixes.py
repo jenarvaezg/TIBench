@@ -554,7 +554,7 @@ def test_action_turn_prompt_lists_every_activatable_system() -> None:
 
 def test_technology_secondary_offers_all_eligible_techs(monkeypatch: pytest.MonkeyPatch) -> None:
     import tibench.harness.options as options_mod
-    from tibench.rules.techs import TECHNOLOGIES
+    from tibench.rules.rulesets import get_ruleset
 
     eng = GameEngine.create("tech", seed=42, num_players=6, max_rounds=4)
     dec = _advance_to(
@@ -565,7 +565,8 @@ def test_technology_secondary_offers_all_eligible_techs(monkeypatch: pytest.Monk
     opts = build_closed_options(eng.state, dec)
     assert opts is not None
     research = [o for o in opts if o.action.accept and o.action.params.get("tech_id")]
-    assert len(research) == len(TECHNOLOGIES) > 10
+    expected_techs = get_ruleset(eng.state.ruleset).technologies
+    assert len(research) == len(expected_techs) > 10
 
 
 # ---------------------------------------------------------------------------
