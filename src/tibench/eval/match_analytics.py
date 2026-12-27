@@ -77,6 +77,7 @@ class PlayerStrategicProfile:
     action_cards_played: int = 0
     transactions_accepted: int = 0  # accepted deals this seat participated in (proposer or target)
     llm_calls: int = 0
+    auto_resolved: int = 0
     legal_actions: int = 0  # rule_compliance numerator (see tibench.harness.metrics.compliance_from_counts)
     illegal_attempts: int = 0
     fallbacks_used: int = 0
@@ -95,6 +96,10 @@ class PlayerStrategicProfile:
     output_tokens: int = 0
     cost_usd: float = 0.0
     total_latency_ms: float = 0.0
+    calls_by_decision: dict[str, int] = field(default_factory=dict)
+    input_tokens_by_decision: dict[str, int] = field(default_factory=dict)
+    output_tokens_by_decision: dict[str, int] = field(default_factory=dict)
+    cost_by_decision: dict[str, float] = field(default_factory=dict)
 
     @property
     def total_rejections(self) -> int:
@@ -130,13 +135,21 @@ class PlayerStrategicProfile:
         return self.legal_actions + self.illegal_attempts
 
     @property
+    def total_input_tokens(self) -> int:
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    @property
     def cache_hit_rate(self) -> float:
-        tot = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+        tot = self.total_input_tokens
         return self.cache_read_tokens / tot if tot > 0 else 0.0
 
     @property
     def cost_known(self) -> bool:
         return self.cost_unknown_calls == 0
+
+    @property
+    def duration_s(self) -> float:
+        return self.total_latency_ms / 1000.0
 
     @property
     def avg_latency_ms(self) -> float:
@@ -170,6 +183,7 @@ class PlayerStrategicProfile:
             "action_cards_played": self.action_cards_played,
             "transactions_accepted": self.transactions_accepted,
             "llm_calls": self.llm_calls,
+            "auto_resolved": self.auto_resolved,
             "legal_actions": self.legal_actions,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
@@ -185,10 +199,21 @@ class PlayerStrategicProfile:
             },
             "other_errors": dict(sorted(self.other_errors.items(), key=lambda kv: (-kv[1], kv[0]))),
             "rule_compliance": round(self.rule_compliance, 4) if self.rule_compliance is not None else None,
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "total_input_tokens": self.total_input_tokens,
+            "output_tokens": self.output_tokens,
             "cache_hit_rate": round(self.cache_hit_rate, 4),
             "cost_usd": round(self.cost_usd, 6),
             "cost_known": self.cost_known,
+            "total_latency_ms": round(self.total_latency_ms, 1),
+            "duration_s": round(self.duration_s, 2),
             "avg_latency_ms": round(self.avg_latency_ms, 1),
+            "calls_by_decision": dict(sorted(self.calls_by_decision.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "cost_by_decision": {
+                k: round(v, 6) for k, v in sorted(self.cost_by_decision.items(), key=lambda kv: (-kv[1], kv[0]))
+            },
         }
 
 
@@ -263,6 +288,81 @@ class MatchAnalyticsReport:
             counts.update(p.other_errors)
         return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
+    @property
+    def total_llm_calls(self) -> int:
+        return sum(p.llm_calls for p in self.per_player.values())
+
+    @property
+    def total_auto_resolved(self) -> int:
+        return sum(p.auto_resolved for p in self.per_player.values())
+
+    @property
+    def total_input_tokens(self) -> int:
+        return sum(p.total_input_tokens for p in self.per_player.values())
+
+    @property
+    def total_cache_read_tokens(self) -> int:
+        return sum(p.cache_read_tokens for p in self.per_player.values())
+
+    @property
+    def total_cache_write_tokens(self) -> int:
+        return sum(p.cache_write_tokens for p in self.per_player.values())
+
+    @property
+    def total_uncached_input_tokens(self) -> int:
+        return sum(p.input_tokens for p in self.per_player.values())
+
+    @property
+    def total_output_tokens(self) -> int:
+        return sum(p.output_tokens for p in self.per_player.values())
+
+    @property
+    def total_cost_usd(self) -> float:
+        return sum(p.cost_usd for p in self.per_player.values())
+
+    @property
+    def cost_known(self) -> bool:
+        return all(p.cost_known for p in self.per_player.values())
+
+    @property
+    def total_latency_ms(self) -> float:
+        return sum(p.total_latency_ms for p in self.per_player.values())
+
+    @property
+    def duration_s(self) -> float:
+        return self.total_latency_ms / 1000.0
+
+    @property
+    def overall_cache_hit_rate(self) -> float:
+        tot = self.total_input_tokens
+        return self.total_cache_read_tokens / tot if tot > 0 else 0.0
+
+    @property
+    def decision_cost_breakdown(self) -> dict[str, dict[str, Any]]:
+        calls: Counter[str] = Counter()
+        in_toks: Counter[str] = Counter()
+        out_toks: Counter[str] = Counter()
+        costs: dict[str, float] = {}
+        for p in self.per_player.values():
+            calls.update(p.calls_by_decision)
+            in_toks.update(p.input_tokens_by_decision)
+            out_toks.update(p.output_tokens_by_decision)
+            for dk, c in p.cost_by_decision.items():
+                costs[dk] = costs.get(dk, 0.0) + c
+        tot_calls = max(1, sum(calls.values()))
+        tot_cost = sum(costs.values())
+        return {
+            dk: {
+                "calls": cnt,
+                "pct_calls": round(cnt / tot_calls, 4),
+                "input_tokens": in_toks[dk],
+                "output_tokens": out_toks[dk],
+                "cost_usd": round(costs.get(dk, 0.0), 6),
+                "pct_cost": round(costs.get(dk, 0.0) / tot_cost, 4) if tot_cost > 0 else 0.0,
+            }
+            for dk, cnt in sorted(calls.items(), key=lambda kv: (-kv[1], kv[0]))
+        }
+
     def to_dict(self) -> dict[str, Any]:
         by_code = self.rejections_by_code
         fmt_codes = {k: v for k, v in by_code.items() if classify_rejection_error(k) == "format"}
@@ -290,6 +390,21 @@ class MatchAnalyticsReport:
                 "by_category": {"format": fmt_codes, "rules": rule_codes},
                 "by_decision": self.rejections_by_decision,
                 "other_errors": self.other_errors_by_code,
+            },
+            "cost_summary": {
+                "total_llm_calls": self.total_llm_calls,
+                "total_auto_resolved": self.total_auto_resolved,
+                "input_tokens": self.total_uncached_input_tokens,
+                "cache_read_tokens": self.total_cache_read_tokens,
+                "cache_write_tokens": self.total_cache_write_tokens,
+                "total_input_tokens": self.total_input_tokens,
+                "output_tokens": self.total_output_tokens,
+                "cache_hit_rate": round(self.overall_cache_hit_rate, 4),
+                "total_cost_usd": round(self.total_cost_usd, 6),
+                "cost_known": self.cost_known,
+                "total_latency_ms": round(self.total_latency_ms, 1),
+                "duration_s": round(self.duration_s, 2),
+                "by_decision": self.decision_cost_breakdown,
             },
             "vp_authority": self.vp_authority,
             "vp_consistent": self.vp_consistent,
@@ -392,6 +507,49 @@ class MatchAnalyticsReport:
                     )
         else:
             lines.append("_No rejected actions._")
+
+        # --- Cost, Tokens, Prompt Caching & Decision Breakdown (#15) ---
+        if self.total_llm_calls > 0:
+            lines += [
+                "",
+                "## Cost, Tokens & Prompt Caching",
+                "",
+                f"- **LLM Calls:** {self.total_llm_calls} (auto-resolved: {self.total_auto_resolved}) "
+                f"| **Total Input:** {self.total_input_tokens:,} (uncached: {self.total_uncached_input_tokens:,}, "
+                f"cache read: {self.total_cache_read_tokens:,}, cache write: {self.total_cache_write_tokens:,}) "
+                f"| **Output:** {self.total_output_tokens:,}",
+                f"- **Cache Hit Rate:** {self.overall_cache_hit_rate * 100:.1f}% "
+                f"| **Total Cost:** ${self.total_cost_usd:.4f}{'' if self.cost_known else ' (partial; unpriced calls)'} "
+                f"| **Sum Latency:** {self.duration_s:.1f}s ({self.duration_s / 60.0:.1f} min)",
+                "",
+                "| Faction | Agent | Calls | Auto | Uncached In | Cache Read | Cache Write | Output | Cache Hit% | Cost ($) | Latency (s) | Avg (ms) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+            for p in ordered:
+                if p.llm_calls == 0 and p.auto_resolved == 0:
+                    continue
+                c_str = f"${p.cost_usd:.4f}" + ("" if p.cost_known else "*")
+                lines.append(
+                    f"| `{p.faction}` | `{p.agent_label or '-'}` | {p.llm_calls} | {p.auto_resolved} "
+                    f"| {p.input_tokens:,} | {p.cache_read_tokens:,} | {p.cache_write_tokens:,} "
+                    f"| {p.output_tokens:,} | {p.cache_hit_rate * 100:.1f}% | {c_str} "
+                    f"| {p.duration_s:.1f} | {p.avg_latency_ms:.0f} |"
+                )
+            dec_brk = self.decision_cost_breakdown
+            if dec_brk:
+                lines += [
+                    "",
+                    "### Calls & Cost by Decision Kind",
+                    "",
+                    "| Decision Kind | Calls | % Calls | Input Tokens | Output Tokens | Cost ($) | % Cost |",
+                    "|---|---:|---:|---:|---:|---:|---:|",
+                ]
+                for dk, info in dec_brk.items():
+                    lines.append(
+                        f"| `{dk}` | {info['calls']} | {info['pct_calls'] * 100:.1f}% "
+                        f"| {info['input_tokens']:,} | {info['output_tokens']:,} "
+                        f"| ${info['cost_usd']:.4f} | {info['pct_cost'] * 100:.1f}% |"
+                    )
 
         lines.append("")
         return "\n".join(lines)
@@ -761,6 +919,9 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                 is_api_error = bool(rec.get("api_error")) or (
                     isinstance(verr, dict) and verr.get("error") == "API_ERROR"
                 )
+                if rec.get("auto_resolved"):
+                    prof.auto_resolved += 1
+                    continue
                 if rec.get("fallback_used"):
                     prof.fallbacks_used += 1
                 elif is_api_error:
@@ -768,6 +929,18 @@ def analyze_match(log_path: str | Path) -> MatchAnalyticsReport:
                     prof.api_errors += 1
                 else:
                     prof.llm_calls += 1
+                    dk_cost = str(rec.get("decision_kind") or "unknown")
+                    prof.calls_by_decision[dk_cost] = prof.calls_by_decision.get(dk_cost, 0) + 1
+                    call_in = (
+                        int(rec.get("input_tokens") or 0)
+                        + int(rec.get("cache_read_tokens") or 0)
+                        + int(rec.get("cache_write_tokens") or 0)
+                    )
+                    call_out = int(rec.get("output_tokens") or 0)
+                    prof.input_tokens_by_decision[dk_cost] = prof.input_tokens_by_decision.get(dk_cost, 0) + call_in
+                    prof.output_tokens_by_decision[dk_cost] = prof.output_tokens_by_decision.get(dk_cost, 0) + call_out
+                    if rec.get("cost_usd") is not None:
+                        prof.cost_by_decision[dk_cost] = prof.cost_by_decision.get(dk_cost, 0.0) + float(rec["cost_usd"])
                 # One rule_compliance definition shared with the harness (SPEC §2 inv. 2): truncations,
                 # refusals, read-only aux queries, infra errors and fallbacks are not samples.
                 verdict = trace_compliance(rec)
@@ -976,6 +1149,13 @@ def aggregate_match_analyses(reports: list[MatchAnalyticsReport]) -> dict[str, A
                     "rejections_by_code": Counter(),
                     "rejections_by_decision": {},
                     "other_errors": Counter(),
+                    "llm_calls": 0,
+                    "auto_resolved": 0,
+                    "input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "total_latency_ms": 0.0,
                     "cost_usd": 0.0,
                 },
             )
@@ -997,6 +1177,13 @@ def aggregate_match_analyses(reports: list[MatchAnalyticsReport]) -> dict[str, A
             slot["refusals"] += p.refusals
             slot["rejections_by_code"].update(p.rejections_by_code)
             slot["other_errors"].update(p.other_errors)
+            slot["llm_calls"] += p.llm_calls
+            slot["auto_resolved"] += p.auto_resolved
+            slot["input_tokens"] += p.input_tokens
+            slot["cache_read_tokens"] += p.cache_read_tokens
+            slot["cache_write_tokens"] += p.cache_write_tokens
+            slot["output_tokens"] += p.output_tokens
+            slot["total_latency_ms"] += p.total_latency_ms
             slot["cost_usd"] += p.cost_usd
             all_codes.update(p.rejections_by_code)
             all_other.update(p.other_errors)
@@ -1012,6 +1199,7 @@ def aggregate_match_analyses(reports: list[MatchAnalyticsReport]) -> dict[str, A
     ):
         m = max(1, s["matches"])
         rc = compliance_from_counts(s["legal_actions"], s["illegal_attempts"])
+        tot_in = s["input_tokens"] + s["cache_read_tokens"] + s["cache_write_tokens"]
         agents_out[key] = {
             "agent": key,
             "matches": s["matches"],
@@ -1022,6 +1210,8 @@ def aggregate_match_analyses(reports: list[MatchAnalyticsReport]) -> dict[str, A
             "avg_planets": round(s["planets_claimed"] / m, 2),
             "combats_total": s["combats_total"],
             "transactions_accepted": s["transactions_accepted"],
+            "llm_calls": s["llm_calls"],
+            "auto_resolved": s["auto_resolved"],
             "legal_actions": s["legal_actions"],
             "illegal_attempts": s["illegal_attempts"],
             "rule_compliance": round(rc, 4) if rc is not None else None,
@@ -1038,6 +1228,14 @@ def aggregate_match_analyses(reports: list[MatchAnalyticsReport]) -> dict[str, A
                 for dec, c in sorted(s["rejections_by_decision"].items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
             },
             "other_errors": dict(sorted(s["other_errors"].items(), key=lambda kv: (-kv[1], kv[0]))),
+            "input_tokens": s["input_tokens"],
+            "cache_read_tokens": s["cache_read_tokens"],
+            "cache_write_tokens": s["cache_write_tokens"],
+            "total_input_tokens": tot_in,
+            "output_tokens": s["output_tokens"],
+            "cache_hit_rate": round(s["cache_read_tokens"] / tot_in, 4) if tot_in > 0 else 0.0,
+            "total_latency_ms": round(s["total_latency_ms"], 1),
+            "duration_s": round(s["total_latency_ms"] / 1000.0, 2),
             "cost_usd": round(s["cost_usd"], 6),
         }
 
@@ -1123,6 +1321,25 @@ def format_multi_match_markdown(reports: list[MatchAnalyticsReport], *, include_
             f"| `{a['agent']}` | {a['matches']} | {a['wins']} | {a['avg_vp']:.2f} | {a['planets_claimed']} "
             f"| {a['transactions_accepted']} | {rc} | {rj} | {vp_src_str} |"
         )
+
+    # 2b. Cost, Tokens & Prompt Caching summary across matches (#15)
+    llm_agents = [a for a in agents if a["llm_calls"] > 0]
+    if llm_agents:
+        lines += [
+            "",
+            "## Cost, Tokens & Prompt Caching",
+            "",
+            "| Agent | Seats | Calls | Auto | Uncached In | Cache Read | Cache Write | Output | Cache Hit% | Cost ($) | $/Seat | Latency (s) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for a in llm_agents:
+            cps = a["cost_usd"] / max(1, a["matches"])
+            lines.append(
+                f"| `{a['agent']}` | {a['matches']} | {a['llm_calls']} | {a['auto_resolved']} "
+                f"| {a['input_tokens']:,} | {a['cache_read_tokens']:,} | {a['cache_write_tokens']:,} "
+                f"| {a['output_tokens']:,} | {a['cache_hit_rate'] * 100:.1f}% "
+                f"| ${a['cost_usd']:.4f} | ${cps:.4f} | {a['duration_s']:.1f} |"
+            )
 
     # 3. Rejections by error code across agents
     lines += ["", "## Rejections", ""]

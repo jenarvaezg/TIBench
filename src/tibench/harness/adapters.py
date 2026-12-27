@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -494,6 +495,10 @@ class OpenAIAdapter:
         self._openrouter_anthropic = provider_name == "openrouter" and (
             low_id.startswith("anthropic/") or "claude" in low_id
         )
+        self._openrouter_gemini = provider_name == "openrouter" and (
+            low_id.startswith("google/") or "gemini" in low_id
+        )
+        self._openrouter_cache_control = self._openrouter_anthropic or self._openrouter_gemini
         self._client = AsyncOpenAI(
             api_key=resolved_key,
             base_url=base_url,
@@ -512,25 +517,41 @@ class OpenAIAdapter:
         async def _call() -> Any:
             is_reasoning_model = self._is_reasoning_model
             msgs: list[dict[str, Any]]
-            if self._openrouter_anthropic:
-                # OpenRouter forwards Anthropic `cache_control` breakpoints only when given as content parts
+            if self._openrouter_cache_control:
+                # OpenRouter forwards explicit `cache_control` breakpoints (Anthropic & Gemini) only on content
+                # parts. Split Block 2a (immutable all round -> cached) from Block 2b (mutating round events ->
+                # uncached) just like AnthropicAdapter, avoiding 1.25x mid-round cache_write churn (#15).
                 eph = {"type": "ephemeral"}
+                user_parts: list[dict[str, Any]] = []
+                if blocks.round_static_context:
+                    user_parts.append({"type": "text", "text": blocks.round_static_context, "cache_control": eph})
+                    if blocks.round_events_log:
+                        user_parts.append({"type": "text", "text": blocks.round_events_log})
+                else:
+                    user_parts.append({"type": "text", "text": blocks.semi_static_context, "cache_control": eph})
+                user_parts.append({"type": "text", "text": blocks.dynamic_prompt})
                 msgs = [
                     {"role": "system", "content": [{"type": "text", "text": blocks.static_system, "cache_control": eph}]},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": blocks.semi_static_context, "cache_control": eph},
-                            {"type": "text", "text": blocks.dynamic_prompt},
-                        ],
-                    },
+                    {"role": "user", "content": user_parts},
                 ]
-            elif self.provider in ("openai", "openrouter"):
-                msgs = [
-                    {"role": "system", "content": blocks.static_system},
-                    {"role": "user", "content": blocks.semi_static_context},
-                    {"role": "user", "content": blocks.dynamic_prompt},
-                ]
+            elif self.provider in ("openai", "openrouter", "deepseek"):
+                if blocks.round_static_context:
+                    tail = (
+                        blocks.round_events_log + "\n\n" + blocks.dynamic_prompt
+                        if blocks.round_events_log
+                        else blocks.dynamic_prompt
+                    )
+                    msgs = [
+                        {"role": "system", "content": blocks.static_system},
+                        {"role": "user", "content": blocks.round_static_context},
+                        {"role": "user", "content": tail},
+                    ]
+                else:
+                    msgs = [
+                        {"role": "system", "content": blocks.static_system},
+                        {"role": "user", "content": blocks.semi_static_context},
+                        {"role": "user", "content": blocks.dynamic_prompt},
+                    ]
             else:
                 msgs = [
                     {"role": "system", "content": blocks.static_system},
@@ -874,6 +895,14 @@ def _is_retryable_gemini_err(exc: BaseException) -> bool:
     return False
 
 
+_GEMINI_25_EFFORT_BUDGETS: dict[str, int] = {
+    "minimal": 0,
+    "low": 512,
+    "medium": 2048,
+    "high": 8192,
+}
+
+
 class GeminiAdapter:
     provider = "google"
 
@@ -888,13 +917,15 @@ class GeminiAdapter:
         max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         thinking_budget: int | None = None,
         reasoning_effort: str | None = None,
+        explicit_cache: bool | None = None,
+        cache_ttl_seconds: int = 600,
     ) -> None:
         from google import genai
 
-        _warn_unsupported("google", model_id, reasoning_effort=reasoning_effort)
         self.model_id = model_id
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
         # Explicit arg > GEMINI_THINKING_BUDGET env > per-model default (see _default_gemini_thinking_budget)
         env_budget = os.environ.get("GEMINI_THINKING_BUDGET", "").strip()
         if thinking_budget is not None:
@@ -903,8 +934,19 @@ class GeminiAdapter:
             self.thinking_budget = int(env_budget)
         else:
             self.thinking_budget = _default_gemini_thinking_budget(model_id)
+        if explicit_cache is None:
+            env_cache = os.environ.get("GEMINI_EXPLICIT_CACHE", "").strip().lower()
+            self._explicit_cache_enabled = env_cache not in ("0", "false", "no", "off")
+        else:
+            self._explicit_cache_enabled = bool(explicit_cache)
+        self._cache_ttl_seconds = max(60, int(cache_ttl_seconds))
+        self._cache_key: tuple[str, str, str] | None = None
+        self._cache_name: str | None = None
         self.generation_settings = GenerationSettings(
-            max_output_tokens=max_tokens, temperature=temperature, thinking_budget=self.thinking_budget
+            max_output_tokens=max_tokens,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            thinking_budget=self.thinking_budget,
         )
         if vertexai:
             self.provider = "vertex"
@@ -916,9 +958,104 @@ class GeminiAdapter:
                 location=resolved_location,
             )
         else:
-            self._client = genai.Client(
-                api_key=api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+            client_kwargs: dict[str, Any] = {
+                "api_key": api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+            }
+            if self._explicit_cache_enabled:
+                # Explicit context caching (`caches.create`) requires v1beta on the Google AI endpoint (#15).
+                client_kwargs["http_options"] = {"api_version": "v1beta"}
+            self._client = genai.Client(**client_kwargs)
+
+    def _build_thinking_config(self, types_mod: Any) -> Any | None:
+        if not hasattr(types_mod, "ThinkingConfig"):
+            return None
+        if self.thinking_budget is not None:
+            return types_mod.ThinkingConfig(thinking_budget=self.thinking_budget)
+        if self.reasoning_effort is None:
+            return None
+        low_model = self.model_id.lower().split("/")[-1]
+        if "gemini-2.5" in low_model:
+            budget = _GEMINI_25_EFFORT_BUDGETS.get(self.reasoning_effort, 512)
+            if "pro" in low_model and budget == 0:
+                budget = 128  # Gemini 2.5 Pro minimum thinking_budget is 128
+            return types_mod.ThinkingConfig(thinking_budget=budget)
+        # Gemini 3.x+ supports ThinkingConfig.thinking_level (MINIMAL/LOW/MEDIUM/HIGH)
+        level_val: Any = self.reasoning_effort.upper()
+        if hasattr(types_mod, "ThinkingLevel"):
+            level_val = getattr(types_mod.ThinkingLevel, self.reasoning_effort.upper(), level_val)
+        try:
+            return types_mod.ThinkingConfig(thinking_level=level_val)
+        except Exception:
+            _warn_unsupported(self.provider, self.model_id, reasoning_effort=self.reasoning_effort)
+            return None
+
+    async def _delete_cache_async(self, name: str) -> None:
+        try:
+            caches_api = getattr(getattr(self._client, "aio", None), "caches", None)
+            if caches_api is not None:
+                await caches_api.delete(name=name)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Best-effort delete any active explicit Gemini context cache when the match ends."""
+        name = self._cache_name
+        self._cache_name = None
+        self._cache_key = None
+        if name:
+            try:
+                caches_api = getattr(self._client, "caches", None)
+                if caches_api is not None:
+                    caches_api.delete(name=name)
+            except Exception:
+                pass
+
+    async def _ensure_explicit_cache(
+        self,
+        blocks: PromptBlocks,
+        decls: list[Any],
+        types_mod: Any,
+    ) -> str | None:
+        """Create or reuse a per-round explicit Gemini cache for Block 1 (system+tools) + Block 2a (round_static)."""
+        if not self._explicit_cache_enabled or not blocks.round_static_context:
+            return None
+        caches_api = getattr(getattr(self._client, "aio", None), "caches", None)
+        if caches_api is None or not hasattr(types_mod, "CreateCachedContentConfig"):
+            return None
+        tools_hash = hashlib.sha256(",".join(t.name for t in blocks.tools).encode("utf-8")).hexdigest()[:12]
+        round_hash = hashlib.sha256(blocks.round_static_context.encode("utf-8")).hexdigest()[:16]
+        key = (blocks.static_prefix_hash(), round_hash, tools_hash)
+        if self._cache_name is not None and self._cache_key == key:
+            return self._cache_name
+        if self._cache_name is not None:
+            await self._delete_cache_async(self._cache_name)
+            self._cache_name = None
+            self._cache_key = None
+        try:
+            cache = await caches_api.create(
+                model=self.model_id,
+                config=types_mod.CreateCachedContentConfig(
+                    system_instruction=blocks.static_system,
+                    tools=[types_mod.Tool(function_declarations=decls)],
+                    tool_config=types_mod.ToolConfig(
+                        function_calling_config=types_mod.FunctionCallingConfig(mode="ANY")
+                    ),
+                    contents=[blocks.round_static_context],
+                    ttl=f"{self._cache_ttl_seconds}s",
+                ),
             )
+            self._cache_name = cache.name
+            self._cache_key = key
+            return self._cache_name
+        except Exception as exc:
+            self._explicit_cache_enabled = False
+            _log.warning(
+                "Gemini explicit context caching unavailable for %s (%s: %s); falling back to implicit caching.",
+                self.model_id,
+                type(exc).__name__,
+                str(exc)[:160],
+            )
+            return None
 
     async def complete(
         self,
@@ -938,31 +1075,61 @@ class GeminiAdapter:
             )
             for t in blocks.tools
         ]
-        config_kwargs: dict[str, Any] = {
-            "system_instruction": blocks.static_system,
-            "max_output_tokens": self.max_tokens,
-            "tools": [types.Tool(function_declarations=decls)],
-            "tool_config": types.ToolConfig(
-                function_calling_config=types.FunctionCallingConfig(mode="ANY")
-            ),
-        }
-        if self.temperature is not None:
-            config_kwargs["temperature"] = self.temperature
-        # Explicit thinking budget only (None = model default)
-        if self.thinking_budget is not None and hasattr(types, "ThinkingConfig"):
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=self.thinking_budget)
-        config = types.GenerateContentConfig(**config_kwargs)
+        thinking_cfg = self._build_thinking_config(types)
+
+        def _build_request(cache_name: str | None) -> tuple[list[str], Any]:
+            cfg_kw: dict[str, Any] = {"max_output_tokens": self.max_tokens}
+            if self.temperature is not None:
+                cfg_kw["temperature"] = self.temperature
+            if thinking_cfg is not None:
+                cfg_kw["thinking_config"] = thinking_cfg
+            if cache_name is not None:
+                cfg_kw["cached_content"] = cache_name
+                contents_ = (
+                    [blocks.round_events_log, blocks.dynamic_prompt]
+                    if blocks.round_events_log
+                    else [blocks.dynamic_prompt]
+                )
+            else:
+                cfg_kw["system_instruction"] = blocks.static_system
+                cfg_kw["tools"] = [types.Tool(function_declarations=decls)]
+                cfg_kw["tool_config"] = types.ToolConfig(
+                    function_calling_config=types.FunctionCallingConfig(mode="ANY")
+                )
+                if blocks.round_static_context:
+                    contents_ = (
+                        [blocks.round_static_context, blocks.round_events_log, blocks.dynamic_prompt]
+                        if blocks.round_events_log
+                        else [blocks.round_static_context, blocks.dynamic_prompt]
+                    )
+                else:
+                    contents_ = [blocks.semi_static_context, blocks.dynamic_prompt]
+            return contents_, types.GenerateContentConfig(**cfg_kw)
+
+        cache_name = await self._ensure_explicit_cache(blocks, decls, types)
+        contents, config = _build_request(cache_name)
 
         @_sdk_retry(_is_retryable_gemini_err)
-        async def _call() -> Any:
+        async def _call(req_contents: list[str], req_config: Any) -> Any:
             return await self._client.aio.models.generate_content(
                 model=self.model_id,
-                contents=[blocks.semi_static_context, blocks.dynamic_prompt],
-                config=config,
+                contents=req_contents,
+                config=req_config,
             )
 
         t0 = time.perf_counter()
-        resp = await _call()
+        try:
+            resp = await _call(contents, config)
+        except Exception as exc:
+            # If an explicit cache expired mid-match (HTTP 404/NOT_FOUND), refresh once or fall back cleanly.
+            if cache_name is not None and _exc_status(exc) == 404:
+                self._cache_name = None
+                self._cache_key = None
+                cache_name = await self._ensure_explicit_cache(blocks, decls, types)
+                contents, config = _build_request(cache_name)
+                resp = await _call(contents, config)
+            else:
+                raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         tool_name: str | None = None

@@ -166,6 +166,7 @@ class TournamentConfig:
     ruleset: str = DEFAULT_RULESET
     duplicate_bridge: bool = True
     max_retries: int = 3
+    max_aux_calls_per_turn: int = 4
     concurrency: int = 1
     resume: bool = True
     verify_resumed_hashes: bool = True
@@ -955,6 +956,7 @@ def _build_participant(
     scaffolding: str = "neutral",
     generation: GenerationSettings | None = None,
     context_profile: str = DEFAULT_CONTEXT_PROFILE,
+    max_aux_calls_per_turn: int = 4,
 ) -> LLMAgent | AgentProtocol:
     s = spec_base(spec)
     if s == "heuristic":
@@ -967,6 +969,7 @@ def _build_participant(
         adapter=adapter,
         initial_state=engine.state,
         max_retries=max_retries,
+        max_aux_calls_per_turn=max_aux_calls_per_turn,
         scaffolding=scaffolding,
         context_profile=context_profile,
     )
@@ -1313,6 +1316,7 @@ class TournamentRunner:
                 scaffolding=cfg.scaffolding,
                 generation=cfg.generation,
                 context_profile=cfg.context_profile,
+                max_aux_calls_per_turn=cfg.max_aux_calls_per_turn,
             )
         with self._open_match_logger(entry, log_path) as match_logger:
             report = await run_harness_match(engine, participants, logger=match_logger)

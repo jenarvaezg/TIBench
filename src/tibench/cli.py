@@ -197,6 +197,7 @@ def _parse_seat_spec(
     seed: int,
     max_retries: int,
     *,
+    max_aux_calls: int = 4,
     scaffolding: str = "neutral",
     context_profile: str = DEFAULT_CONTEXT_PROFILE,
     generation: GenerationSettings | None = None,
@@ -220,6 +221,7 @@ def _parse_seat_spec(
         adapter=adapter,
         initial_state=engine.state,
         max_retries=max_retries,
+        max_aux_calls_per_turn=max_aux_calls,
         scaffolding=scaffolding,
         context_profile=context_profile,
     )
@@ -282,6 +284,7 @@ def _build_benchmark_participants(
             engine,
             args.seed * 37 + idx,
             args.max_retries,
+            max_aux_calls=getattr(args, "max_aux_calls", 4),
             scaffolding=args.scaffolding,
             context_profile=args.context_profile,
             generation=base_gen.merged(seat_gen.get(fid.value)),
@@ -546,6 +549,7 @@ def cmd_tournament(args: argparse.Namespace) -> int:
         ruleset=args.ruleset,
         duplicate_bridge=not args.no_rotate,
         max_retries=args.max_retries,
+        max_aux_calls_per_turn=getattr(args, "max_aux_calls", 4),
         scaffolding=args.scaffolding,
         context_profile=args.context_profile,
         generation=GenerationSettings(
@@ -950,6 +954,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_bench.add_argument("--max-retries", type=_positive_int, default=3, help="Model attempts per decision before the safe fallback (>= 1)")
     p_bench.add_argument(
+        "--max-aux-calls",
+        type=_non_negative_int,
+        default=4,
+        help="Auxiliary calls allowed per diplomacy window (inspect_system, lookup_rule, send_message, propose_transaction, update_notes; default 4)",
+    )
+    p_bench.add_argument(
         "--scaffolding",
         choices=SCAFFOLDING_MODES,
         default="neutral",
@@ -963,7 +973,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_bench.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Max output tokens for every LLM seat (default 4096 for API providers)")
     p_bench.add_argument("--temperature", type=float, default=None, help="Sampling temperature for every LLM seat (default: provider default)")
-    p_bench.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default=None, help="Reasoning effort (OpenAI/OpenRouter reasoning models; Anthropic low|medium|high -> output_config.effort)")
+    p_bench.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default=None, help="Reasoning effort (OpenAI/OpenRouter reasoning models; Anthropic low|medium|high; Gemini 3.x thinking_level / 2.5 mapped budget)")
     p_bench.add_argument("--thinking-budget", type=_non_negative_int, default=None, help="Thinking budget tokens (Gemini; older Anthropic models only - current Claude models reject it)")
     p_bench.add_argument(
         "--seat-gen",
@@ -1041,6 +1051,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_tourn.add_argument("--max-retries", type=_positive_int, default=3, help="Model attempts per decision (>= 1)")
     p_tourn.add_argument(
+        "--max-aux-calls",
+        type=_non_negative_int,
+        default=4,
+        help="Auxiliary calls allowed per diplomacy window for all LLM seats (default 4; lower to cut API call count)",
+    )
+    p_tourn.add_argument(
         "--scaffolding",
         choices=SCAFFOLDING_MODES,
         default="neutral",
@@ -1054,7 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_tourn.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Override max output tokens for all LLM seats")
     p_tourn.add_argument("--temperature", type=float, default=None, help="Override sampling temperature for all LLM seats")
-    p_tourn.add_argument("--reasoning-effort", type=str, default=None, help="Override reasoning effort (low|medium|high) for reasoning models")
+    p_tourn.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default=None, help="Override reasoning effort (minimal|low|medium|high) for reasoning models (OpenAI, Anthropic, Gemini)")
     p_tourn.add_argument("--thinking-budget", type=_non_negative_int, default=None, help="Override thinking token budget for reasoning models")
     p_tourn.add_argument(
         "--no-rotate",

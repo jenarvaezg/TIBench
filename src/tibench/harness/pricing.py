@@ -314,6 +314,7 @@ def estimate_tournament_cost(
     avg_output_tokens: int = 45,
     cache_hit_rate: float = 0.78,
     cacheable_prefix_tokens: int = DEFAULT_CACHEABLE_PREFIX_TOKENS,
+    context_profile: str = "compact",
 ) -> TournamentCostEstimate:
     """Estimate USD cost for a single match or full Duplicate-Bridge tournament before spending API budget.
 
@@ -325,9 +326,14 @@ def estimate_tournament_cost(
     total_matches = num_seeds * rotations
     lineup = [models[i % len(models)] for i in range(num_players)]
 
-    # Empirical Variant B defaults measured on real 4P & 6P matches
-    est_calls_seat = calls_per_seat if calls_per_seat is not None else (160 if num_players == 4 else 145)
-    est_prompt_tok = avg_prompt_tokens if avg_prompt_tokens is not None else (4500 if num_players == 4 else 5100)
+    # Empirical Variant B defaults measured on real 4P & 6P matches (compact vs extended, #15)
+    est_calls_seat = calls_per_seat if calls_per_seat is not None else (120 if num_players == 4 else 145)
+    if avg_prompt_tokens is not None:
+        est_prompt_tok = avg_prompt_tokens
+    elif str(context_profile).strip().lower() == "extended":
+        est_prompt_tok = 7600 if num_players == 4 else 8600
+    else:
+        est_prompt_tok = 5200 if num_players == 4 else 5800
 
     seat_counts: dict[str, int] = {}
     for spec in lineup:

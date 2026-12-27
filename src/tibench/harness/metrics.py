@@ -42,7 +42,7 @@ def trace_compliance(rec: dict[str, Any]) -> str | None:
     if "compliance" in rec:
         val = rec.get("compliance")
         return val if val in ("legal", "illegal") else None
-    if rec.get("fallback_used") or rec.get("api_error"):
+    if rec.get("fallback_used") or rec.get("api_error") or rec.get("auto_resolved"):
         return None
     verr = rec.get("validation_error")
     code = verr.get("error") if isinstance(verr, dict) else None
@@ -83,6 +83,7 @@ class PlayerHarnessMetrics:
     counter_offers_made: int = 0
     illegal_attempts: int = 0  # Model responses rejected by (engine or harness pre-)validation (model_error)
     fallbacks_used: int = 0
+    auto_resolved_decisions: int = 0  # Strictly forced 1-choice decisions resolved deterministically without an LLM call
     truncated_outputs: int = 0  # truncation class: output hit max tokens (not counted as illegal)
     error_histogram: dict[str, int] = field(default_factory=dict)
     input_tokens: int = 0
@@ -142,9 +143,10 @@ class PlayerHarnessMetrics:
 
     @property
     def fallback_rate(self) -> float:
-        if self.total_decisions == 0:
+        denom = self.total_decisions - self.auto_resolved_decisions
+        if denom <= 0:
             return 0.0
-        return self.fallbacks_used / self.total_decisions
+        return self.fallbacks_used / denom
 
     @property
     def cache_hit_rate(self) -> float:
@@ -189,6 +191,7 @@ class PlayerHarnessMetrics:
             "legal_actions": self.legal_actions,
             "illegal_attempts": self.illegal_attempts,
             "fallbacks_used": self.fallbacks_used,
+            "auto_resolved_decisions": self.auto_resolved_decisions,
             "truncated_outputs": self.truncated_outputs,
             "refusals": self.refusals,
             "rule_compliance": _round_or_none(self.rule_compliance, 4),
@@ -202,6 +205,7 @@ class PlayerHarnessMetrics:
             "cost_usd": _round_or_none(self.reported_cost_usd, 6),
             "unpriced_calls": self.unpriced_calls,
             "vp_per_usd": round(self.vp_per_usd, 2) if self.vp_per_usd is not None else None,
+            "total_latency_ms": round(self.total_latency_ms, 2),
             "avg_latency_ms": round(self.avg_latency_ms, 2),
             "error_histogram": dict(self.error_histogram),
         }
@@ -243,6 +247,14 @@ class HarnessMatchReport:
         return all(m.cost_known for m in self.per_player.values())
 
     @property
+    def total_latency_ms(self) -> float:
+        return round(sum(m.total_latency_ms for m in self.per_player.values()), 2)
+
+    @property
+    def total_auto_resolved_decisions(self) -> int:
+        return sum(m.auto_resolved_decisions for m in self.per_player.values())
+
+    @property
     def total_api_errors(self) -> int:
         return sum(m.api_errors for m in self.per_player.values())
 
@@ -279,8 +291,11 @@ class HarnessMatchReport:
             "total_decisions": self.total_decisions,
             "total_events": self.total_events,
             "total_llm_calls": self.total_llm_calls,
+            "total_auto_resolved_decisions": self.total_auto_resolved_decisions,
             "total_api_errors": self.total_api_errors,
             "total_cost_usd": self.total_cost_usd if self.cost_known else None,
+            "total_latency_ms": self.total_latency_ms,
+            "duration_s": round(self.total_latency_ms / 1000.0, 2),
             "mean_cache_hit_rate": round(self.mean_cache_hit_rate, 4),
             "mean_rule_compliance": _round_or_none(self.mean_rule_compliance, 4),
             "valid": self.valid,
