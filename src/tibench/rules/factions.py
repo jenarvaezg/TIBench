@@ -198,6 +198,52 @@ FACTIONS: dict[FactionId, FactionDef] = {
             "Quash: When an agenda is revealed, spend 1 strategy token to discard it and reveal another.",
         ),
     ),
+    FactionId.WINNU: FactionDef(
+        faction_id=FactionId.WINNU,
+        name="The Winnu",
+        short_name="Winnu",
+        color_hex="#ec4899",
+        commodities=3,
+        home_system_id="home_winnu",
+        home_planets=(PlanetDef("winnu", "Winnu", resources=3, influence=4),),
+        starting_techs=("sarween_tools",),
+        starting_space_units={
+            UnitType.CARRIER: 1,
+            UnitType.CRUISER: 1,
+            UnitType.FIGHTER: 2,
+        },
+        starting_ground_units={
+            "winnu": {UnitType.INFANTRY: 2, UnitType.PDS: 1, UnitType.SPACE_DOCK: 1},
+        },
+        flagship_name="Salai Sai Corian",
+        abilities=(
+            "Blood Ties: You do not have to spend influence to remove the custodians token from Mecatol Rex.",
+            "Reclamation: After you resolve a tactical action during which you gained control of Mecatol Rex, place 1 PDS and 1 space dock from your reinforcements on Mecatol Rex.",
+        ),
+    ),
+    FactionId.MENTAK: FactionDef(
+        faction_id=FactionId.MENTAK,
+        name="The Mentak Coalition",
+        short_name="Mentak",
+        color_hex="#06b6d4",
+        commodities=2,
+        home_system_id="home_mentak",
+        home_planets=(PlanetDef("moll_primus", "Moll Primus", resources=4, influence=1),),
+        starting_techs=("sarween_tools", "plasma_scoring"),
+        starting_space_units={
+            UnitType.CARRIER: 1,
+            UnitType.CRUISER: 2,
+            UnitType.FIGHTER: 3,
+        },
+        starting_ground_units={
+            "moll_primus": {UnitType.INFANTRY: 4, UnitType.PDS: 1, UnitType.SPACE_DOCK: 1},
+        },
+        flagship_name="Fourth Moon",
+        abilities=(
+            "Ambush: At the start of a space combat, roll 1 die for each of up to 2 of your cruisers or destroyers in the system; opponent assigns hits.",
+            "Pillage: After 1 of your neighbors gains trade goods or resolves a transaction and has 3 or more trade goods, take 1 of their trade goods or commodities.",
+        ),
+    ),
 }
 
 FACTION_ORDER_6P: tuple[FactionId, ...] = (

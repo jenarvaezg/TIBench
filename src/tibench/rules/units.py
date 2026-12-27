@@ -188,6 +188,26 @@ FACTION_FLAGSHIP_SPECS: dict[FactionId, UnitSpec] = {
         space_cannon_dice=3,
         space_cannon_range=1,
     ),
+    FactionId.WINNU: UnitSpec(
+        unit_type=UnitType.FLAGSHIP,
+        cost=8.0,
+        combat=7,
+        combat_dice=1,  # Dynamic in combat: rolls dice equal to opponent's non-fighter ships in the system
+        move=1,
+        capacity=3,
+        plastic_limit=1,
+        sustain_damage=True,
+    ),
+    FactionId.MENTAK: UnitSpec(
+        unit_type=UnitType.FLAGSHIP,
+        cost=8.0,
+        combat=7,
+        combat_dice=2,
+        move=1,
+        capacity=3,
+        plastic_limit=1,
+        sustain_damage=True,
+    ),
 }
 
 
@@ -255,8 +275,14 @@ def get_unit_spec(
     return BASE_UNIT_SPECS[unit_type]
 
 
-def production_cost(builds: dict[UnitType, int], faction: FactionId, technologies: set[str]) -> int:
-    """Compute integer resource cost of a production list (handles 2-for-1 fighters/infantry)."""
+def production_cost(
+    builds: dict[UnitType, int],
+    faction: FactionId,
+    technologies: set[str],
+    *,
+    regulated_conscription: bool = False,
+) -> int:
+    """Compute integer resource cost of a production list (handles 2-for-1 fighters/infantry, or 1-for-1 under Regulated Conscription)."""
     import math
 
     total = 0.0
@@ -265,7 +291,7 @@ def production_cost(builds: dict[UnitType, int], faction: FactionId, technologie
             continue
         spec = get_unit_spec(unit_type, faction, technologies)
         if spec.cost == 0.5:
-            total += math.ceil(count / 2)
+            total += count if regulated_conscription else math.ceil(count / 2)
         else:
             total += spec.cost * count
     cost = int(total)

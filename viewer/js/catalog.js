@@ -7,6 +7,8 @@ export const DEFAULT_FACTION_COLORS = {
   jol_nar: "#a855f7",
   sardakk: "#f97316",
   xxcha: "#10b981",
+  winnu: "#ec4899",
+  mentak: "#06b6d4",
 };
 
 export const FACTION_ABBR = {
@@ -16,6 +18,8 @@ export const FACTION_ABBR = {
   jol_nar: "JN",
   sardakk: "SA",
   xxcha: "XX",
+  winnu: "WI",
+  mentak: "MK",
 };
 
 export const FACTIONS = {
@@ -90,6 +94,30 @@ export const FACTIONS = {
     abilities: [
       "Peace Accords: Tras Diplomacy primaria/secundaria, toma 1 planeta neutral adyacente.",
       "Quash: Al revelarse una Agenda, gasta 1 Strategy Token para descartarla y revelar otra.",
+    ],
+  },
+  winnu: {
+    name: "The Winnu",
+    short: "Winnu",
+    color: "#ec4899",
+    commodities: 3,
+    flagship: "Salai Sai Corian",
+    flagshipStats: "Cost 8 • Combat 7(×N naves rivales no-Fighter) • Move 1 • Cap 3 • Sustain",
+    abilities: [
+      "Blood Ties: No gastas Influencia para retirar la ficha Custodians de Mecatol Rex.",
+      "Reclamation: Tras ganar el control de Mecatol Rex en una acción táctica, coloca 1 PDS y 1 Space Dock gratis allí.",
+    ],
+  },
+  mentak: {
+    name: "The Mentak Coalition",
+    short: "Mentak",
+    color: "#06b6d4",
+    commodities: 2,
+    flagship: "Fourth Moon",
+    flagshipStats: "Cost 8 • Combat 7(×2) • Move 1 • Cap 3 • Sustain (rivales sin Sustain)",
+    abilities: [
+      "Ambush: Al inicio del combate espacial, hasta 2 Cruisers/Destroyers tiran 1 dado de combate previo.",
+      "Pillage: Cuando un vecino gana TG o hace una transacción y tiene ≥3 TG, robas 1 TG.",
     ],
   },
 };
@@ -204,6 +232,13 @@ export const ACTION_CARDS = {
   flank_speed: { name: "Flank Speed", timing: "Activación", desc: "+1 de movimiento a todas tus naves en esta acción táctica." },
   unexpected_action: { name: "Unexpected Action", timing: "Componente", desc: "Retira 1 ficha de mando tuya del tablero y devuélvela a refuerzos." },
   imperial_rider: { name: "Imperial Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, +1 PV." },
+  leadership_rider: { name: "Leadership Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, ganas 3 Command Tokens." },
+  diplomacy_rider: { name: "Diplomacy Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, los demás colocan una ficha en un sistema que controles." },
+  politics_rider: { name: "Politics Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, robas 3 Cartas de Acción y eres Speaker." },
+  construction_rider: { name: "Construction Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, colocas 1 Space Dock gratis." },
+  trade_rider: { name: "Trade Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, ganas 5 Trade Goods." },
+  warfare_rider: { name: "Warfare Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, colocas 1 Dreadnought en un sistema con tus naves." },
+  technology_rider: { name: "Technology Rider", timing: "Agenda", desc: "Predice resultado de agenda (no votas); si aciertas, investigas 1 tecnología." },
   mining_initiative: { name: "Mining Initiative", timing: "Componente", desc: "Gana TG igual al mayor valor de recursos entre tus planetas." },
   focused_research: { name: "Focused Research", timing: "Componente", desc: "Gasta 4 TG para investigar 1 tecnología." },
   rise_of_a_messiah: { name: "Rise of a Messiah", timing: "Componente", desc: "Coloca 1 Infantry en cada planeta que controles." },
@@ -214,6 +249,16 @@ export const ACTION_CARDS = {
   public_disgrace: { name: "Public Disgrace", timing: "Estrategia", desc: "Obliga a un jugador a elegir otra Carta de Estrategia." },
   veto: { name: "Veto", timing: "Agenda", desc: "Descarta la agenda revelada y revela una nueva." },
   bribery: { name: "Bribery", timing: "Agenda", desc: "Gasta TG para sumar esa cantidad de votos extra a tu opción." },
+  economic_initiative: { name: "Economic Initiative", timing: "Componente", desc: "Prepara todos los planetas culturales que controles." },
+  industrial_initiative: { name: "Industrial Initiative", timing: "Componente", desc: "Gana 1 Trade Good por cada planeta industrial que controles." },
+  lucky_shot: { name: "Lucky Shot", timing: "Componente", desc: "Destruye 1 Dreadnought, Cruiser o Destroyer en un sistema donde controles un planeta." },
+  repeal_law: { name: "Repeal Law", timing: "Componente", desc: "Descarta 1 Ley en juego." },
+  emergency_repairs: { name: "Emergency Repairs", timing: "Combate", desc: "Al inicio de ronda de combate, repara todas tus unidades dañadas en el sistema activo." },
+  bunker: { name: "Bunker", timing: "Invasión", desc: "Aplica -4 a las tiradas de Bombardment contra tus planetas en esta invasión." },
+  disable: { name: "Disable", timing: "Invasión", desc: "Los PDS rivales pierden Planetary Shield y Space Cannon durante esta invasión." },
+  fire_team: { name: "Fire Team", timing: "Invasión", desc: "Repite los dados fallados en la primera ronda de combate terrestre de esta invasión." },
+  maneuvering_jets: { name: "Maneuvering Jets", timing: "Space Cannon", desc: "Cancela 1 impacto producido por Space Cannon rival." },
+  distinguished_councilor: { name: "Distinguished Councilor", timing: "Agenda", desc: "Añade 5 votos adicionales a la opción por la que votaste." },
 };
 
 export const OBJECTIVES = {
@@ -247,6 +292,15 @@ export const OBJECTIVES = {
   occupy_the_seat_of_the_empire: { name: "Occupy the Seat of the Empire", stage: "S-Sta", vp: 1, desc: "Controla Mecatol Rex y ten ≥3 naves en su sistema." },
   learn_the_secrets_of_the_cosmos: { name: "Learn the Secrets of the Cosmos", stage: "S-Sta", vp: 1, desc: "Ten naves en 3 sistemas adyacentes a una anomalía." },
   form_a_spy_network: { name: "Form a Spy Network", stage: "S-Sta", vp: 1, desc: "Ten 5 o más Cartas de Acción en mano." },
+  cut_supply_lines: { name: "Cut Supply Lines", stage: "S-Sta", vp: 1, desc: "Ten 1 o más naves en el mismo sistema que un Space Dock de otro jugador." },
+  establish_a_perimeter: { name: "Establish a Perimeter", stage: "S-Sta", vp: 1, desc: "Ten 4 unidades PDS en el tablero." },
+  forge_an_alliance: { name: "Forge an Alliance", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas culturales." },
+  fuel_the_war_machine: { name: "Fuel the War Machine", stage: "S-Sta", vp: 1, desc: "Ten 3 Space Docks en el tablero." },
+  gather_a_mighty_fleet: { name: "Gather a Mighty Fleet", stage: "S-Sta", vp: 1, desc: "Ten 5 Dreadnoughts en el tablero." },
+  master_the_laws_of_physics: { name: "Master the Laws of Physics", stage: "S-Sta", vp: 1, desc: "Posee 4 tecnologías del mismo color." },
+  mine_rare_metals: { name: "Mine Rare Metals", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas peligrosos (Hazardous)." },
+  monopolize_production: { name: "Monopolize Production", stage: "S-Sta", vp: 1, desc: "Controla 4 planetas industriales." },
+  threaten_enemies: { name: "Threaten Enemies", stage: "S-Sta", vp: 1, desc: "Ten 1 o más naves en un sistema adyacente al Home System de otro jugador." },
 };
 
 export const AGENDAS = {
@@ -265,6 +319,16 @@ export const AGENDAS = {
   arms_reduction: { name: "Arms Reduction", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Destruye Dreadnoughts por encima de 2. AGAINST: Todos ganan 1 Cruiser en Home." },
   core_mining: { name: "Core Mining", kind: "DIRECTIVA", outcome: "PLANETA", desc: "Destruye mitad de Infantry en el planeta elegido; su dueño gana 4 TG." },
   colonial_redistribution: { name: "Colonial Redistribution", kind: "DIRECTIVA", outcome: "PLANETA", desc: "Destruye Infantry en el planeta; el jugador con menos PV lo conquista con 1 Infantry." },
+  conventions_of_war: { name: "Conventions of War", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: No se puede usar Bombardment en planetas culturales. AGAINST: Quienes votaron AGAINST descartan sus cartas." },
+  executive_sanctions: { name: "Executive Sanctions", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Límite de mano de 3 Cartas de Acción. AGAINST: Todos descartan 1 carta al azar." },
+  minister_of_exploration: { name: "Minister of Exploration", kind: "LEY", outcome: "JUGADOR", desc: "Cuando el elegido gana control de un planeta, recibe +1 Trade Good." },
+  minister_of_policy: { name: "Minister of Policy", kind: "LEY", outcome: "JUGADOR", desc: "Al final de Status Phase, el elegido roba 1 Carta de Acción adicional." },
+  regulated_conscription: { name: "Regulated Conscription", kind: "LEY", outcome: "FOR/AGAINST", desc: "FOR: Fighters e Infantry cuestan 1 recurso por unidad en vez de 2 por 1. AGAINST: Sin efecto." },
+  archived_secret: { name: "Archived Secret", kind: "DIRECTIVA", outcome: "JUGADOR", desc: "El jugador elegido roba 1 Objetivo Secreto." },
+  compensated_disarmament: { name: "Compensated Disarmament", kind: "DIRECTIVA", outcome: "PLANETA", desc: "Destruye todas las fuerzas terrestres en el planeta; su dueño gana 1 TG por unidad destruida." },
+  public_execution: { name: "Public Execution", kind: "DIRECTIVA", outcome: "JUGADOR", desc: "El elegido descarta sus cartas, cede el Speaker a su izquierda y no puede votar el resto de esta Fase de Agenda." },
+  swords_to_plowshares: { name: "Swords to Plowshares", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Todos destruyen la mitad de su Infantry (redondeo arriba) y ganan tantos TG. AGAINST: +1 Infantry en cada planeta." },
+  unconventional_measures: { name: "Unconventional Measures", kind: "DIRECTIVA", outcome: "FOR/AGAINST", desc: "FOR: Quienes votaron FOR roban 2 cartas. AGAINST: Quienes votaron FOR descartan todas sus cartas." },
 };
 
 export const PROMISSORY_NOTES = {

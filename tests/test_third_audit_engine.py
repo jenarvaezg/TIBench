@@ -37,7 +37,7 @@ from tibench.engine.state_machine import (
     COMMAND_TOKEN_LIMIT,
     MAX_PROPOSALS_PER_WINDOW,
 )
-from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES
+from tibench.rules.cards import ACTION_CARDS, OBJECTIVES
 from tibench.rules.types import FactionId, Phase, StrategyCardId, UnitType
 
 SIX = [
@@ -966,7 +966,9 @@ def test_agenda_deck_reshuffles_discards_when_empty() -> None:
     eng._reshuffle_agenda_discard()
     evs = [e for e in eng._pending_events if e.event_type == "AGENDA_DECK_REORDERED"]
     assert evs and evs[0].payload["reason"] == "reshuffle"
-    assert "fleet_regulations" not in st.agenda_deck and len(st.agenda_deck) == len(AGENDAS) - 1
+    from tibench.rules.rulesets import get_ruleset
+
+    assert "fleet_regulations" not in st.agenda_deck and len(st.agenda_deck) == len(get_ruleset(st.ruleset).agendas) - 1
 
 
 def test_minister_of_commerce_only_owner_gains_per_neighbor() -> None:

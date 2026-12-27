@@ -7,10 +7,12 @@ Logs without ``engine_config.ruleset`` are interpreted as ``lite-1``.
 
 from __future__ import annotations
 
+import hashlib
+import random
 from dataclasses import dataclass
 
 from tibench.rules.cards import ACTION_CARDS, AGENDAS, OBJECTIVES, PROMISSORY_NOTES
-from tibench.rules.factions import FACTION_ORDER_6P, FACTIONS
+from tibench.rules.factions import FACTION_ORDER_4P, FACTION_ORDER_6P, FACTIONS
 from tibench.rules.techs import TECHNOLOGIES
 from tibench.rules.types import FactionId, ObjectiveStage, PromissoryNoteType
 
@@ -61,8 +63,25 @@ class RulesetDef:
 # ---------------------------------------------------------------------------
 
 _LITE_1_FACTIONS: tuple[FactionId, ...] = tuple(FACTION_ORDER_6P)
-_LITE_1_ACTION_CARDS: tuple[tuple[str, int], ...] = tuple(
-    (card_id, card_def.copies) for card_id, card_def in ACTION_CARDS.items()
+_LITE_1_ACTION_CARDS: tuple[tuple[str, int], ...] = (
+    ("sabotage", 4),
+    ("direct_hit", 4),
+    ("morale_boost", 2),
+    ("shields_holding", 2),
+    ("skilled_retreat", 2),
+    ("flank_speed", 2),
+    ("unexpected_action", 2),
+    ("imperial_rider", 2),
+    ("mining_initiative", 1),
+    ("focused_research", 1),
+    ("rise_of_a_messiah", 1),
+    ("uprising", 1),
+    ("signal_jamming", 1),
+    ("cripple_defenses", 1),
+    ("parley", 1),
+    ("public_disgrace", 1),
+    ("veto", 1),
+    ("bribery", 1),
 )
 _LITE_1_STAGE_I: tuple[str, ...] = tuple(
     oid for oid, obj in OBJECTIVES.items() if obj.stage == ObjectiveStage.STAGE_I
@@ -70,14 +89,109 @@ _LITE_1_STAGE_I: tuple[str, ...] = tuple(
 _LITE_1_STAGE_II: tuple[str, ...] = tuple(
     oid for oid, obj in OBJECTIVES.items() if obj.stage == ObjectiveStage.STAGE_II
 )
-_LITE_1_SECRETS: tuple[str, ...] = tuple(
-    oid
-    for oid, obj in OBJECTIVES.items()
-    if obj.stage in (ObjectiveStage.SECRET_ACTION, ObjectiveStage.SECRET_STATUS)
+_LITE_1_SECRETS: tuple[str, ...] = (
+    "destroy_their_greatest_ship",
+    "spark_a_rebellion",
+    "make_an_example_of_their_world",
+    "turn_their_fleets_to_dust",
+    "unveil_flagship",
+    "become_the_gatekeeper",
+    "control_the_region",
+    "occupy_the_seat_of_the_empire",
+    "learn_the_secrets_of_the_cosmos",
+    "form_a_spy_network",
 )
-_LITE_1_AGENDAS: tuple[str, ...] = tuple(AGENDAS.keys())
+_LITE_1_AGENDAS: tuple[str, ...] = (
+    "anti_intellectual_revolution",
+    "fleet_regulations",
+    "holy_planet_of_ixth",
+    "minister_of_commerce",
+    "minister_of_peace",
+    "enforced_travel_ban",
+    "shared_research",
+    "economic_equality",
+    "incentive_program",
+    "mutiny",
+    "seed_of_an_empire",
+    "subsidized_studies",
+    "arms_reduction",
+    "core_mining",
+    "colonial_redistribution",
+)
 _LITE_1_TECHS: tuple[str, ...] = tuple(TECHNOLOGIES.keys())
 _LITE_1_PROMISSORY: tuple[PromissoryNoteType, ...] = tuple(PROMISSORY_NOTES.keys())
+
+# ---------------------------------------------------------------------------
+# Expanded lite-2 catalog (TI4-Lite v2, issues #24-#28)
+# ---------------------------------------------------------------------------
+
+_LITE_2_FACTIONS: tuple[FactionId, ...] = _LITE_1_FACTIONS + (
+    FactionId.WINNU,
+    FactionId.MENTAK,
+)
+
+_LITE_2_ACTION_CARDS: tuple[tuple[str, int], ...] = (
+    ("sabotage", 4),
+    ("direct_hit", 4),
+    ("morale_boost", 2),
+    ("shields_holding", 2),
+    ("skilled_retreat", 2),
+    ("flank_speed", 2),
+    ("unexpected_action", 2),
+    ("imperial_rider", 1),
+    ("leadership_rider", 1),
+    ("diplomacy_rider", 1),
+    ("politics_rider", 1),
+    ("construction_rider", 1),
+    ("trade_rider", 1),
+    ("warfare_rider", 1),
+    ("technology_rider", 1),
+    ("mining_initiative", 1),
+    ("focused_research", 1),
+    ("rise_of_a_messiah", 1),
+    ("uprising", 1),
+    ("signal_jamming", 1),
+    ("cripple_defenses", 1),
+    ("parley", 1),
+    ("public_disgrace", 1),
+    ("veto", 1),
+    ("bribery", 1),
+    ("economic_initiative", 1),
+    ("industrial_initiative", 1),
+    ("lucky_shot", 1),
+    ("repeal_law", 1),
+    ("emergency_repairs", 1),
+    ("bunker", 1),
+    ("disable", 1),
+    ("fire_team", 1),
+    ("maneuvering_jets", 2),
+    ("distinguished_councilor", 1),
+)
+
+_LITE_2_SECRETS: tuple[str, ...] = _LITE_1_SECRETS + (
+    "cut_supply_lines",
+    "establish_a_perimeter",
+    "forge_an_alliance",
+    "fuel_the_war_machine",
+    "gather_a_mighty_fleet",
+    "master_the_laws_of_physics",
+    "mine_rare_metals",
+    "monopolize_production",
+    "threaten_enemies",
+)
+
+_LITE_2_AGENDAS: tuple[str, ...] = _LITE_1_AGENDAS + (
+    "conventions_of_war",
+    "executive_sanctions",
+    "minister_of_exploration",
+    "minister_of_policy",
+    "regulated_conscription",
+    "archived_secret",
+    "compensated_disarmament",
+    "public_execution",
+    "swords_to_plowshares",
+    "unconventional_measures",
+)
 
 
 RULESETS: dict[str, RulesetDef] = {
@@ -99,14 +213,14 @@ RULESETS: dict[str, RulesetDef] = {
     "lite-2": RulesetDef(
         name="lite-2",
         label="TI4-Lite v2",
-        description="TI4-Lite v2: lite-1 + expanded secrets, riders, action cards, agendas, and faction pool (#14, #24-#28).",
+        description="TI4-Lite v2: lite-1 + expanded secrets, riders, action cards, agendas, and 8-faction pool with Winnu & Mentak (#14, #24-#28).",
         implemented=True,
-        factions=_LITE_1_FACTIONS,
-        action_cards=_LITE_1_ACTION_CARDS,
+        factions=_LITE_2_FACTIONS,
+        action_cards=_LITE_2_ACTION_CARDS,
         stage_i_objectives=_LITE_1_STAGE_I,
         stage_ii_objectives=_LITE_1_STAGE_II,
-        secret_objectives=_LITE_1_SECRETS,
-        agendas=_LITE_1_AGENDAS,
+        secret_objectives=_LITE_2_SECRETS,
+        agendas=_LITE_2_AGENDAS,
         technologies=_LITE_1_TECHS,
         promissory_notes=_LITE_1_PROMISSORY,
         flags=RulesetFlags(),
@@ -237,6 +351,64 @@ def get_ruleset(name: str, *, require_implemented: bool = True) -> RulesetDef:
             f"Playable rulesets: {', '.join(implemented_ruleset_names())}."
         )
     return rs
+
+
+def select_factions_for_match(ruleset: str, num_players: int, seed: int) -> list[FactionId]:
+    """Deterministically select `num_players` factions from `ruleset`'s pool for a single match.
+
+    For `lite-1`, returns the exact frozen `FACTION_ORDER_4P` / `FACTION_ORDER_6P` for bit-for-bit
+    replay compatibility. For rulesets with a faction pool larger than `num_players` (e.g. `lite-2`),
+    draws `num_players` distinct factions deterministically from `rs.factions` using `(ruleset, num_players, seed)`.
+    """
+    if num_players not in (4, 6):
+        raise ValueError(f"Expected 4 or 6 players, got {num_players}")
+    rs = get_ruleset(ruleset, require_implemented=False)
+    if rs.name == "lite-1":
+        return list(FACTION_ORDER_6P if num_players == 6 else FACTION_ORDER_4P)
+    pool = list(rs.factions)
+    if len(pool) == num_players:
+        return pool
+    digest = hashlib.sha256(f"tibench-factions:{rs.name}:{num_players}:{seed}".encode()).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    rng.shuffle(pool)
+    return pool[:num_players]
+
+
+def select_factions_for_seeds(ruleset: str, num_players: int, seeds: list[int]) -> dict[int, list[FactionId]]:
+    """Deterministically select `num_players` factions per seed block, balancing pool exposure across seeds.
+
+    For `lite-1`, every seed uses `FACTION_ORDER_4P` / `FACTION_ORDER_6P`.
+    For rulesets with a larger faction pool (e.g. `lite-2`), each seed draws `num_players` distinct
+    factions prioritizing those with the fewest appearances so far (ties broken deterministically by seed),
+    so multi-seed tournaments cover the whole faction pool as evenly as mathematically possible while
+    preserving exact duplicate-bridge rotation inside each seed block.
+    """
+    if num_players not in (4, 6):
+        raise ValueError(f"Expected 4 or 6 players, got {num_players}")
+    rs = get_ruleset(ruleset, require_implemented=False)
+    unique_seeds = list(dict.fromkeys(seeds))
+    if rs.name == "lite-1":
+        fixed = list(FACTION_ORDER_6P if num_players == 6 else FACTION_ORDER_4P)
+        return {s: list(fixed) for s in unique_seeds}
+    pool = list(rs.factions)
+    if len(pool) == num_players:
+        return {s: list(pool) for s in unique_seeds}
+    counts: dict[FactionId, int] = {fid: 0 for fid in pool}
+    out: dict[int, list[FactionId]] = {}
+    for s in unique_seeds:
+        digest = hashlib.sha256(f"tibench-seed-factions:{rs.name}:{num_players}:{s}".encode()).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "big"))
+        # Shuffle tie-breaker order deterministically for this seed, then sort by least appearances so far.
+        shuffled = list(pool)
+        rng.shuffle(shuffled)
+        shuffled.sort(key=lambda fid: counts[fid])
+        chosen = shuffled[:num_players]
+        # Randomize seat order of the chosen factions deterministically for this seed
+        rng.shuffle(chosen)
+        for fid in chosen:
+            counts[fid] += 1
+        out[s] = chosen
+    return out
 
 
 def validate_ruleset_catalog(rs: RulesetDef, *, min_seats: int = 6) -> list[str]:

@@ -1591,17 +1591,20 @@ def _action_to_variant_b_tool(
     if isinstance(action, ComponentAction):
         c_args: dict[str, Any] = {"component_id": action.component_id}
         p = action.params or {}
-        for k in ("planet_id", "system_id", "tech_id", "target"):
+        for k in ("planet_id", "system_id", "tech_id", "agenda_id", "target"):
             if p.get(k):
                 c_args["target"] = p[k]
                 break
         if p.get("target_faction"):
             c_args["target_faction"] = p["target_faction"]
+        if p.get("unit_type"):
+            c_args["unit_type"] = p["unit_type"]
         return "play_component", c_args
     if isinstance(action, CombatDecisionAction):
         return "assign_combat_hits", {
             "assign_hits": [h.model_dump(mode="json") for h in action.assign_hits],
             "use_shields_holding": action.use_shields_holding,
+            "use_maneuvering_jets": action.use_maneuvering_jets,
         }
     if isinstance(action, RedistributeTokensAction):
         return "redistribute_tokens", {

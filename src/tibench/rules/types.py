@@ -12,6 +12,8 @@ class FactionId(StrEnum):
     JOL_NAR = "jol_nar"
     SARDAKK = "sardakk"
     XXCHA = "xxcha"
+    WINNU = "winnu"
+    MENTAK = "mentak"
 
 
 class UnitType(StrEnum):

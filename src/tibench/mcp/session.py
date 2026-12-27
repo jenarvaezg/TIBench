@@ -130,12 +130,15 @@ def validate_mcp_config(cfg: McpMatchConfig) -> tuple[dict[FactionId, str], dict
             f"max_aux_calls_per_turn must be >= 0 or None, got {cfg.max_aux_calls_per_turn}"
         )
     validate_scaffolding(cfg.scaffolding)
-    get_ruleset(cfg.ruleset, require_implemented=True)
+    rs = get_ruleset(cfg.ruleset, require_implemented=True)
 
     valid_factions = sorted(f.value for f in FactionId)
     from tibench.engine.map_gen import default_factions_for_count
 
-    seated = {f.value: f for f in default_factions_for_count(cfg.players)}
+    if rs.name == "lite-1":
+        seated = {f.value: f for f in default_factions_for_count(cfg.players)}
+    else:
+        seated = {f.value: f for f in rs.factions}
 
     raw_mcp_seats: dict[str, str]
     if cfg.mcp_seats:
@@ -159,6 +162,10 @@ def validate_mcp_config(cfg: McpMatchConfig) -> tuple[dict[FactionId, str], dict
         if fid in mcp_seat_labels:
             raise ValueError(f"MCP seat given twice for faction '{k}'")
         mcp_seat_labels[fid] = label
+    if len(mcp_seat_labels) > cfg.players:
+        raise ValueError(
+            f"Requested {len(mcp_seat_labels)} MCP seats, exceeding {cfg.players} players."
+        )
 
     if not mcp_seat_labels:
         raise ValueError("at least one MCP seat must be configured")
@@ -469,10 +476,32 @@ class McpMatchSession:
                 else f"{len(mcp_seat_labels)}mcp"
             )
             match_id = cfg.match_id or f"mcp_s{cfg.seed}_{cfg.players}p_{seat_tag}_{ts}"
+            from tibench.rules.rulesets import select_factions_for_match
+
+            drawn = select_factions_for_match(cfg.ruleset, cfg.players, cfg.seed)
+            # Ensure explicitly requested MCP seats and opponent override factions are seated
+            req_factions = list(mcp_seat_labels.keys())
+            for ov_k in norm_overrides:
+                ov_fid = FactionId(ov_k)
+                if ov_fid not in req_factions and len(req_factions) < cfg.players:
+                    req_factions.append(ov_fid)
+            seated_factions: list[FactionId] = list(req_factions)
+            for fid in drawn:
+                if len(seated_factions) >= cfg.players:
+                    break
+                if fid not in seated_factions:
+                    seated_factions.append(fid)
+            if len(seated_factions) < cfg.players:
+                for fid in get_ruleset(cfg.ruleset).factions:
+                    if len(seated_factions) >= cfg.players:
+                        break
+                    if fid not in seated_factions:
+                        seated_factions.append(fid)
             engine = GameEngine.create(
                 match_id=match_id,
                 seed=cfg.seed,
                 num_players=cfg.players,
+                factions=seated_factions if cfg.ruleset != "lite-1" else None,
                 max_rounds=cfg.max_rounds,
                 ruleset=cfg.ruleset,
             )

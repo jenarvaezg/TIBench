@@ -213,6 +213,8 @@ class CombatContext(BaseModel):
     planet_id: str | None = None
     round_num: int = 1
     afb_done: bool = False
+    ambush_done: bool = False
+    mentak_fourth_moon_active: bool = False
     start_of_round_checked: int = 0
     round_rolled: bool = False
     retreat_checked_round: int = 0
@@ -269,7 +271,38 @@ class TacticalContext(BaseModel):
     # Remaining Space Cannon Offense hit batches still to assign, one per GLS/non-GLS group:
     # [{"hits": int, "non_fighter_only": bool, "shooter": str | None}]
     space_cannon_queue: list[dict[str, Any]] = Field(default_factory=list)
+    pds_disabled: bool = False
+    bunker_factions: list[FactionId] = Field(default_factory=list)
+    fire_team_factions: list[FactionId] = Field(default_factory=list)
+    winnu_reclamation_pending: bool = False
+    maneuvering_jets_used: bool = False
     combat: CombatContext | None = None
+
+
+_LITE_1_TACTICAL_FIELDS: tuple[str, ...] = (
+    "pds_disabled",
+    "bunker_factions",
+    "fire_team_factions",
+    "winnu_reclamation_pending",
+    "maneuvering_jets_used",
+)
+_LITE_1_COMBAT_FIELDS: tuple[str, ...] = (
+    "ambush_done",
+    "mentak_fourth_moon_active",
+)
+
+
+def strip_lite2_tactical_fields(tactical_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a serialized TacticalContext without lite-2+ fields for lite-1 parity."""
+    cleaned = dict(tactical_dict)
+    for k in _LITE_1_TACTICAL_FIELDS:
+        cleaned.pop(k, None)
+    if isinstance(cleaned.get("combat"), dict):
+        c_dict = dict(cleaned["combat"])
+        for ck in _LITE_1_COMBAT_FIELDS:
+            c_dict.pop(ck, None)
+        cleaned["combat"] = c_dict
+    return cleaned
 
 
 class PendingDecision(BaseModel):
@@ -337,6 +370,8 @@ class AuthoritativeState(BaseModel):
     agenda_votes: dict[str, int] = Field(default_factory=dict)
     agenda_player_votes: dict[FactionId, tuple[str, int]] = Field(default_factory=dict)
     agenda_riders: dict[FactionId, str] = Field(default_factory=dict)
+    agenda_rider_cards: list[dict[str, Any]] = Field(default_factory=list)
+    agenda_public_execution_blocked: list[FactionId] = Field(default_factory=list)
     tactical: TacticalContext | None = None
     # Reactive timing stack (LIFO: Sabotage, Direct Hit, Ceasefire, Parley, Veto, Quash, etc.)
     reactive_stack: list[ReactiveWindow] = Field(default_factory=list)
@@ -359,7 +394,19 @@ class AuthoritativeState(BaseModel):
         Excludes ``ruleset`` when set to the default ``"lite-1"`` so existing TI4-Lite v1 logs
         remain bit-for-bit hash-compatible under ``verify-replay --resimulate``.
         """
-        exclude = {"ruleset"} if self.ruleset == "lite-1" else None
+        exclude: dict[str, Any] | None = (
+            {
+                "ruleset": True,
+                "agenda_rider_cards": True,
+                "agenda_public_execution_blocked": True,
+                "tactical": {
+                    **dict.fromkeys(_LITE_1_TACTICAL_FIELDS, True),
+                    "combat": dict.fromkeys(_LITE_1_COMBAT_FIELDS, True),
+                },
+            }
+            if self.ruleset == "lite-1"
+            else None
+        )
         raw = json.dumps(
             self.model_dump(mode="json", exclude=exclude),
             sort_keys=True,
@@ -536,6 +583,7 @@ class CombatDecisionAction(BaseModel):
     assign_hits: list[HitAssignment] = Field(default_factory=list)
     retreat_to: str | None = None
     use_shields_holding: bool = False
+    use_maneuvering_jets: bool = False
 
 
 class ScoreObjectiveAction(BaseModel):

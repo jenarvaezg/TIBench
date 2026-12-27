@@ -90,6 +90,7 @@ class ActionCardDef:
     copies: int
     timing: TimingWindow
     description: str
+    rider_reward: str | None = None
 
 
 ACTION_CARDS: dict[str, ActionCardDef] = {
@@ -123,7 +124,8 @@ ACTION_CARDS: dict[str, ActionCardDef] = {
     ),
     "imperial_rider": ActionCardDef(
         "imperial_rider", "Imperial Rider", 2, TimingWindow.AFTER_AGENDA_REVEALED,
-        "Predict an agenda outcome; you cannot vote. If correct, gain 1 VP.",
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, gain 1 victory point.",
+        rider_reward="vp",
     ),
     "mining_initiative": ActionCardDef(
         "mining_initiative", "Mining Initiative", 1, TimingWindow.COMPONENT_ACTION,
@@ -165,7 +167,89 @@ ACTION_CARDS: dict[str, ActionCardDef] = {
         "bribery", "Bribery", 1, TimingWindow.AFTER_SPEAKER_VOTES,
         "Spend any number of trade goods to cast that many additional votes for the outcome you voted for.",
     ),
+    # 7 additional TI4 base Agenda Riders (lite-2, #25)
+    "leadership_rider": ActionCardDef(
+        "leadership_rider", "Leadership Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, gain 3 command tokens.",
+        rider_reward="command_tokens",
+    ),
+    "diplomacy_rider": ActionCardDef(
+        "diplomacy_rider", "Diplomacy Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, choose 1 system that contains a planet you control. Each other player places a command token from their reinforcements in that system.",
+        rider_reward="diplomacy_lock",
+    ),
+    "politics_rider": ActionCardDef(
+        "politics_rider", "Politics Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, draw 3 action cards and gain the speaker token.",
+        rider_reward="politics",
+    ),
+    "construction_rider": ActionCardDef(
+        "construction_rider", "Construction Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, place 1 space dock from your reinforcements on a planet you control.",
+        rider_reward="space_dock",
+    ),
+    "trade_rider": ActionCardDef(
+        "trade_rider", "Trade Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, gain 5 trade goods.",
+        rider_reward="trade_goods",
+    ),
+    "warfare_rider": ActionCardDef(
+        "warfare_rider", "Warfare Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, place 1 dreadnought from your reinforcements in a system that contains 1 or more of your ships.",
+        rider_reward="dreadnought",
+    ),
+    "technology_rider": ActionCardDef(
+        "technology_rider", "Technology Rider", 1, TimingWindow.AFTER_AGENDA_REVEALED,
+        "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, research 1 technology.",
+        rider_reward="technology",
+    ),
+    # 10 additional TI4 base Action Cards on existing windows (lite-2, #26)
+    "economic_initiative": ActionCardDef(
+        "economic_initiative", "Economic Initiative", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Ready each cultural planet you control.",
+    ),
+    "industrial_initiative": ActionCardDef(
+        "industrial_initiative", "Industrial Initiative", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Gain 1 trade good for each industrial planet you control.",
+    ),
+    "lucky_shot": ActionCardDef(
+        "lucky_shot", "Lucky Shot", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Destroy 1 dreadnought, cruiser, or destroyer in a system that contains a planet you control.",
+    ),
+    "repeal_law": ActionCardDef(
+        "repeal_law", "Repeal Law", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Discard 1 law from play.",
+    ),
+    "emergency_repairs": ActionCardDef(
+        "emergency_repairs", "Emergency Repairs", 1, TimingWindow.START_OF_COMBAT_ROUND,
+        "At the start or end of a combat round: Repair all of your units that have SUSTAIN DAMAGE in the active system.",
+    ),
+    "bunker": ActionCardDef(
+        "bunker", "Bunker", 1, TimingWindow.START_OF_INVASION,
+        "At the start of an invasion: During this invasion, apply -4 to the result of each BOMBARDMENT roll against planets you control.",
+    ),
+    "disable": ActionCardDef(
+        "disable", "Disable", 1, TimingWindow.START_OF_INVASION,
+        "At the start of an invasion in a system that contains 1 or more of your opponents' PDS units: Your opponents' PDS units lose PLANETARY SHIELD and SPACE CANNON during this invasion.",
+    ),
+    "fire_team": ActionCardDef(
+        "fire_team", "Fire Team", 1, TimingWindow.START_OF_INVASION,
+        "During ground combat in this invasion: Reroll any missed ground combat dice in the first round.",
+    ),
+    "maneuvering_jets": ActionCardDef(
+        "maneuvering_jets", "Maneuvering Jets", 2, TimingWindow.BEFORE_ASSIGN_HITS,
+        "Before you assign hits produced by another player's SPACE CANNON roll: Cancel 1 hit.",
+    ),
+    "distinguished_councilor": ActionCardDef(
+        "distinguished_councilor", "Distinguished Councilor", 1, TimingWindow.AFTER_SPEAKER_VOTES,
+        "After you cast votes on an outcome of an agenda: Cast 5 additional votes for that outcome.",
+    ),
 }
+
+RIDER_CARD_ORDER: tuple[str, ...] = tuple(
+    cid for cid, cdef in ACTION_CARDS.items() if cdef.rider_reward is not None
+)
+RIDER_CARD_IDS: frozenset[str] = frozenset(RIDER_CARD_ORDER)
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +390,43 @@ OBJECTIVES: dict[str, ObjectiveDef] = {
         "form_a_spy_network", "Form a Spy Network", ObjectiveStage.SECRET_STATUS, 1,
         "Have 5 or more action cards in your hand.",
     ),
+    # 9 additional TI4 base Status Phase Secret Objectives (lite-2, #24)
+    "cut_supply_lines": ObjectiveDef(
+        "cut_supply_lines", "Cut Supply Lines", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 1 or more ships in the same system as another player's space dock.",
+    ),
+    "establish_a_perimeter": ObjectiveDef(
+        "establish_a_perimeter", "Establish a Perimeter", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 4 PDS units on the game board.",
+    ),
+    "forge_an_alliance": ObjectiveDef(
+        "forge_an_alliance", "Forge an Alliance", ObjectiveStage.SECRET_STATUS, 1,
+        "Control 4 cultural planets.",
+    ),
+    "fuel_the_war_machine": ObjectiveDef(
+        "fuel_the_war_machine", "Fuel the War Machine", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 3 space docks on the game board.",
+    ),
+    "gather_a_mighty_fleet": ObjectiveDef(
+        "gather_a_mighty_fleet", "Gather a Mighty Fleet", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 5 dreadnoughts on the game board.",
+    ),
+    "master_the_laws_of_physics": ObjectiveDef(
+        "master_the_laws_of_physics", "Master the Laws of Physics", ObjectiveStage.SECRET_STATUS, 1,
+        "Own 4 technologies of the same color.",
+    ),
+    "mine_rare_metals": ObjectiveDef(
+        "mine_rare_metals", "Mine Rare Metals", ObjectiveStage.SECRET_STATUS, 1,
+        "Control 4 hazardous planets.",
+    ),
+    "monopolize_production": ObjectiveDef(
+        "monopolize_production", "Monopolize Production", ObjectiveStage.SECRET_STATUS, 1,
+        "Control 4 industrial planets.",
+    ),
+    "threaten_enemies": ObjectiveDef(
+        "threaten_enemies", "Threaten Enemies", ObjectiveStage.SECRET_STATUS, 1,
+        "Have 1 or more ships in a system that is adjacent to another player's home system.",
+    ),
 }
 
 
@@ -380,6 +501,47 @@ AGENDAS: dict[str, AgendaDef] = {
     "colonial_redistribution": AgendaDef(
         "colonial_redistribution", "Colonial Redistribution", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLANET,
         "Destroy all infantry on the elected planet; the player with fewest VP gains control of it with 1 infantry.",
+    ),
+    # 10 additional TI4 base Agendas (5 Laws + 5 Directives, lite-2, #27)
+    "conventions_of_war": AgendaDef(
+        "conventions_of_war", "Conventions of War", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Players cannot use BOMBARDMENT against units that are on cultural planets. AGAINST: Each player that voted 'Against' discards all of their action cards.",
+    ),
+    "executive_sanctions": AgendaDef(
+        "executive_sanctions", "Executive Sanctions", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Each player can have a maximum of 3 action cards in their hand. AGAINST: Each player discards 1 random action card from their hand.",
+    ),
+    "minister_of_exploration": AgendaDef(
+        "minister_of_exploration", "Minister of Exploration", AgendaKind.LAW, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player gains this card. When the owner of this card gains control of a planet, they gain 1 trade good.",
+    ),
+    "minister_of_policy": AgendaDef(
+        "minister_of_policy", "Minister of Policy", AgendaKind.LAW, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player gains this card. At the end of the status phase, the owner of this card draws 1 action card.",
+    ),
+    "regulated_conscription": AgendaDef(
+        "regulated_conscription", "Regulated Conscription", AgendaKind.LAW, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: When a player produces units, they produce only 1 fighter and infantry for its cost instead of 2. AGAINST: No effect.",
+    ),
+    "archived_secret": AgendaDef(
+        "archived_secret", "Archived Secret", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player draws 1 secret objective.",
+    ),
+    "compensated_disarmament": AgendaDef(
+        "compensated_disarmament", "Compensated Disarmament", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLANET,
+        "Destroy each ground force on the elected planet; for each unit that was destroyed, the player who controls that planet gains 1 trade good.",
+    ),
+    "public_execution": AgendaDef(
+        "public_execution", "Public Execution", AgendaKind.DIRECTIVE, AgendaOutcomeType.ELECT_PLAYER,
+        "The elected player discards all of their action cards. If they have the speaker token, they give it to the player on their left. The elected player cannot vote on any agendas during this agenda phase.",
+    ),
+    "swords_to_plowshares": AgendaDef(
+        "swords_to_plowshares", "Swords to Plowshares", AgendaKind.DIRECTIVE, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Each player destroys half of their infantry on each planet they control, rounded up, and gains trade goods equal to the number destroyed. AGAINST: Each player places 1 infantry from their reinforcements on each planet they control.",
+    ),
+    "unconventional_measures": AgendaDef(
+        "unconventional_measures", "Unconventional Measures", AgendaKind.DIRECTIVE, AgendaOutcomeType.FOR_AGAINST,
+        "FOR: Each player that voted 'For' draws 2 action cards. AGAINST: Each player that voted 'For' discards all of their action cards.",
     ),
 }
 

@@ -51,7 +51,7 @@ from tibench.engine.objectives import (
     select_planets_for_spend,
     tech_research_payment,
 )
-from tibench.rules.cards import OBJECTIVES, STRATEGY_CARDS
+from tibench.rules.cards import ACTION_CARDS, OBJECTIVES, RIDER_CARD_IDS, STRATEGY_CARDS
 from tibench.rules.techs import TECHNOLOGIES, can_research_tech
 from tibench.rules.types import (
     NON_FIGHTER_SHIPS,
@@ -107,13 +107,15 @@ def _enumerate_hit_assignments(
     hits: int,
     non_fighter_only: bool,
     limit: int = 8,
+    *,
+    sustain_blocked: bool = False,
 ) -> list[list[HitAssignment]]:
     sys = state.systems[system_id]
     fl = sys.space_units.get(pid)
     if fl is None:
         return [[]]
     techs = set(state.players[pid].technologies)
-    required = min(hits, fleet_total_hp(fl, pid, techs, non_fighter_only))
+    required = min(hits, fleet_total_hp(fl, pid, techs, non_fighter_only, sustain_blocked=sustain_blocked))
     if required <= 0:
         return [[]]
 
@@ -124,7 +126,7 @@ def _enumerate_hit_assignments(
     def try_add(assigns: list[HitAssignment]) -> None:
         if len(results) >= limit:
             return
-        ok, _ = validate_hit_assignments(fl, pid, techs, hits, assigns, non_fighter_only)
+        ok, _ = validate_hit_assignments(fl, pid, techs, hits, assigns, non_fighter_only, sustain_blocked=sustain_blocked)
         if not ok:
             return
         # Canonicalize order for deduplication
@@ -136,7 +138,7 @@ def _enumerate_hit_assignments(
             seen.add(key)
             results.append(assigns)
 
-    try_add(auto_assign_hits(fl, pid, techs, hits, non_fighter_only))
+    try_add(auto_assign_hits(fl, pid, techs, hits, non_fighter_only, sustain_blocked=sustain_blocked))
 
     # Build atomic hit-absorption slots ordered by priority variants:
     # Each slot is (unit_type, action, max_count) where sustain is evaluated before destroy of same ship.
@@ -146,12 +148,13 @@ def _enumerate_hit_assignments(
         if u in SHIP_TYPES and fl.units[u] > 0 and (not non_fighter_only or u in NON_FIGHTER_SHIPS)
     ]
     slots: list[tuple[UnitType, str, int]] = []
-    for u in eligible_types:
-        spec = get_unit_spec(u, pid, techs)
-        if spec.sustain_damage:
-            undam = max(0, fl.units[u] - fl.damaged.get(u, 0))
-            if undam > 0:
-                slots.append((u, "sustain", undam))
+    if not sustain_blocked:
+        for u in eligible_types:
+            spec = get_unit_spec(u, pid, techs)
+            if spec.sustain_damage:
+                undam = max(0, fl.units[u] - fl.damaged.get(u, 0))
+                if undam > 0:
+                    slots.append((u, "sustain", undam))
     for u in eligible_types:
         slots.append((u, "destroy", fl.units[u]))
 
@@ -189,9 +192,11 @@ def _build_combat_assign_hits_options(
     hits = int(decision.context["hits"])
     non_fighter_only = bool(decision.context.get("non_fighter_only", False))
     can_shields = bool(decision.context.get("can_shields_holding", False))
+    can_jets = bool(decision.context.get("can_maneuvering_jets", False))
+    sb = bool(decision.context.get("sustain_blocked", False))
 
     opts: list[ClosedOption] = []
-    allocs = _enumerate_hit_assignments(state, pid, sid, hits, non_fighter_only, limit=8)
+    allocs = _enumerate_hit_assignments(state, pid, sid, hits, non_fighter_only, limit=8, sustain_blocked=sb)
     for alloc in allocs:
         opts.append(
             ClosedOption(
@@ -203,13 +208,25 @@ def _build_combat_assign_hits_options(
 
     if can_shields and hits >= 1:
         rem_hits = max(0, hits - 2)
-        sh_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2)
+        sh_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2, sustain_blocked=sb)
         for alloc in sh_allocs:
             opts.append(
                 ClosedOption(
                     option_id=f"OPT_{len(opts)}",
                     label=f"Play Shields Holding (-2 hits), then assign {rem_hits} hit(s): {_format_hit_assignments(alloc)}",
                     action=CombatDecisionAction(assign_hits=alloc, use_shields_holding=True),
+                )
+            )
+
+    if can_jets and hits >= 1:
+        rem_hits = max(0, hits - 1)
+        mj_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2, sustain_blocked=sb)
+        for alloc in mj_allocs:
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Play Maneuvering Jets (-1 Space Cannon hit), then assign {rem_hits} hit(s): {_format_hit_assignments(alloc)}",
+                    action=CombatDecisionAction(assign_hits=alloc, use_maneuvering_jets=True),
                 )
             )
     return opts
@@ -595,7 +612,8 @@ def _build_validated_unit_package(
             space_extra = {u: c for u, c in trial.items() if u in SHIP_TYPES}
             if space_capacity_overflow(state, pid, system_id, space_extra) > 0:
                 continue
-        cost = production_cost(trial, pid, techs)
+        reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+        cost = production_cost(trial, pid, techs, regulated_conscription=reg_con)
         if cost > 0 and select_planets_for_spend(state, pid, cost, "resources") is None:
             continue
         builds[utype] = trial[utype]
@@ -962,14 +980,26 @@ def _build_closed_options_assisted(
                             ),
                         )
                     )
-            elif opt_name == "imperial_rider":
+            elif opt_name in RIDER_CARD_IDS:
                 # LRR 8.22: played after the agenda is revealed; one option per predicted outcome
+                cdef = ACTION_CARDS.get(opt_name)
+                cname = cdef.name if cdef else opt_name
+                _rider_hint = {
+                    "vp": "+1 VP if it wins",
+                    "command_tokens": "+3 command tokens if it wins",
+                    "diplomacy_lock": "lock 1 controlled system if it wins",
+                    "politics": "+3 action cards & Speaker if it wins",
+                    "space_dock": "place 1 Space Dock if it wins",
+                    "trade_goods": "+5 TG if it wins",
+                    "dreadnought": "place 1 Dreadnought if it wins",
+                    "technology": "research 1 tech if it wins",
+                }.get(cdef.rider_reward if cdef else "", "reward if it wins")
                 for outc in wctx.get("valid_outcomes") or []:
                     opts.append(
                         ClosedOption(
                             option_id=f"OPT_{len(opts)}",
-                            label=f"Play Imperial Rider predicting '{outc}' (+1 VP if it wins)",
-                            action=PlayReactiveAction(play=True, option_id="imperial_rider", params={"outcome": outc}),
+                            label=f"Play {cname} predicting '{outc}' ({_rider_hint})",
+                            action=PlayReactiveAction(play=True, option_id=opt_name, params={"outcome": outc}),
                         )
                     )
             elif opt_name in ("veto", "quash"):
@@ -996,10 +1026,16 @@ def _build_closed_options_assisted(
                     )
                 )
             else:
+                cdef_opt = ACTION_CARDS.get(opt_name)
+                lbl = (
+                    f"Play {cdef_opt.name}: {cdef_opt.description}"
+                    if cdef_opt is not None
+                    else f"Play {opt_name}"
+                )
                 opts.append(
                     ClosedOption(
                         option_id=f"OPT_{len(opts)}",
-                        label=f"Play {opt_name}",
+                        label=lbl,
                         action=PlayReactiveAction(play=True, option_id=opt_name),
                     )
                 )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from tibench.engine.models import (
     ActiveLaw,
     AuthoritativeState,
@@ -69,6 +71,8 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
 
     if etype == "PHASE_CHANGED":
         state.phase = Phase(p["phase"])
+        if state.phase != Phase.AGENDA:
+            state.agenda_public_execution_blocked.clear()
         if "round" in p:
             state.round = p["round"]
         if "turn_order" in p:
@@ -576,6 +580,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         state.agenda_votes = {}
         state.agenda_player_votes = {}
         state.agenda_riders = {}
+        state.agenda_rider_cards = []
         state.transactions_this_turn.clear()
         state.diplomacy_window_id = f"r{state.round}_agenda_{aid}_{event.seq}"
         state.message_counts_window.clear()
@@ -593,12 +598,18 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
             if tf not in state.agenda_political_secrets:
                 state.agenda_political_secrets.append(tf)
             state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != tf]
+        if "public_execution_blocked" in p:
+            pf = FactionId(p["public_execution_blocked"])
+            if pf not in state.agenda_public_execution_blocked:
+                state.agenda_public_execution_blocked.append(pf)
+            state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != pf]
         if "discard_current" in p and p["discard_current"]:
             state.current_agenda_id = None
             state.agenda_vote_queue.clear()
             state.agenda_votes.clear()
             state.agenda_player_votes.clear()
             state.agenda_riders.clear()
+            state.agenda_rider_cards.clear()
             state.agenda_political_secrets.clear()
             state.agenda_when_revealed_checked = False
             state.agenda_bribery_checked = False
@@ -622,6 +633,15 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
     elif etype == "AGENDA_RIDER_ADDED":
         rider_f = FactionId(p["faction"])
         state.agenda_riders[rider_f] = p["outcome"]
+        if p.get("card_id"):
+            entry: dict[str, Any] = {
+                "faction": rider_f.value,
+                "card_id": str(p["card_id"]),
+                "outcome": str(p["outcome"]),
+            }
+            if p.get("params"):
+                entry["params"] = dict(p["params"])
+            state.agenda_rider_cards.append(entry)
         if p.get("forfeit_vote"):
             state.agenda_vote_queue = [f for f in state.agenda_vote_queue if f != rider_f]
 
@@ -634,12 +654,21 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         prev_out, prev_v = state.agenda_player_votes.get(faction, (out, 0))
         state.agenda_player_votes[faction] = (prev_out, prev_v + tg_spent)
 
+    elif etype == "AGENDA_EXTRA_VOTES_ADDED":
+        faction = FactionId(p["faction"])
+        extra = int(p["votes"])
+        out = p["outcome"]
+        state.agenda_votes[out] = state.agenda_votes.get(out, 0) + extra
+        prev_out, prev_v = state.agenda_player_votes.get(faction, (out, 0))
+        state.agenda_player_votes[faction] = (prev_out, prev_v + extra)
+
     elif etype == "AGENDA_RESOLVED":
         state.current_agenda_id = None
         state.agenda_vote_queue.clear()
         state.agenda_votes.clear()
         state.agenda_player_votes.clear()
         state.agenda_riders.clear()
+        state.agenda_rider_cards.clear()
         state.agenda_political_secrets.clear()
         state.agenda_when_revealed_checked = False
         state.agenda_bribery_checked = False
@@ -657,6 +686,7 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         "SPACE_CANNON_FIRED",
         "SPACE_CANNON_DEFENSE_FIRED",
         "AFB_RESOLVED",
+        "AMBUSH_RESOLVED",
         "BOMBARDMENT_RESOLVED",
         "COMBAT_STARTED",
         "COMBAT_ROUND_RESOLVED",

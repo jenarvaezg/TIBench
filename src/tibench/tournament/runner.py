@@ -42,7 +42,7 @@ from tibench.harness import (
     validate_context_profile,
 )
 from tibench.harness.adapters import GenerationSettings
-from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset
+from tibench.rules.rulesets import DEFAULT_RULESET, get_ruleset, select_factions_for_seeds
 from tibench.rules.types import FactionId
 from tibench.tournament.ratings import SEPARATION_PROBABILITY, BatchFit, PlackettLuceModel
 
@@ -108,17 +108,25 @@ def _chi2_sf(x: float, df: int) -> float:
 def _seat_balance_summary(
     faction_accum: dict[str, list[int]],
     seat_factions: list[FactionId],
+    *,
+    num_players: int | None = None,
 ) -> dict[str, Any]:
-    """Quantify per-seat/faction win-rate uniformity vs 1/P (Wilson 95% CI + chi-squared goodness-of-fit)."""
-    n_seats = len(seat_factions)
-    expected_wr = 1.0 / n_seats if n_seats else 0.0
+    """Quantify per-seat/faction win-rate uniformity vs 1/P (Wilson 95% CI + chi-squared goodness-of-fit).
+
+    Handles both fixed-roster rulesets (`lite-1`) and larger faction pools (`lite-2`) where factions
+    may appear in unequal numbers of games: each faction's expected win count is ``games_i / P``.
+    """
+    n_factions = len(seat_factions)
+    seats_per_match = num_players if num_players is not None else n_factions
+    expected_wr = 1.0 / seats_per_match if seats_per_match else 0.0
     per_seat: list[dict[str, Any]] = []
-    wins_list: list[int] = []
+    active_pairs: list[tuple[int, int]] = []
     for seat_idx, fid in enumerate(seat_factions):
         g, w, v = faction_accum.get(fid.value, [0, 0, 0])
         wr = w / g if g else 0.0
         lo, hi = _wilson_ci95(w, g)
-        wins_list.append(w)
+        if g > 0:
+            active_pairs.append((g, w))
         per_seat.append({
             "seat": seat_idx,
             "faction": fid.value,
@@ -129,11 +137,10 @@ def _seat_balance_summary(
             "avg_vp": round(v / g, 2) if g else 0.0,
             "includes_expected": lo <= expected_wr <= hi if g > 0 else True,
         })
-    total_wins = sum(wins_list)
-    df = max(0, n_seats - 1)
-    if total_wins > 0 and n_seats >= 2:
-        expected_wins = total_wins / n_seats
-        chi2 = sum(((w - expected_wins) ** 2) / expected_wins for w in wins_list)
+    total_wins = sum(w for _, w in active_pairs)
+    df = max(0, len(active_pairs) - 1)
+    if total_wins > 0 and len(active_pairs) >= 2 and expected_wr > 0:
+        chi2 = sum(((w - g * expected_wr) ** 2) / (g * expected_wr) for g, w in active_pairs)
         p_val = _chi2_sf(chi2, df)
     else:
         chi2 = 0.0
@@ -856,6 +863,7 @@ def build_duplicate_bridge_schedule(
     *,
     max_rounds: int = 9,
     mirrored: bool = True,
+    ruleset: str = DEFAULT_RULESET,
 ) -> list[MatchScheduleEntry]:
     """Generate a deterministic, seat-balanced match schedule for every seed.
 
@@ -891,7 +899,8 @@ def build_duplicate_bridge_schedule(
     """
     if not models:
         raise ValueError("Tournament requires at least 1 model spec.")
-    factions = default_factions_for_count(num_players)
+    unique_seeds = list(dict.fromkeys(seeds))
+    factions_by_seed = select_factions_for_seeds(ruleset, num_players, unique_seeds)
     n_models = len(models)
     specs = list(dict.fromkeys(models))
 
@@ -926,7 +935,8 @@ def build_duplicate_bridge_schedule(
             lineups = deduped
 
     schedule: list[MatchScheduleEntry] = []
-    for seed in dict.fromkeys(seeds):  # a repeated seed would replay identical matches (double counting)
+    for seed in unique_seeds:  # a repeated seed would replay identical matches (double counting)
+        factions = factions_by_seed[seed]
         for rot, lineup in enumerate(lineups):
             seat_specs = {factions[i]: lineup[i] for i in range(num_players)}
             fp = _match_fingerprint(seat_specs, seed, num_players, max_rounds)
@@ -1057,6 +1067,10 @@ def _verify_resume_header(
         return False
     eng_cfg = rec.get("engine_config") if isinstance(rec.get("engine_config"), dict) else {}
     log_ruleset = str(eng_cfg.get("ruleset") or DEFAULT_RULESET)
+    log_factions = eng_cfg.get("factions")
+    expected_factions = [f.value for f in entry.seat_specs.keys()]
+    if isinstance(log_factions, list) and log_factions != expected_factions:
+        return False
     if not (
         rec.get("match_id") == entry.match_id
         and int(rec.get("seed", -1)) == entry.seed
@@ -1302,6 +1316,7 @@ class TournamentRunner:
             match_id=entry.match_id,
             seed=entry.seed,
             num_players=cfg.num_players,
+            factions=list(entry.seat_specs.keys()),
             max_rounds=cfg.max_rounds,
             ruleset=cfg.ruleset,
         )
@@ -1370,6 +1385,7 @@ class TournamentRunner:
             duplicate_bridge=cfg.duplicate_bridge,
             max_rounds=cfg.max_rounds,
             mirrored=cfg.mirror_seating,
+            ruleset=cfg.ruleset,
         )
 
         summaries: dict[str, ModelTournamentSummary] = {
@@ -1902,7 +1918,9 @@ class TournamentRunner:
             thetas = [fit.theta[fit.models.index(m.model_spec)] for m in rated_sorted]
             probs = [p for row in pairwise.values() for p in row.values()]
             false_sep = sum(1 for p in probs if p >= SEPARATION_PROBABILITY)
-            seat_balance = _seat_balance_summary(faction_accum, default_factions_for_count(cfg.num_players))
+            rs_factions = list(get_ruleset(cfg.ruleset, require_implemented=False).factions)
+            played_factions = [f for f in rs_factions if f.value in faction_accum] or default_factions_for_count(cfg.num_players)
+            seat_balance = _seat_balance_summary(faction_accum, played_factions, num_players=cfg.num_players)
             aa_report = {
                 "policy": spec_base(cfg.models[0]),
                 "copies": len(summaries),
@@ -1916,14 +1934,18 @@ class TournamentRunner:
                 "seat_balance": seat_balance,
             }
 
+        expected_f_wr = round(1.0 / cfg.num_players, 4) if cfg.num_players else 0.0
         faction_stats = {
             fid: {
                 "games": g,
                 "wins": w,
                 "win_rate": round(w / g, 4) if g else 0.0,
+                "win_rate_ci95": [round(lo, 4), round(hi, 4)],
+                "expected_win_rate": expected_f_wr,
                 "avg_vp": round(v / g, 2) if g else 0.0,
             }
             for fid, (g, w, v) in sorted(faction_accum.items())
+            for lo, hi in (_wilson_ci95(w, g),)
         }
         head_to_head = compute_head_to_head(all_pl_matches)
         rated_balance = _balance_report([r.entry for r in rated_records])

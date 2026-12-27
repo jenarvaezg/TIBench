@@ -62,9 +62,10 @@ def safe_fallback_action(state: AuthoritativeState, decision: PendingDecision) -
         fl = sys.space_units.get(pid)
         hits = decision.context["hits"]
         nf_only = decision.context.get("non_fighter_only", False)
+        sb = bool(decision.context.get("sustain_blocked", False))
         if fl is None:
             return CombatDecisionAction(assign_hits=[])
-        assign = auto_assign_hits(fl, pid, set(pl.technologies), hits, nf_only)
+        assign = auto_assign_hits(fl, pid, set(pl.technologies), hits, nf_only, sustain_blocked=sb)
         return CombatDecisionAction(assign_hits=assign)
 
     if kind == "combat_retreat":

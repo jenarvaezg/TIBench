@@ -7,7 +7,13 @@ import random
 from tibench.bots.base import safe_fallback_action
 from tibench.engine.combat import auto_assign_hits
 from tibench.engine.legal_domain import remaining_fighter_capacity
-from tibench.engine.map_gen import can_ship_reach, count_player_plastic, get_neighbors, hex_distance
+from tibench.engine.map_gen import (
+    can_ship_reach,
+    count_player_plastic,
+    get_adjacent_systems,
+    get_neighbors,
+    hex_distance,
+)
 from tibench.engine.models import (
     ActionCommand,
     AuthoritativeState,
@@ -50,6 +56,7 @@ from tibench.rules.types import (
     AgendaOutcomeType,
     FactionId,
     ObjectiveStage,
+    PlanetTrait,
     StrategyCardId,
     TechColor,
     UnitType,
@@ -90,7 +97,22 @@ class HeuristicBot:
 
         if kind == "play_reactive":
             opts = decision.context.get("options", [])
-            for preferred in ("direct_hit", "parley", "ceasefire", "cripple_defenses", "morale_boost", "munitions_reserves", "wrath_of_kenara", "flank_speed", "sabotage"):
+            for preferred in (
+                "direct_hit",
+                "parley",
+                "ceasefire",
+                "cripple_defenses",
+                "disable",
+                "bunker",
+                "emergency_repairs",
+                "fire_team",
+                "morale_boost",
+                "munitions_reserves",
+                "wrath_of_kenara",
+                "flank_speed",
+                "distinguished_councilor",
+                "sabotage",
+            ):
                 if preferred in opts:
                     return PlayReactiveAction(play=True, option_id=preferred)
             return PlayReactiveAction(play=False)
@@ -179,18 +201,30 @@ class HeuristicBot:
             fl = sys.space_units.get(pid)
             if fl is None:
                 return CombatDecisionAction(assign_hits=[])
+            sb = bool(decision.context.get("sustain_blocked", False))
             assign = auto_assign_hits(
-                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False)
+                fl, pid, set(pl.technologies), decision.context["hits"], decision.context.get("non_fighter_only", False), sustain_blocked=sb
             )
             use_shields = (
                 decision.context.get("can_shields_holding", False)
                 and decision.context["hits"] >= 2
             )
+            use_jets = (
+                not use_shields
+                and decision.context.get("can_maneuvering_jets", False)
+                and decision.context["hits"] >= 1
+            )
             if use_shields:
                 rem_hits = max(0, decision.context["hits"] - 2)
                 nf_only = decision.context.get("non_fighter_only", False)
-                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only) if rem_hits > 0 else []
-            return CombatDecisionAction(assign_hits=assign, use_shields_holding=use_shields)
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb) if rem_hits > 0 else []
+            elif use_jets:
+                rem_hits = max(0, decision.context["hits"] - 1)
+                nf_only = decision.context.get("non_fighter_only", False)
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only, sustain_blocked=sb) if rem_hits > 0 else []
+            return CombatDecisionAction(
+                assign_hits=assign, use_shields_holding=use_shields, use_maneuvering_jets=use_jets
+            )
 
         if kind == "combat_retreat":
             # Retreat only if heavily outgunned (1 ship left vs >=3 enemy ships)
@@ -257,9 +291,14 @@ class HeuristicBot:
         mec_owner = state.systems["18_mecatol"].planets[0].owner
         can_score_pub = any(can_score_objective(state, pid, oid) for oid in state.revealed_public_objectives)
         unscored = self._unscored_public_objectives(state, pid)
+        unscored_secrets = set(state.players[pid].secret_objectives)
         need_tg_obj = bool(unscored & {"negotiate_trade_routes", "centralize_galactic_trade"})
-        need_tech_obj = bool(unscored & {"diversify_research", "develop_weaponry", "master_the_sciences", "revolutionize_warfare"})
+        need_tech_obj = bool(
+            (unscored & {"diversify_research", "develop_weaponry", "master_the_sciences", "revolutionize_warfare"})
+            or "master_the_laws_of_physics" in unscored_secrets
+        )
         need_tok_obj = bool(unscored & {"lead_from_the_front", "galvanize_the_people"})
+        need_struct_obj = bool(unscored_secrets & {"establish_a_perimeter", "fuel_the_war_machine"})
 
         def score_card(c: StrategyCardId) -> float:
             tg = state.strategy_card_trade_goods.get(c, 0)
@@ -284,7 +323,7 @@ class HeuristicBot:
             elif c == StrategyCardId.DIPLOMACY:
                 base += 6.0 + (2.0 if pid == FactionId.XXCHA else 0.0)
             elif c == StrategyCardId.CONSTRUCTION:
-                base += 5.5
+                base += 5.5 + (3.5 if need_struct_obj else 0.0)
             return base + self._rng.random() * 0.1
 
         best = max(avail, key=score_card)
@@ -424,7 +463,7 @@ class HeuristicBot:
         pl = state.players[pid]
         techs = set(pl.technologies)
         fleet_lim = pl.fleet_tokens + (2 if pid == FactionId.BARONY else 0)
-        can_pay_custodians = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        can_pay_custodians = pid == FactionId.WINNU or (ready_influence(state, pid) + pl.trade_goods) >= 6
 
         best_score = 0.0
         best_action: TacticalAction | None = None
@@ -536,8 +575,9 @@ class HeuristicBot:
             if enemy_inf > 0 and total_sent_inf < enemy_inf + 1:
                 continue
 
-            # Score this tactical opportunity (boost planets matching needed Public Objective trait!)
+            # Score this tactical opportunity (boost planets matching needed Public/Secret Objective traits!)
             unscored_objs = self._unscored_public_objectives(state, pid)
+            unscored_secrets = set(pl.secret_objectives)
             trait_bonus = 0.0
             if unscored_objs & {"corner_the_market", "unify_the_colonies"}:
                 my_traits: dict[object, int] = {}
@@ -547,6 +587,23 @@ class HeuristicBot:
                 best_trait = max(my_traits, key=lambda t: my_traits[t]) if my_traits else None
                 if best_trait is not None:
                     trait_bonus = sum(3.0 for p in unowned_planets if p.trait == best_trait)
+            for sec_id, wanted_trait in (
+                ("forge_an_alliance", PlanetTrait.CULTURAL),
+                ("mine_rare_metals", PlanetTrait.HAZARDOUS),
+                ("monopolize_production", PlanetTrait.INDUSTRIAL),
+            ):
+                if sec_id in unscored_secrets:
+                    trait_bonus += sum(3.0 for p in unowned_planets + enemy_planets if p.trait == wanted_trait)
+            if "cut_supply_lines" in unscored_secrets and any(
+                p.owner not in (None, pid) and p.unit_count(UnitType.SPACE_DOCK) > 0 for p in target_sys.planets
+            ):
+                trait_bonus += 4.0
+            if "threaten_enemies" in unscored_secrets and any(
+                target_id in get_adjacent_systems(state, s.system_id, include_wormholes=True)
+                for s in state.systems.values()
+                if s.kind == "home" and s.home_faction not in (None, pid)
+            ):
+                trait_bonus += 4.0
 
             val = sum(p.resources + p.influence for p in unowned_planets) * 2.5 + trait_bonus
             val += sum(p.resources + p.influence for p in enemy_planets) * 1.4
@@ -659,7 +716,7 @@ class HeuristicBot:
     ) -> CommitGroundForcesAction:
         sys = state.systems[system_id]
         pl = state.players[pid]
-        can_pay_cust = (ready_influence(state, pid) + pl.trade_goods) >= 6
+        can_pay_cust = pid == FactionId.WINNU or (ready_influence(state, pid) + pl.trade_goods) >= 6
         landable = [
             p
             for p in sys.planets
@@ -716,7 +773,8 @@ class HeuristicBot:
                 return False
             trial = dict(builds)
             trial[u] = trial.get(u, 0) + cnt
-            if production_cost(trial, pid, techs) > budget:
+            reg_con = any(law.agenda_id == "regulated_conscription" for law in state.active_laws)
+            if production_cost(trial, pid, techs, regulated_conscription=reg_con) > budget:
                 return False
             builds[u] = trial[u]
             units_built += cnt
@@ -725,6 +783,8 @@ class HeuristicBot:
             return True
 
         # Build Dreadnought or Carrier first, then Cruiser/Destroyer, then Infantry/Fighters
+        if "gather_a_mighty_fleet" in pl.secret_objectives and count_player_plastic(state, pid, UnitType.DREADNOUGHT) < 5:
+            try_add(UnitType.DREADNOUGHT, 1)
         if count_player_plastic(state, pid, UnitType.CARRIER) < 2:
             try_add(UnitType.CARRIER, 1)
         try_add(UnitType.DREADNOUGHT, 1)
@@ -892,7 +952,23 @@ class HeuristicBot:
             return VoteAgendaAction(outcome=None, exhausted_planets=[])
 
         if adef.outcome_type == AgendaOutcomeType.ELECT_PLAYER:
-            target = pid.value if pid.value in outcomes else outcomes[0]
+            if aid == "public_execution":
+                rivals = [o for o in outcomes if o != pid.value]
+                if rivals:
+                    # Target rival with highest VP, then most action cards
+                    rivals.sort(
+                        key=lambda f: (
+                            state.players[FactionId(f)].vp,
+                            len(state.players[FactionId(f)].action_cards),
+                            f,
+                        ),
+                        reverse=True,
+                    )
+                    target = rivals[0]
+                else:
+                    target = outcomes[0]
+            else:
+                target = pid.value if pid.value in outcomes else outcomes[0]
         elif adef.outcome_type == AgendaOutcomeType.ELECT_PLANET:
             my_pids = {p.planet_id for p in controlled_planets(state, pid)}
             # Destructive agendas hurt the elected planet's owner -> elect a rival's planet, NEVER our own!

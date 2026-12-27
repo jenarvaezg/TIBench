@@ -21,7 +21,6 @@ from tibench.rules.rulesets import (
     implemented_ruleset_names,
     validate_ruleset_catalog,
 )
-from tibench.rules.types import FactionId
 from tibench.tournament.runner import (
     TournamentConfig,
     TournamentRunner,
@@ -113,10 +112,11 @@ def test_prompt_static_block_depends_on_ruleset_and_shared_across_seats() -> Non
     eng = GameEngine.create("prompt_rs", seed=42, num_players=4, ruleset="lite-2")
     dec = eng.get_pending_decision()
     assert dec is not None
-    b_sol = ThreeBlockPromptBuilder(FactionId.SOL, eng.state, scaffolding="neutral").build_blocks(eng.state, dec)
-    b_hacan = ThreeBlockPromptBuilder(FactionId.HACAN, eng.state, scaffolding="neutral").build_blocks(eng.state, dec)
-    assert b_sol.static_system == b_hacan.static_system
-    assert "ruleset=lite-2" in b_sol.static_system
+    f0, f1 = list(eng.state.players.keys())[:2]
+    b0 = ThreeBlockPromptBuilder(f0, eng.state, scaffolding="neutral").build_blocks(eng.state, dec)
+    b1 = ThreeBlockPromptBuilder(f1, eng.state, scaffolding="neutral").build_blocks(eng.state, dec)
+    assert b0.static_system == b1.static_system
+    assert "ruleset=lite-2" in b0.static_system
 
 
 def test_tournament_records_ruleset_and_blocks_cross_ruleset_resume(tmp_path: Path) -> None:
@@ -144,6 +144,7 @@ def test_tournament_records_ruleset_and_blocks_cross_ruleset_resume(tmp_path: Pa
         duplicate_bridge=cfg_l2.duplicate_bridge,
         max_rounds=cfg_l2.max_rounds,
         mirrored=cfg_l2.mirror_seating,
+        ruleset="lite-2",
     )[0]
     assert _verify_resume_header(log_path, entry, 4, 1, ruleset="lite-2") is True
     assert _verify_resume_header(log_path, entry, 4, 1, ruleset="lite-1") is False
