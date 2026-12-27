@@ -57,6 +57,8 @@ MODEL_PRICING: dict[str, ModelPricing] = {
     "gpt-5-mini": ModelPricing(0.25, 0.025, 0.25, 2.00),
     "gpt-5-nano": ModelPricing(0.05, 0.005, 0.05, 0.40),
     "gpt-5": ModelPricing(1.25, 0.125, 1.25, 10.00),
+    "gpt-5.4-nano": ModelPricing(0.20, 0.02, 0.20, 1.25),
+    "gpt-5.4-mini": ModelPricing(0.75, 0.075, 0.75, 4.50),
     # Anthropic (first-party API list prices)
     "claude-fable-5-2": _anthropic(8.00, 40.00, cache_read_per_m=0.20),
     "claude-opus-5-5": _anthropic(4.00, 20.00, cache_read_per_m=0.20),
@@ -80,6 +82,13 @@ MODEL_PRICING: dict[str, ModelPricing] = {
     "gemini-2.5-flash-lite": ModelPricing(0.10, 0.025, 0.10, 0.40),
     "gemini-2.5-flash": ModelPricing(0.30, 0.075, 0.30, 2.50),
     "gemini-2.5-pro": ModelPricing(1.25, 0.3125, 1.25, 10.00),
+    "gemini-3.1-flash-lite": ModelPricing(0.25, 0.0625, 0.25, 1.50),
+    "gemini-3.5-flash-lite": ModelPricing(0.30, 0.075, 0.30, 2.50),
+    "gemini-3.5-flash": ModelPricing(1.50, 0.375, 1.50, 9.00),
+    "gemini-3.8-flash": ModelPricing(0.83, 0.2075, 0.83, 4.12),
+    # DeepSeek (cache hit = 0.1x input, no cache write surcharge)
+    "deepseek-chat": ModelPricing(0.28, 0.028, 0.28, 0.42),
+    "deepseek-reasoner": ModelPricing(0.28, 0.028, 0.28, 0.42),
     # Offline / Local / Mock: free by definition
     "ollama": _ZERO,
     "heuristic": _ZERO,
