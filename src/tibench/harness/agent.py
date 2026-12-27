@@ -21,8 +21,12 @@ from tibench.harness.adapters import HarnessInfraError, LLMAdapter, classify_ada
 from tibench.harness.metrics import PlayerHarnessMetrics
 from tibench.harness.options import build_closed_options, validate_scaffolding
 from tibench.harness.pricing import compute_cost_usd
-from tibench.harness.prompt_builder import ThreeBlockPromptBuilder
-from tibench.harness.tools import parse_tool_call
+from tibench.harness.prompt_builder import (
+    DEFAULT_CONTEXT_PROFILE,
+    ThreeBlockPromptBuilder,
+    validate_context_profile,
+)
+from tibench.harness.tools import SCRATCHPAD_TOOL_NAME, parse_tool_call
 from tibench.rules.types import FactionId
 
 
@@ -71,11 +75,14 @@ class LLMAgent:
         raise_on_infra_error: bool = True,
         max_infra_retries: int = 3,
         scaffolding: str = "neutral",
+        context_profile: str = DEFAULT_CONTEXT_PROFILE,
     ) -> None:
         """`raise_on_infra_error=False` restores the legacy behaviour (infra failure -> safe fallback move).
 
         `scaffolding`: "neutral" (default; canonical option order, no advice tags/hints) or "assisted"
         (legacy curated best-first options with strategy hints). Recorded in the match header.
+        `context_profile`: "compact" (default) or "extended" (all round summaries, full visible diplomacy,
+        per-faction deal/combat ledger, and private per-seat scratchpad). Recorded in the match header.
         """
         if max_retries < 1:
             raise ValueError(f"max_retries must be >= 1 (model attempts per decision), got {max_retries}")
@@ -88,9 +95,14 @@ class LLMAgent:
         self.max_aux_calls_per_turn = max_aux_calls_per_turn
         self.raise_on_infra_error = raise_on_infra_error
         self.scaffolding = validate_scaffolding(scaffolding)
+        self.context_profile = validate_context_profile(context_profile)
         self.name = name or f"{adapter.provider}:{adapter.model_id}"
         self.prompt_builder = ThreeBlockPromptBuilder(
-            faction, initial_state, max_aux_calls_per_turn=max_aux_calls_per_turn, scaffolding=self.scaffolding
+            faction,
+            initial_state,
+            max_aux_calls_per_turn=max_aux_calls_per_turn,
+            scaffolding=self.scaffolding,
+            context_profile=self.context_profile,
         )
         # Aux results (inspect/lookup/message) persist for the whole diplomacy window (= the runner's aux budget
         # scope) so they survive sub-decisions (action_turn -> move_ships) and resume after propose_transaction.
@@ -103,16 +115,18 @@ class LLMAgent:
             provider=adapter.provider,
             model_id=adapter.model_id,
             scaffolding=self.scaffolding,
+            context_profile=self.context_profile,
         )
 
     def header_config(self) -> dict[str, Any]:
-        """Per-seat harness settings recorded in the match header (scaffolding, retries, generation settings)."""
+        """Per-seat harness settings recorded in the match header (scaffolding, context_profile, retries, generation)."""
         gen = getattr(self.adapter, "generation_settings", None)
         cfg: dict[str, Any] = {
             "agent": self.name,
             "provider": self.adapter.provider,
             "model_id": self.adapter.model_id,
             "scaffolding": self.scaffolding,
+            "context_profile": self.context_profile,
             "max_retries": self.max_retries,
             "max_infra_retries": self.max_infra_retries,
             "max_aux_calls_per_turn": self.max_aux_calls_per_turn,
@@ -273,9 +287,16 @@ class LLMAgent:
                     aux_budget_remaining=budget,
                     state=engine.state,
                     decision=decision,
+                    allow_notes=(self.context_profile == "extended"),
                 )
                 err_class = "model_error" if err is not None else None
-            if resp.tool_name not in ("propose_transaction", "send_message", "inspect_system", "lookup_rule"):
+            if resp.tool_name not in (
+                "propose_transaction",
+                "send_message",
+                "inspect_system",
+                "lookup_rule",
+                SCRATCHPAD_TOOL_NAME,
+            ):
                 aux_only_failures = False
 
             if err is None and call_kind == "inspect":
@@ -303,6 +324,18 @@ class LLMAgent:
                 budget -= 1
                 self.metrics.aux_calls_used += 1
                 aux_results.append({"tool": "lookup_rule", "result": info})
+                self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, None)
+                model_failures = 0
+                retry_errors = []
+                continue
+
+            elif err is None and call_kind == "update_notes":
+                assert isinstance(payload, dict)
+                saved = self.prompt_builder.set_private_notes(str(payload["notes"]))
+                budget -= 1
+                self.metrics.aux_calls_used += 1
+                self.metrics.notes_updates += 1
+                aux_results.append({"tool": SCRATCHPAD_TOOL_NAME, "status": "saved", "chars": len(saved)})
                 self._log_trace(logger, engine, decision, blocks, resp, cost_usd, attempt, None, None)
                 model_failures = 0
                 retry_errors = []
