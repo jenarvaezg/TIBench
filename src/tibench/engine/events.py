@@ -647,6 +647,14 @@ def apply_event(state: AuthoritativeState, event: EventEnvelope) -> None:
         prev_out, prev_v = state.agenda_player_votes.get(faction, (out, 0))
         state.agenda_player_votes[faction] = (prev_out, prev_v + tg_spent)
 
+    elif etype == "AGENDA_EXTRA_VOTES_ADDED":
+        faction = FactionId(p["faction"])
+        extra = int(p["votes"])
+        out = p["outcome"]
+        state.agenda_votes[out] = state.agenda_votes.get(out, 0) + extra
+        prev_out, prev_v = state.agenda_player_votes.get(faction, (out, 0))
+        state.agenda_player_votes[faction] = (prev_out, prev_v + extra)
+
     elif etype == "AGENDA_RESOLVED":
         state.current_agenda_id = None
         state.agenda_vote_queue.clear()

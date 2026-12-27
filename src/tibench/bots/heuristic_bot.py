@@ -97,7 +97,22 @@ class HeuristicBot:
 
         if kind == "play_reactive":
             opts = decision.context.get("options", [])
-            for preferred in ("direct_hit", "parley", "ceasefire", "cripple_defenses", "morale_boost", "munitions_reserves", "wrath_of_kenara", "flank_speed", "sabotage"):
+            for preferred in (
+                "direct_hit",
+                "parley",
+                "ceasefire",
+                "cripple_defenses",
+                "disable",
+                "bunker",
+                "emergency_repairs",
+                "fire_team",
+                "morale_boost",
+                "munitions_reserves",
+                "wrath_of_kenara",
+                "flank_speed",
+                "distinguished_councilor",
+                "sabotage",
+            ):
                 if preferred in opts:
                     return PlayReactiveAction(play=True, option_id=preferred)
             return PlayReactiveAction(play=False)
@@ -193,11 +208,22 @@ class HeuristicBot:
                 decision.context.get("can_shields_holding", False)
                 and decision.context["hits"] >= 2
             )
+            use_jets = (
+                not use_shields
+                and decision.context.get("can_maneuvering_jets", False)
+                and decision.context["hits"] >= 1
+            )
             if use_shields:
                 rem_hits = max(0, decision.context["hits"] - 2)
                 nf_only = decision.context.get("non_fighter_only", False)
                 assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only) if rem_hits > 0 else []
-            return CombatDecisionAction(assign_hits=assign, use_shields_holding=use_shields)
+            elif use_jets:
+                rem_hits = max(0, decision.context["hits"] - 1)
+                nf_only = decision.context.get("non_fighter_only", False)
+                assign = auto_assign_hits(fl, pid, set(pl.technologies), rem_hits, nf_only) if rem_hits > 0 else []
+            return CombatDecisionAction(
+                assign_hits=assign, use_shields_holding=use_shields, use_maneuvering_jets=use_jets
+            )
 
         if kind == "combat_retreat":
             # Retreat only if heavily outgunned (1 ship left vs >=3 enemy ships)

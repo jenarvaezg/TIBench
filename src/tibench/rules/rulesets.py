@@ -149,6 +149,16 @@ _LITE_2_ACTION_CARDS: tuple[tuple[str, int], ...] = (
     ("public_disgrace", 1),
     ("veto", 1),
     ("bribery", 1),
+    ("economic_initiative", 1),
+    ("industrial_initiative", 1),
+    ("lucky_shot", 1),
+    ("repeal_law", 1),
+    ("emergency_repairs", 1),
+    ("bunker", 1),
+    ("disable", 1),
+    ("fire_team", 1),
+    ("maneuvering_jets", 2),
+    ("distinguished_councilor", 1),
 )
 
 _LITE_2_SECRETS: tuple[str, ...] = _LITE_1_SECRETS + (

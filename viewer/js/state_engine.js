@@ -661,6 +661,19 @@ export function applyEvent(state, ev) {
       break;
     }
 
+    case "AGENDA_EXTRA_VOTES_ADDED": {
+      const f = p.faction;
+      const extra = Number(p.votes || 0);
+      state.agenda_votes = state.agenda_votes || {};
+      state.agenda_player_votes = state.agenda_player_votes || {};
+      if (p.outcome) {
+        state.agenda_votes[p.outcome] = (state.agenda_votes[p.outcome] || 0) + extra;
+        const prev = state.agenda_player_votes[f] || [p.outcome, 0];
+        state.agenda_player_votes[f] = [prev[0], prev[1] + extra];
+      }
+      break;
+    }
+
     case "AGENDA_RESOLVED":
       state.current_agenda_id = null;
       state.agenda_vote_queue = [];

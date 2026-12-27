@@ -239,6 +239,9 @@ def roll_bombardment(
     planet_id: str,
     units: dict[UnitType, int] | None = None,
     plasma_die: bool = True,
+    *,
+    ignore_planetary_shield: bool = False,
+    modifier: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Roll Bombardment dice against `planet_id` if no Planetary Shield blocks it.
 
@@ -249,8 +252,8 @@ def roll_bombardment(
     planet = sys.get_planet(planet_id)
     if planet is None or planet.unit_count(UnitType.INFANTRY) <= 0:
         return [], 0
-    # Planetary Shield (PDS) blocks Bombardment in v1 (no War Suns)
-    if planet.unit_count(UnitType.PDS) > 0:
+    # Planetary Shield (PDS) blocks Bombardment in v1 (unless disabled by Disable action card)
+    if not ignore_planetary_shield and planet.unit_count(UnitType.PDS) > 0:
         return [], 0
 
     fleet = sys.space_units.get(attacker)
@@ -277,10 +280,13 @@ def roll_bombardment(
     for utype, target_val, count in dice_specs:
         for _ in range(count):
             r = rng.randint(1, 10)
-            hit = r >= target_val
+            hit = (r + modifier) >= target_val
             if hit:
                 hits += 1
-            rolls.append({"unit": utype.value, "roll": r, "target": target_val, "hit": hit})
+            entry: dict[str, Any] = {"unit": utype.value, "roll": r, "target": target_val, "hit": hit}
+            if modifier != 0:
+                entry["mod"] = modifier
+            rolls.append(entry)
     return rolls, hits
 
 
@@ -292,6 +298,8 @@ def roll_ground_combat_side(
     infantry_count: int,
     is_defender: bool,
     morale_boost: bool = False,
+    *,
+    reroll_misses: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Roll ground combat dice for `infantry_count` Infantry."""
     if infantry_count <= 0:
@@ -306,9 +314,17 @@ def roll_ground_combat_side(
     for _ in range(infantry_count):
         r = rng.randint(1, 10)
         hit = (r + mod) >= spec.combat
+        rerolled = False
+        if not hit and reroll_misses:
+            r = rng.randint(1, 10)
+            hit = (r + mod) >= spec.combat
+            rerolled = True
         if hit:
             hits += 1
-        rolls.append({"unit": UnitType.INFANTRY.value, "roll": r, "target": spec.combat, "mod": mod, "hit": hit})
+        entry: dict[str, Any] = {"unit": UnitType.INFANTRY.value, "roll": r, "target": spec.combat, "mod": mod, "hit": hit}
+        if rerolled:
+            entry["rerolled"] = True
+        rolls.append(entry)
     return rolls, hits
 
 

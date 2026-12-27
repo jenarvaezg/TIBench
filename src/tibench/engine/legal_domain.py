@@ -28,6 +28,7 @@ from tibench.rules.types import (
     SHIP_TYPES,
     FactionId,
     ObjectiveStage,
+    PlanetTrait,
     StrategyCardId,
     TimingWindow,
     UnitType,
@@ -467,6 +468,21 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                 for s in state.systems.values()
             ):
                 continue
+            if cid == "economic_initiative" and not any(p.trait == PlanetTrait.CULTURAL and p.exhausted for p in mine):
+                continue
+            if cid == "industrial_initiative" and not any(p.trait == PlanetTrait.INDUSTRIAL for p in mine):
+                continue
+            if cid == "lucky_shot" and not any(
+                any(p.owner == pid for p in s.planets)
+                and any(
+                    o != pid and any(fl.count(ut) > 0 for ut in (UnitType.DREADNOUGHT, UnitType.CRUISER, UnitType.DESTROYER))
+                    for o, fl in s.space_units.items()
+                )
+                for s in state.systems.values()
+            ):
+                continue
+            if cid == "repeal_law" and not state.active_laws:
+                continue
             comp_actions.append(cid)
 
         # Eligible transaction partners (neighbors or all if Hacan, excluding pairs already transacted this turn)
@@ -556,6 +572,21 @@ def compute_legal_domain(state: AuthoritativeState, decision: PendingDecision) -
                     if s.kind != "home" and any(p.owner not in (None, pid) and not p.exhausted for p in s.planets)
                 )
             }
+        if "repeal_law" in comp_actions:
+            comp_targets["repeal_law"] = {"active_laws": [law.agenda_id for law in state.active_laws]}
+        if "lucky_shot" in comp_actions:
+            ls_targets: list[dict[str, str]] = []
+            for sid in sorted(state.systems.keys()):
+                s = state.systems[sid]
+                if not any(p.owner == pid for p in s.planets):
+                    continue
+                for other, fl in sorted(s.space_units.items(), key=lambda kv: kv[0].value):
+                    if other == pid:
+                        continue
+                    for ut in (UnitType.DREADNOUGHT, UnitType.CRUISER, UnitType.DESTROYER):
+                        if fl.count(ut) > 0:
+                            ls_targets.append({"system_id": sid, "target_faction": other.value, "unit_type": ut.value})
+            comp_targets["lucky_shot"] = {"targets": ls_targets}
 
         domain: dict[str, Any] = {
             "kind": kind,

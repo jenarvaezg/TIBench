@@ -189,6 +189,7 @@ def _build_combat_assign_hits_options(
     hits = int(decision.context["hits"])
     non_fighter_only = bool(decision.context.get("non_fighter_only", False))
     can_shields = bool(decision.context.get("can_shields_holding", False))
+    can_jets = bool(decision.context.get("can_maneuvering_jets", False))
 
     opts: list[ClosedOption] = []
     allocs = _enumerate_hit_assignments(state, pid, sid, hits, non_fighter_only, limit=8)
@@ -210,6 +211,18 @@ def _build_combat_assign_hits_options(
                     option_id=f"OPT_{len(opts)}",
                     label=f"Play Shields Holding (-2 hits), then assign {rem_hits} hit(s): {_format_hit_assignments(alloc)}",
                     action=CombatDecisionAction(assign_hits=alloc, use_shields_holding=True),
+                )
+            )
+
+    if can_jets and hits >= 1:
+        rem_hits = max(0, hits - 1)
+        mj_allocs = _enumerate_hit_assignments(state, pid, sid, rem_hits, non_fighter_only, limit=2)
+        for alloc in mj_allocs:
+            opts.append(
+                ClosedOption(
+                    option_id=f"OPT_{len(opts)}",
+                    label=f"Play Maneuvering Jets (-1 Space Cannon hit), then assign {rem_hits} hit(s): {_format_hit_assignments(alloc)}",
+                    action=CombatDecisionAction(assign_hits=alloc, use_maneuvering_jets=True),
                 )
             )
     return opts

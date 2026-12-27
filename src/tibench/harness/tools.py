@@ -212,7 +212,8 @@ class PlayComponentArgs(BaseModel):
 class AssignCombatHitsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assign_hits: list[HitAssignment] = Field(default_factory=list, description="Sustain/destroy entries covering every hit.")
-    use_shields_holding: bool = Field(False, description="Play Shields Holding (cancel up to 2 hits).")
+    use_shields_holding: bool = Field(False, description="Play Shields Holding (cancel up to 2 space combat hits).")
+    use_maneuvering_jets: bool = Field(False, description="Play Maneuvering Jets (cancel 1 Space Cannon hit).")
 
 
 class RedistributeTokensArgs(BaseModel):
@@ -908,7 +909,11 @@ def parse_tool_call(
     if isinstance(parsed, AssignCombatHitsArgs):
         return (
             "terminal",
-            CombatDecisionAction(assign_hits=parsed.assign_hits, use_shields_holding=parsed.use_shields_holding),
+            CombatDecisionAction(
+                assign_hits=parsed.assign_hits,
+                use_shields_holding=parsed.use_shields_holding,
+                use_maneuvering_jets=parsed.use_maneuvering_jets,
+            ),
             None,
         )
     if isinstance(parsed, RedistributeTokensArgs):

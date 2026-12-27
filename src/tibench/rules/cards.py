@@ -203,6 +203,47 @@ ACTION_CARDS: dict[str, ActionCardDef] = {
         "You cannot vote on this agenda. Predict aloud an outcome of this agenda. If your prediction is correct, research 1 technology.",
         rider_reward="technology",
     ),
+    # 10 additional TI4 base Action Cards on existing windows (lite-2, #26)
+    "economic_initiative": ActionCardDef(
+        "economic_initiative", "Economic Initiative", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Ready each cultural planet you control.",
+    ),
+    "industrial_initiative": ActionCardDef(
+        "industrial_initiative", "Industrial Initiative", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Gain 1 trade good for each industrial planet you control.",
+    ),
+    "lucky_shot": ActionCardDef(
+        "lucky_shot", "Lucky Shot", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Destroy 1 dreadnought, cruiser, or destroyer in a system that contains a planet you control.",
+    ),
+    "repeal_law": ActionCardDef(
+        "repeal_law", "Repeal Law", 1, TimingWindow.COMPONENT_ACTION,
+        "ACTION: Discard 1 law from play.",
+    ),
+    "emergency_repairs": ActionCardDef(
+        "emergency_repairs", "Emergency Repairs", 1, TimingWindow.START_OF_COMBAT_ROUND,
+        "At the start or end of a combat round: Repair all of your units that have SUSTAIN DAMAGE in the active system.",
+    ),
+    "bunker": ActionCardDef(
+        "bunker", "Bunker", 1, TimingWindow.START_OF_INVASION,
+        "At the start of an invasion: During this invasion, apply -4 to the result of each BOMBARDMENT roll against planets you control.",
+    ),
+    "disable": ActionCardDef(
+        "disable", "Disable", 1, TimingWindow.START_OF_INVASION,
+        "At the start of an invasion in a system that contains 1 or more of your opponents' PDS units: Your opponents' PDS units lose PLANETARY SHIELD and SPACE CANNON during this invasion.",
+    ),
+    "fire_team": ActionCardDef(
+        "fire_team", "Fire Team", 1, TimingWindow.START_OF_INVASION,
+        "During ground combat in this invasion: Reroll any missed ground combat dice in the first round.",
+    ),
+    "maneuvering_jets": ActionCardDef(
+        "maneuvering_jets", "Maneuvering Jets", 2, TimingWindow.BEFORE_ASSIGN_HITS,
+        "Before you assign hits produced by another player's SPACE CANNON roll: Cancel 1 hit.",
+    ),
+    "distinguished_councilor": ActionCardDef(
+        "distinguished_councilor", "Distinguished Councilor", 1, TimingWindow.AFTER_SPEAKER_VOTES,
+        "After you cast votes on an outcome of an agenda: Cast 5 additional votes for that outcome.",
+    ),
 }
 
 RIDER_CARD_ORDER: tuple[str, ...] = tuple(

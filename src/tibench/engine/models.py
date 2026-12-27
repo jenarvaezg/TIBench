@@ -269,6 +269,9 @@ class TacticalContext(BaseModel):
     # Remaining Space Cannon Offense hit batches still to assign, one per GLS/non-GLS group:
     # [{"hits": int, "non_fighter_only": bool, "shooter": str | None}]
     space_cannon_queue: list[dict[str, Any]] = Field(default_factory=list)
+    pds_disabled: bool = False
+    bunker_factions: list[FactionId] = Field(default_factory=list)
+    fire_team_factions: list[FactionId] = Field(default_factory=list)
     combat: CombatContext | None = None
 
 
@@ -360,7 +363,15 @@ class AuthoritativeState(BaseModel):
         Excludes ``ruleset`` when set to the default ``"lite-1"`` so existing TI4-Lite v1 logs
         remain bit-for-bit hash-compatible under ``verify-replay --resimulate``.
         """
-        exclude = {"ruleset", "agenda_rider_cards"} if self.ruleset == "lite-1" else None
+        exclude: dict[str, Any] | None = (
+            {
+                "ruleset": True,
+                "agenda_rider_cards": True,
+                "tactical": {"pds_disabled": True, "bunker_factions": True, "fire_team_factions": True},
+            }
+            if self.ruleset == "lite-1"
+            else None
+        )
         raw = json.dumps(
             self.model_dump(mode="json", exclude=exclude),
             sort_keys=True,
@@ -537,6 +548,7 @@ class CombatDecisionAction(BaseModel):
     assign_hits: list[HitAssignment] = Field(default_factory=list)
     retreat_to: str | None = None
     use_shields_holding: bool = False
+    use_maneuvering_jets: bool = False
 
 
 class ScoreObjectiveAction(BaseModel):

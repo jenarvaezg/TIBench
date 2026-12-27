@@ -221,6 +221,16 @@ export const ACTION_CARDS = {
   public_disgrace: { name: "Public Disgrace", timing: "Estrategia", desc: "Obliga a un jugador a elegir otra Carta de Estrategia." },
   veto: { name: "Veto", timing: "Agenda", desc: "Descarta la agenda revelada y revela una nueva." },
   bribery: { name: "Bribery", timing: "Agenda", desc: "Gasta TG para sumar esa cantidad de votos extra a tu opción." },
+  economic_initiative: { name: "Economic Initiative", timing: "Componente", desc: "Prepara todos los planetas culturales que controles." },
+  industrial_initiative: { name: "Industrial Initiative", timing: "Componente", desc: "Gana 1 Trade Good por cada planeta industrial que controles." },
+  lucky_shot: { name: "Lucky Shot", timing: "Componente", desc: "Destruye 1 Dreadnought, Cruiser o Destroyer en un sistema donde controles un planeta." },
+  repeal_law: { name: "Repeal Law", timing: "Componente", desc: "Descarta 1 Ley en juego." },
+  emergency_repairs: { name: "Emergency Repairs", timing: "Combate", desc: "Al inicio de ronda de combate, repara todas tus unidades dañadas en el sistema activo." },
+  bunker: { name: "Bunker", timing: "Invasión", desc: "Aplica -4 a las tiradas de Bombardment contra tus planetas en esta invasión." },
+  disable: { name: "Disable", timing: "Invasión", desc: "Los PDS rivales pierden Planetary Shield y Space Cannon durante esta invasión." },
+  fire_team: { name: "Fire Team", timing: "Invasión", desc: "Repite los dados fallados en la primera ronda de combate terrestre de esta invasión." },
+  maneuvering_jets: { name: "Maneuvering Jets", timing: "Space Cannon", desc: "Cancela 1 impacto producido por Space Cannon rival." },
+  distinguished_councilor: { name: "Distinguished Councilor", timing: "Agenda", desc: "Añade 5 votos adicionales a la opción por la que votaste." },
 };
 
 export const OBJECTIVES = {
